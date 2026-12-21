@@ -243,7 +243,7 @@ Choose **FILE → Copy song path** and give it to a trusted local client. Use [p
 
 ## Ask for an edit
 
-The browser opens on **Instruments** with no empty agent session. Under **Agents**, click **New session** and choose a harness, model, reasoning effort and an optional name. Click **Create** or press **Ctrl+Enter**. Each session has its own harness choice, messages, composer and audio notes. Without a custom name, a session shows its harness and model until its first message names it.
+For a new song, the browser opens on **Instruments** with no empty agent session. Under **Agents**, click **New session** and choose a harness, model, reasoning effort and an optional name. Click **Create** or press **Ctrl+Enter**. Each session has its own harness choice, messages, composer and audio notes. Without a custom name, a session shows its harness and model until its first message names it.
 
 A request starts with the **Whole song**. Pick a track in the Playlist or Mixer, notes in the Piano roll, a MIDI or audio clip in the Playlist, or a range with Ctrl+drag on the ruler to focus the request. Changing panes or moving the playhead doesn't narrow it. Ranges include every track. The context card shows what **Send** will use. To keep a pick while asking about the whole song, switch **Selection** to **Whole song** in the session. The next pick becomes the context automatically.
 
@@ -261,7 +261,15 @@ While one agent checks whether the bass masks the kick, select another session u
 
 All sessions edit the same working copy. **Current project → Changes** summarizes recent local and external edits across sessions. If another edit changes the song before a request starts or the agent first listens, check the latest version before sending again. Wait for all requests to finish or stop them before saving the song or opening another one.
 
-Right-click an idle session and choose **Delete session** to discard its conversation and draft. Deleting the last session returns the browser to **Instruments**. Opening another song or quitting clears all sessions. Quitting also revokes listening for every run and stops the harnesses.
+### Resume a conversation
+
+Reopen a song to find its sessions under **Agents**. Philoop remembers each session's name, conversation and text draft, which session you selected and which replies you haven't read. It checks the local installation before restoring your choice of harness, model and reasoning effort. Quitting revokes listening and stops the harnesses. An unfinished request appears as interrupted. Nothing runs again until you send a request.
+
+Philoop saves changes automatically as you edit, switch songs or quit. The conversations stay in local JSON files under `Agent sessions` in Philoop's home, separate from the `.phlp` file. Philoop uses the song's full path, so songs with the same name in different folders have separate conversations. **FILE → Save as…** copies the sessions to the new song. From then on, the two histories are independent.
+
+Starting Philoop without opening a file brings back the most recent untitled song's sessions. **FILE → New** (**Ctrl+N**) starts with an empty list. The first time you save an untitled song, its sessions move to that song and leave the untitled list empty.
+
+Audio notes, including unsent recordings, and the launch log in **Details** are temporary. The conversation keeps the length of each sent note. To remove a conversation and its draft from local history, right-click an idle session and choose **Delete session**. Deleting the last session returns the browser to **Instruments**.
 
 ### Record audio notes
 

@@ -173,6 +173,7 @@ struct Studio {
 
 impl Drop for Studio {
     fn drop(&mut self) {
+        self.flush_sessions();
         if let Some(control) = self.control.take() {
             control.close();
         }
@@ -362,6 +363,7 @@ impl Studio {
             self.saving = false;
         }
         if let Some(saved_path) = ev.saved_song.take() {
+            self.sessions_saved_as(&saved_path);
             self.saved_path = Some(saved_path.clone());
             self.saved_digest = ev.saved_digest.take();
             let title = ev.title.take();
@@ -441,6 +443,7 @@ impl Studio {
                 };
             }
             if ev.opened {
+                self.flush_sessions();
                 self.tempo = Default::default();
                 self.stop();
                 self.cancel_preview();
@@ -517,9 +520,13 @@ impl Studio {
             }
             self.order
                 .retain(|n| s.regions.iter().any(|r| &r.name == n));
+            let first = self.song.is_none();
             self.song = Some(Arc::new(s));
             if let (Some(previous), Some(current)) = (prev_song.as_deref(), self.song.clone()) {
                 self.follow_agent_views(previous, &current);
+            }
+            if ev.opened {
+                self.restore_sessions(first || ev.reverted || self.saved_path.is_some());
             }
             if stop_order {
                 self.send(json!({"op":"stop"}));
@@ -960,6 +967,7 @@ impl Studio {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
         self.end_input(ctx);
+        self.autosave_sessions(ctx);
         // A release can occur in the Close frame.
         // Let every widget finish before deciding whether it is safe to exit.
         if ctx.input(|i| i.viewport().close_requested()) {

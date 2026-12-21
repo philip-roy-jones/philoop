@@ -1,7 +1,6 @@
 //! A session's conversation. Each run starts the harness fresh, so every
-//! request carries the session's earlier messages and replies. The
-//! conversation lasts until another song opens or Philoop quits and never
-//! enters the song.
+//! request carries the session's earlier messages and replies. Local
+//! history restores the conversation across restarts, outside the song.
 use super::*;
 use std::borrow::Cow;
 
@@ -9,38 +8,48 @@ use std::borrow::Cow;
 const TURNS: usize = 24;
 const CHARS: usize = 4000;
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) enum Turn {
     Musician(Sent),
     Agent(Reply),
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Sent {
     text: String,
-    // The attachments as sent, in order, still playable here.
+    // Recordings are temporary. Restored messages show their lengths.
+    #[serde(skip)]
     notes: Vec<AudioNote>,
     seconds: Vec<f64>,
     context: String,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Reply {
     harness: String,
     // The checked launch: program, arguments, working folder and the exact
-    // standard input. Details shows it with the log.
+    // standard input. Details and activity stay in memory for this run.
+    #[serde(skip)]
     sent: Value,
     // Grows while the harness runs.
     text: String,
+    #[serde(skip)]
     log: String,
     // What the agent is doing now, when its harness says.
+    #[serde(skip)]
     step: String,
     listening: Option<String>,
     // None while the harness runs.
     outcome: Option<Outcome>,
+    #[serde(skip)]
     started: bool,
     stopped: bool,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 enum Outcome {
     Answered,
+    Interrupted,
     Exited(String),
     Failed(String),
 }
@@ -58,6 +67,7 @@ impl Reply {
     fn summary(&self) -> Option<String> {
         match self.outcome.as_ref()? {
             Outcome::Answered => None,
+            Outcome::Interrupted => Some("Interrupted before finishing.".into()),
             _ if self.stopped => Some("Stopped before finishing.".into()),
             Outcome::Exited(status) => Some(status.clone()),
             Outcome::Failed(error) => Some(error.clone()),
@@ -104,6 +114,31 @@ impl Reply {
 }
 
 impl Session {
+    /// Restore complete message pairs. A partial answer keeps its text, but
+    /// only a new Send can start a harness.
+    pub(super) fn restore_turns(&mut self, mut turns: Vec<Turn>) -> anyhow::Result<()> {
+        for pair in turns.chunks_mut(2) {
+            let [Turn::Musician(sent), Turn::Agent(reply)] = pair else {
+                anyhow::bail!("Expected a message and reply in the saved conversation");
+            };
+            anyhow::ensure!(
+                !sent.text.trim().is_empty() || !sent.seconds.is_empty(),
+                "Empty message in the saved conversation"
+            );
+            anyhow::ensure!(
+                sent.seconds.len() <= philoop::note::MOST
+                    && sent
+                        .seconds
+                        .iter()
+                        .all(|s| (0.0..=philoop::note::SECONDS as f64).contains(s)),
+                "Invalid audio note lengths in the saved conversation"
+            );
+            reply.outcome.get_or_insert(Outcome::Interrupted);
+        }
+        self.turns = turns;
+        Ok(())
+    }
+
     /// What the browser calls it: its optional name, else the first line of
     /// its first message, else its chosen harness and model.
     pub(crate) fn title(&self) -> String {
@@ -477,6 +512,81 @@ mod tests {
 
     fn files(notes: &[AudioNote]) -> Vec<PathBuf> {
         notes.iter().map(|n| n.file.clone()).collect()
+    }
+
+    #[test]
+    fn local_history_keeps_full_turns_and_note_lengths_without_launch_details() {
+        let mut s = Session::new(1, String::new(), None);
+        let request = format!("Keep the kick. {}", "a".repeat(CHARS));
+        let answer = format!("Kept the kick. {}", "b".repeat(CHARS));
+        s.notes.push(recorded());
+        s.context = Some("Whole song".into());
+        let mut checked = review(&request, &[0.01]);
+        checked["listening"]["settings"] = json!({"secret":"private-config"});
+        s.post(&checked);
+        s.started();
+        s.finished(Finished {
+            reply: Some(answer.clone()),
+            log: Some("private-log".into()),
+            listening: Some("Heard one note.".into()),
+            success: Some(true),
+            ..Default::default()
+        });
+        let saved = serde_json::to_string(&s.turns).unwrap();
+        assert!(!saved.contains("private-") && !saved.contains("stdin"));
+        let mut restored = Session::new(2, String::new(), None);
+        restored
+            .restore_turns(serde_json::from_str(&saved).unwrap())
+            .unwrap();
+        let [Turn::Musician(sent), Turn::Agent(reply)] = restored.turns.as_slice() else {
+            panic!("expected a message and reply");
+        };
+        assert_eq!(sent.text, request);
+        assert_eq!(sent.context, "Whole song");
+        assert!(sent.notes.is_empty());
+        assert_eq!(sent.seconds, [0.01]);
+        assert_eq!(reply.harness, "Codex   ·   GPT-6.3 Astra");
+        assert_eq!(reply.text, answer);
+        assert_eq!(reply.listening.as_deref(), Some("Heard one note."));
+        assert!(!reply.has_details());
+        assert_eq!(restored.conversation(), s.conversation());
+    }
+
+    #[test]
+    fn restoring_a_partial_reply_keeps_its_text_and_ends_the_run() {
+        let mut s = Session::new(1, String::new(), None);
+        s.post(&review("Widen the chorus", &[]));
+        s.started();
+        s.streamed(
+            Some("I heard the doubles.".into()),
+            None,
+            Some("Editing".into()),
+        );
+        let saved = serde_json::to_vec(&s.turns).unwrap();
+        let mut restored = Session::new(2, String::new(), None);
+        restored
+            .restore_turns(serde_json::from_slice(&saved).unwrap())
+            .unwrap();
+        assert!(!restored.busy());
+        let earlier = restored.conversation().unwrap();
+        assert_eq!(earlier[1]["text"], "I heard the doubles.");
+        assert_eq!(earlier[1]["status"], "Interrupted before finishing.");
+    }
+
+    #[test]
+    fn malformed_turns_cannot_replace_a_conversation() {
+        let mut s = Session::new(1, String::new(), None);
+        s.post(&review("Keep the bass", &[]));
+        s.finished(Finished::default());
+        let earlier = s.conversation();
+        let mut bad = Session::new(2, String::new(), None);
+        bad.post(&review("Try this", &[-1.]));
+        assert!(s.restore_turns(bad.turns).is_err());
+        let mut broken = Session::new(3, String::new(), None);
+        broken.post(&review("Try this", &[]));
+        broken.turns.pop();
+        assert!(s.restore_turns(broken.turns).is_err());
+        assert_eq!(s.conversation(), earlier);
     }
 
     #[test]

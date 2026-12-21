@@ -4,6 +4,7 @@ use bridge::{Catalog, Provider};
 use rfd::FileDialog;
 use std::{path::Path, time::Instant};
 
+mod archive;
 pub(crate) mod brand;
 mod context;
 mod markdown;
@@ -62,8 +63,7 @@ fn bars(p: &Painter, wave: Rect, peaks: &[f32], recording: bool, played: Option<
 
 /// One conversation with the agent about the open song, with a composer and
 /// harness choice of its own. Created explicitly through the New session modal
-/// and listed under Agents in the browser. Sessions last until another song
-/// opens or Philoop quits, and never enter the song.
+/// and listed under Agents in the browser. Local history stays outside the song.
 pub(crate) struct Session {
     pub(crate) id: u64,
     /// Optional custom name given in the New session modal.
@@ -71,6 +71,8 @@ pub(crate) struct Session {
     /// The session can lose its harness if the selection is cleared or
     /// the program is no longer installed. Keep its drafts either way.
     pub(crate) provider: Option<Provider>,
+    // Only a fresh local scan can turn a saved preference into a provider.
+    pending_provider: Option<picker::Choice>,
     request: String,
     // Enter confirms an input method's candidate while it is being composed.
     composing: bool,
@@ -91,6 +93,7 @@ impl Session {
             id,
             name,
             provider,
+            pending_provider: None,
             request: String::new(),
             composing: false,
             notes: vec![],
@@ -196,6 +199,8 @@ pub struct Agent {
     history: Vec<String>,
     // This song's created sessions, oldest first. Empty until created.
     sessions: Vec<Session>,
+    archive: Option<archive::Store>,
+    pub(crate) history_error: Option<String>,
     // The session the browser shows, by ID.
     shown: Option<u64>,
     // The last session's ID.
@@ -226,6 +231,7 @@ impl Agent {
         self.sessions
             .push(Session::new(self.made, name.trim().to_owned(), provider));
         self.shown = Some(self.made);
+        self.changed();
         self.made
     }
 
@@ -262,6 +268,7 @@ impl Agent {
         }
         let error = self.finish_recording();
         self.shown = Some(id);
+        self.changed();
         error
     }
 
@@ -299,6 +306,7 @@ impl Agent {
         } else if self.shown == Some(id) {
             self.shown = Some(self.sessions[i.min(self.sessions.len() - 1)].id);
         }
+        self.changed();
         true
     }
 
@@ -326,11 +334,13 @@ impl Agent {
     /// in progress stops first, so the microphone never stays open out of view.
     pub fn switch(&mut self) -> Option<String> {
         let error = self.finish_recording();
+        let unsaved = self.history_error.take();
         self.playing = None;
         self.sessions.clear();
+        self.archive = None;
         self.shown = None;
         self.history.clear();
-        error
+        error.or(unsaved)
     }
 
     /// This song's edits in this session, newest first.
@@ -355,6 +365,7 @@ impl Agent {
             self.new_session();
         }
         self.shown_mut().unwrap().request = text.into();
+        self.changed();
     }
 
     #[cfg(test)]
@@ -562,8 +573,9 @@ impl Studio {
         let Some(session) = self.agent.shown else {
             return;
         };
-        if let Some(shown) = self.agent.shown_mut() {
+        if let Some(shown) = self.agent.shown_mut().filter(|s| s.unread) {
             shown.unread = false;
+            self.agent.changed();
         }
         self.agent_drop(ui, r);
         let p = ui.painter().clone();
@@ -836,6 +848,9 @@ impl Studio {
                                 }),
                         );
                         send_key = shown.send_key(&field);
+                        if field.changed() {
+                            self.agent.changed();
+                        }
                     }
                 });
         });
@@ -1245,6 +1260,7 @@ impl Studio {
             ev.status = None;
             return;
         }
+        let changed = ev.reviewed || ev.finished || ev.reply.is_some() || ev.listening.is_some();
         if ev.started {
             session.started();
         }
@@ -1271,6 +1287,9 @@ impl Studio {
             if let Some(status) = &mut ev.status {
                 *status = format!("{}   ·   {status}", session.title());
             }
+        }
+        if changed {
+            self.agent.changed();
         }
         if ev.reviewed {
             if let Some(review) = ev.review.take() {

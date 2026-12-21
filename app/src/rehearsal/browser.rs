@@ -7,6 +7,7 @@ use super::pages::{at, click, double_click, menu, saved};
 use super::*;
 use crate::fl::Label;
 use crate::windows::Win;
+use std::path::Path;
 
 /// Every text the next frame paints.
 fn texts(d: &mut Desktop) -> Vec<String> {
@@ -42,7 +43,7 @@ fn data_of(a: &Studio) -> &bridge::Pages {
 }
 
 /// A short stereo WAV at the song's rate.
-fn wav(path: &std::path::Path) {
+fn wav(path: &Path) {
     std::fs::write(
         path,
         philoop::listen::wav(48000, &vec![[0.25, -0.25]; 4800], false).unwrap(),
@@ -814,28 +815,139 @@ fn files_dropped_on_the_browser_join_the_session_or_places() {
     assert_eq!(d.app.agent.notes().len(), 2);
 }
 
+/// Keep the synthetic home across launches, giving each window a fresh
+/// context, authoring worker and working copy.
+fn start(home: &Path, song: Option<&Path>) -> Desktop {
+    let app = Studio::launch(
+        &Context::default(),
+        song.map(|p| p.as_os_str().to_owned()),
+        Some(home.to_owned()),
+        Output::Manual,
+    )
+    .unwrap();
+    let mut d = Desktop {
+        app,
+        dir: tempfile::tempdir().unwrap(),
+    };
+    d.app.restore_settings(home.join("settings.json"));
+    d.wait(|a| !a.opening() && a.song.is_some() && !a.reloading);
+    d.frame(vec![]);
+    d.check();
+    d
+}
+
+#[test]
+fn sessions_restore_per_song_with_the_selected_thread_and_respect_deletion() {
+    let home = tempfile::tempdir().unwrap();
+    let projects = tempfile::tempdir().unwrap();
+    let song = projects.path().join("Groove.phlp");
+    philoop::Desk::default()
+        .request(&json!({"op":"new","path":song}), false)
+        .unwrap();
+    let other = projects.path().join("Other").join("Groove.phlp");
+    std::fs::create_dir(other.parent().unwrap()).unwrap();
+    std::fs::copy(&song, &other).unwrap();
+    let original = philoop::hash(&song).unwrap();
+
+    let mut d = start(home.path(), Some(&song));
+    d.app.create_session("Drums".into(), None);
+    let drums = d.app.agent.shown().unwrap().id;
+    answered(&mut d, "Tighten the kick", "I shortened its tail.");
+    d.app.agent.write("Keep the snare dry");
+    d.app.create_session("Bass".into(), None);
+    d.app.agent.write("Round the bass");
+    d.app.show_session(drums);
+    d.wait(|a| !a.close_pending());
+    assert!(!d.draw_frame(vec![], true));
+    drop(d);
+    assert_eq!(philoop::hash(&song).unwrap(), original);
+
+    // Even an identical file with the same name has its own conversations.
+    let other_window = start(home.path(), Some(&other));
+    assert!(other_window.app.agent.sessions().is_empty());
+    drop(other_window);
+    let mut d = start(home.path(), Some(&song));
+    assert_eq!(d.app.agent.sessions().len(), 2);
+    let shown = d.app.agent.shown().unwrap();
+    assert_eq!(shown.title(), "Drums");
+    assert!(shown.mentions("Tighten the kick") && shown.mentions("shortened its tail"));
+    assert_eq!(d.app.agent.draft(), ("Keep the snare dry", 2));
+    assert!(!d.app.agent.busy());
+    let id = shown.id;
+    right_click(&mut d, &format!("browser-session-{id}"));
+    click(&mut d, &format!("browser-delete-session-{id}"));
+    drop(d);
+    let mut d = start(home.path(), Some(&song));
+    assert_eq!(d.app.agent.sessions().len(), 1);
+    let bass = d.app.agent.shown().unwrap();
+    assert_eq!(bass.title(), "Bass");
+    assert_eq!(d.app.agent.draft(), ("Round the bass", 0));
+    let id = bass.id;
+    right_click(&mut d, &format!("browser-session-{id}"));
+    click(&mut d, &format!("browser-delete-session-{id}"));
+    drop(d);
+    assert!(start(home.path(), Some(&song))
+        .app
+        .agent
+        .sessions()
+        .is_empty());
+}
+
+#[test]
+fn untitled_sessions_follow_first_save_and_save_as_keeps_independent_drafts() {
+    let home = tempfile::tempdir().unwrap();
+    let projects = tempfile::tempdir().unwrap();
+    let mut d = start(home.path(), None);
+    d.app.create_session("Chorus".into(), None);
+    let draft = "Double only the last line";
+    d.app.agent.write(draft);
+    drop(d);
+
+    let mut d = start(home.path(), None);
+    assert_eq!(d.app.agent.draft(), (draft, 0));
+    d.app.probes.save_path = Some(projects.path().join("Song.phlp"));
+    d.save_song();
+    let song = d.app.saved_path.clone().unwrap();
+    let bytes = std::fs::read(&song).unwrap();
+    assert!(!bytes.windows(draft.len()).any(|w| w == draft.as_bytes()));
+    drop(d);
+    let mut d = start(home.path(), None);
+    assert!(d.app.agent.sessions().is_empty());
+    d.app.create_session("Temporary".into(), None);
+    let old = d.workspace();
+    d.key(Key::N, Modifiers::COMMAND);
+    d.wait(|a| !a.opening() && a.song.as_ref().is_some_and(|s| s.workspace != old));
+    assert!(d.app.agent.sessions().is_empty());
+    drop(d);
+
+    let mut d = start(home.path(), Some(&song));
+    assert_eq!(d.app.agent.draft(), (draft, 0));
+    let remix = projects.path().join("Remix.phlp");
+    d.app.probes.save_path = Some(remix.clone());
+    d.key(Key::S, Modifiers::COMMAND | Modifiers::SHIFT);
+    d.wait(|a| !a.saving && !a.bridge.unsettled());
+    assert_eq!(
+        d.app.saved_path.as_ref(),
+        Some(&remix.canonicalize().unwrap())
+    );
+    assert_eq!(d.app.agent.draft(), (draft, 0));
+    d.app.agent.write("Now double the whole chorus");
+    drop(d);
+    assert_eq!(
+        start(home.path(), Some(&song)).app.agent.draft(),
+        (draft, 0)
+    );
+    assert_eq!(
+        start(home.path(), Some(&remix)).app.agent.draft(),
+        ("Now double the whole chorus", 0)
+    );
+}
+
 #[test]
 fn the_browser_keeps_its_places_width_and_label_across_launches() {
     let home = tempfile::tempdir().unwrap();
     let library = tempfile::tempdir().unwrap();
-    let start = |home: &std::path::Path| {
-        let app = Studio::launch(
-            &Context::default(),
-            None,
-            Some(home.to_owned()),
-            Output::Manual,
-        )
-        .unwrap();
-        let mut d = Desktop {
-            app,
-            dir: tempfile::tempdir().unwrap(),
-        };
-        d.app.restore_settings(home.join("settings.json"));
-        d.wait(|a| !a.opening() && a.song.is_some() && !a.reloading);
-        d.frame(vec![]);
-        d
-    };
-    let mut d = start(home.path());
+    let mut d = start(home.path(), None);
     d.app.probes.folder_path = Some(library.path().to_owned());
     click(&mut d, "browser-add-folder");
     // Dragging the browser's right edge widens it, and the line between its
@@ -849,7 +961,7 @@ fn the_browser_keeps_its_places_width_and_label_across_launches() {
     let sidebar = at(&d, "browser-split").x - d.app.fl.browser.rect.left();
     click(&mut d, "browser-audio effects");
     drop(d);
-    let mut again = start(home.path());
+    let mut again = start(home.path(), None);
     assert_eq!(again.app.fl.browser.folders, [library.path().to_owned()]);
     assert_eq!(again.app.fl.browser.label, Label::Effects);
     assert_eq!(again.app.fl.browser.rect.width(), width + 60.);
@@ -866,24 +978,7 @@ fn the_browser_keeps_its_places_width_and_label_across_launches() {
 #[test]
 fn dragging_the_browser_snaps_collapses_and_restores_like_fl_studio() {
     let home = tempfile::tempdir().unwrap();
-    let start = |home: &std::path::Path| {
-        let app = Studio::launch(
-            &Context::default(),
-            None,
-            Some(home.to_owned()),
-            Output::Manual,
-        )
-        .unwrap();
-        let mut d = Desktop {
-            app,
-            dir: tempfile::tempdir().unwrap(),
-        };
-        d.app.restore_settings(home.join("settings.json"));
-        d.wait(|a| !a.opening() && a.song.is_some() && !a.reloading);
-        d.frame(vec![]);
-        d
-    };
-    let mut d = start(home.path());
+    let mut d = start(home.path(), None);
     let initial = d.app.fl.browser.rect.width();
     let beside = d.app.fl.playlist_rect;
     let edge = at(&d, "browser-edge");
@@ -938,7 +1033,7 @@ fn dragging_the_browser_snaps_collapses_and_restores_like_fl_studio() {
 
     // Collapsed state survives a restart.
     drop(d);
-    let mut again = start(home.path());
+    let mut again = start(home.path(), None);
     assert!(again.app.fl.browser.collapsed);
     assert!(again.app.fl.browser.rect.width() <= 36.);
 

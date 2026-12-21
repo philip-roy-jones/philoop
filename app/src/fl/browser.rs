@@ -986,6 +986,10 @@ impl Studio {
                 ui.spacing_mut().item_spacing.y = 0.;
                 let w = r.width();
                 heading(ui, w, "Agents");
+                if let Some(error) = &self.agent.history_error {
+                    ui.label(RichText::new("History unavailable").small().color(ACCENT))
+                        .on_hover_text(error);
+                }
                 for session in self.agent.sessions() {
                     let id = session.id;
                     let title = session.title();
@@ -1094,11 +1098,14 @@ impl Studio {
             Some(Act::Session(id)) => self.show_session(id),
             Some(Act::NewSession) => self.open_new_session(),
             Some(Act::Delete(id)) => {
-                if self.agent.delete_session(id) && self.fl.browser.label == Label::Session {
-                    self.fl.browser.search.clear();
-                    if self.agent.shown().is_none() {
-                        self.browse(Label::Instruments);
+                if self.agent.delete_session(id) {
+                    if self.fl.browser.label == Label::Session {
+                        self.fl.browser.search.clear();
+                        if self.agent.shown().is_none() {
+                            self.browse(Label::Instruments);
+                        }
                     }
+                    self.flush_sessions();
                 }
             }
             Some(Act::Label(label)) => {

@@ -39,6 +39,8 @@ The browser on the left lists Philoop's instruments and effects, your sample fol
 
 To [work on several ideas at once](docs/editor.md#run-several-agent-sessions), send a request in another session while the first one runs. Click a session under **Agents** to follow its reply or stop it. Each session keeps its own conversation and audio notes. All sessions edit the same working copy.
 
+Reopen the song to [resume a conversation](docs/editor.md#resume-a-conversation). Philoop saves messages and text drafts automatically in `Agent sessions` in Philoop's home, separate from the `.phlp` file. Audio notes are temporary.
+
 ## Reference
 
 | Goal | Guide |
