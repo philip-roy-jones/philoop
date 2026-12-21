@@ -92,7 +92,8 @@ impl Studio {
         } else {
             self.stop_transport();
         }
-        if self.agent.running {
+        if self.agent.busy() {
+            self.agent.stop_all();
             self.bridge.revoke();
         }
     }
@@ -164,6 +165,7 @@ impl Studio {
             || self.saving
             || self.gesture.is_some()
             || self.playing
+            || self.agent.busy()
             || (self.bridge.blocks_switch() && !self.bridge.opening())
     }
 
@@ -179,6 +181,9 @@ impl Studio {
         let op = cmd["op"].as_str().unwrap_or_default().to_owned();
         let op = op.as_str();
         let load = matches!(op, "new" | "open");
+        let session = cmd["session"]
+            .as_u64()
+            .filter(|_| matches!(op, "review" | "run_harness"));
         if load && cmd.get("work_root").is_none() {
             if let Some(home) = &self.home {
                 cmd["work_root"] = json!(philoop::untitled::root(home));
@@ -230,15 +235,9 @@ impl Studio {
                         self.status = "Save cancelled".into();
                     }
                     let message = "Finish the edit and wait for it to save. Stop playback before switching songs.";
-                    if op == "run_harness" {
-                        // Never sent. The message returns to the composer.
-                        self.agent.finished(agent::Finished {
-                            error: Some(message.into()),
-                            ..Default::default()
-                        });
-                    }
-                    if op == "review" {
-                        self.agent.unsend();
+                    if let Some(id) = session {
+                        self.bridge.revoke_session(id);
+                        self.agent.unsent(id, message);
                     }
                     self.dialog = Dialog::Error(message.into());
                     return;
@@ -253,8 +252,6 @@ impl Studio {
         }
         let export = op == "export";
         let save = op == "save_song";
-        let run = op == "run_harness";
-        let check = op == "review";
         if let Some(song) = &self.song {
             if cmd.get("token").is_none() {
                 cmd["token"] = json!(song.token)
@@ -275,14 +272,9 @@ impl Studio {
                 self.refresh_in_flight = false;
                 self.refresh_queued = false;
             }
-            if run {
-                self.agent.finished(agent::Finished {
-                    error: Some(e.to_string()),
-                    ..Default::default()
-                });
-            }
-            if check {
-                self.agent.unsend();
+            if let Some(id) = session {
+                self.bridge.revoke_session(id);
+                self.agent.unsent(id, &e.to_string());
             }
             self.dialog = Dialog::Error(e.to_string());
         }
@@ -526,7 +518,7 @@ impl Studio {
     /// stopped, because hearing it takes the output from the song.
     pub fn note_epoch(&self) -> Option<u64> {
         self.reference_epoch
-            .filter(|_| !self.playing && !self.agent.running)
+            .filter(|_| !self.playing && !self.agent.busy())
     }
 
     /// Latch before egui layout, authoring messages or queued save feedback.
@@ -538,7 +530,7 @@ impl Studio {
         // A Stop in this batch, or a reply processed before layout, must
         // never turn an edit made during playback into standalone listening.
         self.reference_epoch =
-            if input.focused && !self.playing && !self.agent.running && !self.opening() {
+            if input.focused && !self.playing && !self.agent.busy() && !self.opening() {
                 self.control.as_ref().map(Control::epoch)
             } else {
                 None

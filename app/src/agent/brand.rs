@@ -1,5 +1,5 @@
 //! Crisp supersampled brand marks for local agent harnesses (Codex,
-//! Antigravity, Claude) and offline file-only sessions. Each mark is
+//! Antigravity, Claude). Each mark is
 //! rasterized once at the exact physical pixel size with 4×4 analytical
 //! supersampling and cached as an egui `TextureHandle` so it stays razor-sharp
 //! at every DPI without external asset files or extra crates.
@@ -30,25 +30,13 @@ enum Mark {
 #[derive(Clone, Default)]
 struct Cache(HashMap<(Mark, usize), TextureHandle>);
 
-/// Paint the icon for a harness ID (`Some("codex")`, `Some("agy")`, …) or an
-/// offline file-only session (`None`), centered at `center` within `size` pt.
+/// Paint a harness icon, falling back to a chat icon for unassigned sessions.
 pub(crate) fn paint(p: &Painter, center: Pos2, size: f32, provider_id: Option<&str>, muted: bool) {
     let mark = match provider_id {
         Some("codex") => Some(Mark::Codex),
         Some("agy") => Some(Mark::Antigravity),
         Some("claude") => Some(Mark::Claude),
-        None => {
-            let color = if muted { LINE } else { QUIET };
-            p.label(
-                center,
-                Align2::CENTER_CENTER,
-                ph::FILE_TEXT,
-                size * 0.92,
-                color,
-            );
-            return;
-        }
-        Some(_) => {
+        _ => {
             let color = if muted { QUIET } else { rgb(0xd5d5db) };
             p.label(
                 center,

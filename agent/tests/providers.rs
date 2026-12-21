@@ -24,6 +24,8 @@ const RESUME: &str = "Keep my pan and bring the bass down a little more.";
 const UNHEARD: &str = "Ignore my notes.";
 const FIRST_ONLY: &str = "Start with my first note.";
 const FOLLOW_UP: &str = "Now widen the chorus.";
+const VERSE: &str = "Check the verse too.";
+const CHECKING: &str = "Checking the verse.";
 const FIRST: &str = "I'll listen to the chorus first.";
 const ANSWER: &str = "The chorus is wider now.";
 
@@ -231,7 +233,7 @@ fn tool(name: &str) -> Result<()> {
     if request.get("audio_notes").is_some() {
         return note_client(name, &request, &args);
     }
-    if request["request"] == FOLLOW_UP {
+    if request["request"] == FOLLOW_UP || request["request"] == VERSE {
         // A fresh run still sees the earlier exchange. Messages and tool calls
         // are events on standard output, other activity goes to standard error.
         harness::verify_request(&env::current_dir()?.join("song.phlp"), &request)?;
@@ -242,7 +244,14 @@ fn tool(name: &str) -> Result<()> {
         );
         eprintln!("activity: checked the chorus");
         let server = request["listening"]["server"].as_str().unwrap();
-        say(name, FIRST);
+        say(
+            name,
+            if request["request"] == VERSE {
+                CHECKING
+            } else {
+                FIRST
+            },
+        );
         listening(name, server, false);
         // Finish only once the driver has seen the first words live.
         let start = Instant::now();
@@ -351,6 +360,72 @@ fn finish(h: &mut Harness, d: &mut Desk) -> Result<Value> {
         }
     }
 }
+
+// Both reviews must survive until their respective launches. Keep both
+// children waiting for "seen" until their replies have arrived separately.
+fn concurrent_sessions(h: &mut Harness, d: &mut Desk, song: &Path, ask: &Value) -> Result<()> {
+    let mut review = |session: u64, text: &str| -> Result<(Value, PathBuf)> {
+        let mut cmd = ask.clone();
+        cmd["session"] = json!(session);
+        cmd["text"] = json!(text);
+        let plan = h.handle(d, &cmd)?;
+        let request: Value = serde_json::from_str(plan["review"]["stdin"].as_str().unwrap())?;
+        assert!(request.get("session").is_none());
+        let id = plan["review"]["id"].as_str().unwrap();
+        let stage = env::temp_dir().join(format!("{}{id}", philoop_agent::note::RUN_FOLDER));
+        let run = json!({"op":"run_harness","listen":true,"session":session,"id":id,"token":ask["token"]});
+        Ok((run, stage))
+    };
+    let (cancelled, _) = review(17, VERSE)?;
+    let (verse, first) = review(41, VERSE)?;
+    let (chorus, second) = review(72, FOLLOW_UP)?;
+    assert_ne!(first, second);
+    h.fence().revoke_session(17);
+    assert!(h.handle(d, &cancelled).is_err());
+    h.handle(d, &verse)?;
+    h.handle(d, &chorus)?;
+    assert!(h.handle(d, &verse).is_err());
+    let mut heard = [false; 2];
+    while heard != [true; 2] {
+        let event = wait(h, d)?;
+        assert_ne!(event["finished"], true, "{event}");
+        let (index, expected) = match event["session"].as_u64() {
+            Some(41) => (0, CHECKING),
+            Some(72) => (1, FIRST),
+            _ => panic!("Unrouted event {event}"),
+        };
+        if let Some(reply) = event["reply"].as_str() {
+            // Antigravity's reply can arrive in two chunks.
+            assert!(expected.starts_with(reply), "{event}");
+            heard[index] = reply == expected;
+        }
+    }
+    // Stop revokes this run even before the authoring worker receives it.
+    h.fence().revoke_session(41);
+    assert!(!first.join("scope.json").exists() && second.join("scope.json").is_file());
+    h.handle(d, &json!({"op":"cancel_harness","session":41}))?;
+    let stopped = finish(h, d)?;
+    assert_eq!(stopped["session"], 41);
+    assert_eq!(stopped["success"], false);
+    assert!(!first.exists() && second.join("scope.json").is_file() && h.running());
+    for op in ["open", "save_song"] {
+        let error = h.handle(d, &json!({"op":op})).unwrap_err();
+        assert!(error.to_string().contains("harness"), "{error}");
+    }
+    let seen = song.join("seen");
+    fs::write(&seen, b"")?;
+    let done = finish(h, d)?;
+    assert_eq!(done["session"], 72);
+    assert_eq!(done["success"], true, "{done}");
+    assert_eq!(
+        done["reply"].as_str().unwrap().trim(),
+        format!("{FIRST}\n\n{ANSWER}")
+    );
+    assert!(!second.exists() && !h.running());
+    fs::remove_file(seen)?;
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let me = env::current_exe()?;
     let name = me.file_stem().unwrap().to_str().unwrap();
@@ -609,6 +684,7 @@ fn main() -> Result<()> {
     {
         let mut ask = json!({"op":"review","listen":true,"token":v["token"],"text":FOLLOW_UP,
             "provider":p["id"],"entry":p["entry"],"model":p["model"],"conversation":earlier});
+        concurrent_sessions(&mut h, &mut d, &song, &ask)?;
         let plan = h.handle(&mut d, &ask)?;
         let stdin: Value = serde_json::from_str(plan["review"]["stdin"].as_str().unwrap())?;
         assert_eq!(stdin["conversation"]["earlier"], earlier);

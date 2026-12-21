@@ -2,6 +2,7 @@
 //! The launch plan lives only in this process and is consumed exactly once.
 use super::*;
 use std::{
+    collections::{BTreeMap, VecDeque},
     env,
     process::{Child, Command, Stdio},
     thread,
@@ -641,7 +642,6 @@ struct Review {
     notes: Vec<Vec<u8>>,
     // The reviewed arguments choose how the harness reports.
     events: Events,
-    epoch: u64,
 }
 fn pin(path: &Path) -> Result<(PathBuf, String)> {
     Ok((path.into(), hash(path)?))
@@ -848,7 +848,7 @@ fn review(desk: &Desk, cmd: &Value, earlier: Option<Value>, path_only: bool) -> 
         host.clone()
     };
     data["listening"] = json!({"server":server,"tool":"listen","rate":v["rate"],"max_windows":64,"max_seconds":15,"philoop_agent":agent_host,
-        "workflow":"Verify the approved workspace independently. Use philoop_agent JSON lines on stdin with op describe (for Playlist ops, PACT DSP syntax, pact_ui monolithic faceplate schema, and oac_view_schema for plugin_view) and op open with the absolute path. Check token and digest, call listen before editing. You can synthesize portable PACT instruments and effects with pact_compile, add_track with kind instrument or instrument (pact_source + optional pact_ui bespoke monolithic faceplate + optional pact_theme modular OAC style), and add_effect. Use OAC (plugin_inspect, plugin_set, plugin_tool) to control plugins headlessly, and use plugin_view only when surfacing a temporary focused agent micro-UI for the musician (which automatically opens in the foreground styled with the plugin's modular theme). Preserve IDs. Repeat listen on the new revision and compare audio. Explain the changes and controls. Never use a device or send other files."});
+        "workflow":"Verify the approved workspace independently. Use philoop_agent JSON lines on stdin with op describe (for Playlist ops, PACT DSP syntax, pact_ui monolithic faceplate schema, and oac_view_schema for plugin_view) and op open with the absolute path. Check token and digest, call listen before editing. Other sessions may edit the same song. On a conflict or a revision you have not heard, inspect the latest score and ask before replacing another writer's work. You can synthesize portable PACT instruments and effects with pact_compile, add_track with kind instrument or instrument (pact_source + optional pact_ui bespoke monolithic faceplate + optional pact_theme modular OAC style), and add_effect. Use OAC (plugin_inspect, plugin_set, plugin_tool) to control plugins headlessly, and use plugin_view only when surfacing a temporary focused agent micro-UI for the musician (which automatically opens in the foreground styled with the plugin's modular theme). Preserve IDs. Repeat listen on the new revision and compare audio. Explain the changes and controls. Never use a device or send other files."});
     if key == "codex" {
         data["listening"]["code_mode"] = json!("In Code Mode, use audio(block) for MCP audio and text(block.text) for metadata. Never print base64.");
     } else {
@@ -882,37 +882,41 @@ fn review(desk: &Desk, cmd: &Value, earlier: Option<Value>, path_only: bool) -> 
         } else {
             Events::Antigravity
         },
-        epoch: 0,
     })
 }
 
 #[derive(Default)]
 pub struct Harness {
     path_only: bool,
-    review: Option<Review>,
     catalog: Value,
     tools: Vec<(PathBuf, String)>,
-    active: Option<Job>,
-    listening_path: Option<PathBuf>,
-    // How many audio notes the active run offered.
-    notes: usize,
+    active: VecDeque<Active>,
     installer: Option<Job>,
     fence: Fence,
+}
+
+struct Active {
+    session: u64,
+    job: Job,
+    listening_path: PathBuf,
+    notes: usize,
 }
 
 /// Independent of the serial authoring queue. Dropping the exclusive lock
 /// revokes both existing and freshly started listeners, even after a crash.
 #[derive(Default, Clone)]
-pub struct Fence(Arc<Mutex<Run>>);
-#[derive(Default)]
-struct Run {
-    epoch: u64,
-    lease: Option<(fs::File, PathBuf, Arc<Mutex<Child>>)>,
+pub struct Fence(Arc<Mutex<BTreeMap<u64, Run>>>);
+
+// Only the serial author can add a session or advance its state. A Stop
+// removes its entry, even during review or staging, so it cannot launch.
+enum Run {
+    Preparing,
+    Reviewed(Box<Review>),
+    Listening(fs::File, PathBuf, Arc<Mutex<Child>>),
 }
 impl Run {
-    fn revoke(&mut self) {
-        self.epoch += 1;
-        if let Some((file, scope, child)) = self.lease.take() {
+    fn revoke(self) {
+        if let Self::Listening(file, scope, child) = self {
             drop(file);
             let _ = fs::remove_file(&scope);
             let _ = fs::remove_dir_all(scope.with_file_name("mcp").join("audio"));
@@ -922,12 +926,22 @@ impl Run {
 }
 impl Fence {
     pub fn revoke(&self) {
-        self.0.lock().unwrap().revoke()
+        let runs = std::mem::take(&mut *self.0.lock().unwrap());
+        for run in runs.into_values() {
+            run.revoke();
+        }
+    }
+
+    pub fn revoke_session(&self, session: u64) {
+        let run = self.0.lock().unwrap().remove(&session);
+        if let Some(run) = run {
+            run.revoke();
+        }
     }
 
     // A large import can occupy the authoring worker long after the selected
     // process exits. A descendant may also keep its output pipe open.
-    fn watch(&self, child: Arc<Mutex<Child>>) -> Result<()> {
+    fn watch(&self, session: u64, child: Arc<Mutex<Child>>) -> Result<()> {
         #[cfg(windows)]
         let handle = {
             use std::os::windows::io::AsHandle;
@@ -949,13 +963,13 @@ impl Fence {
                 while matches!(child.lock().unwrap().try_wait(), Ok(None)) {
                     thread::sleep(Duration::from_millis(2));
                 }
-                let mut run = fence.0.lock().unwrap();
-                if run
-                    .lease
-                    .as_ref()
-                    .is_some_and(|(_, _, current)| Arc::ptr_eq(current, &child))
-                {
-                    run.revoke();
+                // A follow-up in this session may already have started.
+                let mut runs = fence.0.lock().unwrap();
+                if matches!(
+                    runs.get(&session),
+                    Some(Run::Listening(_, _, current)) if Arc::ptr_eq(current, &child)
+                ) {
+                    runs.remove(&session).unwrap().revoke();
                 }
             })?;
         Ok(())
@@ -981,15 +995,27 @@ impl Job {
         let _ = child.kill();
         let _ = child.wait();
     }
+    fn output(&self) -> (String, String) {
+        // A descendant can keep the pipe open. Give the reader time to
+        // drain without waiting indefinitely for unrelated processes.
+        for _ in 0..20 {
+            if self.readers.is_finished() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let t = self.transcript.lock().unwrap();
+        (t.reply.clone(), t.log.clone())
+    }
 }
 impl Drop for Harness {
     fn drop(&mut self) {
         self.fence.revoke();
-        for j in [&mut self.active, &mut self.installer]
-            .into_iter()
-            .flatten()
-        {
-            j.stop()
+        for active in &mut self.active {
+            active.job.stop();
+        }
+        if let Some(job) = &mut self.installer {
+            job.stop();
         }
     }
 }
@@ -1043,20 +1069,35 @@ impl Harness {
 
     /// Whether a harness run is active, so its reply may be growing.
     pub fn running(&self) -> bool {
-        self.active.is_some()
+        !self.active.is_empty()
     }
+
+    /// Review, launch and cancel take an optional desktop session number.
+    /// Callers with one conversation can keep using the default session 0.
     pub fn handle(&mut self, desk: &mut Desk, cmd: &Value) -> Result<Value> {
         let op = field(cmd, "op")?;
-        if op == "cancel_harness" {
-            self.fence.revoke();
-            if let Some(j) = &mut self.active {
-                j.stop()
+        if matches!(op, "review" | "run_harness" | "cancel_harness") {
+            let mut message = cmd.clone();
+            let session = match message.as_object_mut().unwrap().remove("session") {
+                Some(id) => id.as_u64().context("Invalid agent session")?,
+                None => 0,
+            };
+            let active = self.active.iter_mut().find(|run| run.session == session);
+            if op == "cancel_harness" {
+                self.fence.revoke_session(session);
+                if let Some(run) = active {
+                    run.job.stop();
+                }
+                return Ok(json!({}));
             }
-            return Ok(json!({}));
+            ensure!(active.is_none(), "Stop this session's active harness first");
+            return self
+                .message(desk, session, message)
+                .inspect_err(|_| self.fence.revoke_session(session));
         }
+        ensure!(cmd.get("session").is_none(), "Unexpected agent session");
         ensure!(
-            self.active.is_none()
-                || !matches!(op, "new" | "open" | "review" | "run_harness" | "save_song"),
+            !self.running() || !matches!(op, "new" | "open" | "save_song"),
             "Stop the active harness first"
         );
         match op {
@@ -1140,105 +1181,10 @@ impl Harness {
                 )?);
                 Ok(json!({}))
             }
-            "review" => {
-                self.review = None;
-                // Earlier messages are context for the harness, not part of the request.
-                let mut stripped = cmd.clone();
-                let earlier = stripped
-                    .as_object_mut()
-                    .context("Expected a request")?
-                    .remove("conversation")
-                    .map(conversation)
-                    .transpose()?;
-                let mut plan = review(desk, &stripped, earlier, self.path_only)?;
-                plan.epoch = self.fence.0.lock().unwrap().epoch;
-                let result = json!({"review":plan.info});
-                self.review = Some(plan);
-                Ok(result)
-            }
-            "run_harness" => {
-                let plan = self.review.take().context("Send the message again")?;
-                let parent = desk.view(cmd)?;
-                let listening = PathBuf::from(field(&plan.scope, "workspace")?);
-                let v = snapshot(&listening, Some(field(&plan.scope, "token")?))?;
-                ensure!(
-                    parent["token"] == plan.parent_token
-                        && cmd["id"] == plan.info["id"]
-                        && cmd["listen"] == true
-                        && plan.scope["token"] == v["token"]
-                        && plan.scope["digest"] == v["digest"]
-                        && listening.parent() == desk.path()?.parent(),
-                    "The song changed. Send the message again."
-                );
-                verify(&plan.pins)?;
-                let argv: Vec<String> = serde_json::from_value(plan.info["argv"].clone())?;
-                let mut c = program(Path::new(&argv[0]));
-                let cwd = desk.path()?.parent().unwrap();
-                c.args(&argv[1..])
-                    .current_dir(if plan.events == Events::Antigravity {
-                        plain_path(cwd)
-                    } else {
-                        cwd.to_path_buf()
-                    });
-                let stage = note::Folder::new(plan.folder.clone())?;
-                let lease = fs::File::create_new(plan.folder.join("owner.lock"))?;
-                lease.try_lock()?;
-                let mcp_config = &plan.info["listening"]["mcp_config"];
-                if !mcp_config.is_null() {
-                    let agents = plan.folder.join("mcp/.agents");
-                    fs::create_dir_all(&agents)?;
-                    fresh(
-                        &agents.join("mcp_config.json"),
-                        &serde_json::to_vec(mcp_config)?,
-                    )?;
-                }
-                let settings = &plan.info["listening"]["settings"];
-                if !settings.is_null() {
-                    let file = plan.folder.join("settings.json");
-                    fresh(&file, &serde_json::to_vec(settings)?)?;
-                }
-                // The listener checks these private copies against the reviewed digests.
-                for (i, bytes) in plan.notes.iter().enumerate() {
-                    fresh(&plan.folder.join(listen::note_file(i + 1)), bytes)?;
-                }
-                let scope = plan.folder.join("scope.json");
-                let mut run = self.fence.0.lock().unwrap();
-                ensure!(plan.epoch == run.epoch, "Listening request cancelled");
-                let raw_stdin = field(&plan.info, "stdin")?.to_owned();
-                let input = if plan.events == Events::Antigravity {
-                    let prompt = format!("Follow the Philoop JSON request.\n\n{raw_stdin}");
-                    format!("{}\n", json!({"event":"user","message":{"content":prompt}}))
-                } else {
-                    raw_stdin
-                };
-                let mut job = spawn(c, plan.folder, Some(input), plan.events, None)?;
-                job.cleanup = Some(stage);
-                let mut permission = plan.scope;
-                permission["harness_pid"] = json!(job.child.lock().unwrap().id());
-                run.lease = Some((lease, scope.clone(), job.child.clone()));
-                drop(run);
-                let publish = || -> Result<()> {
-                    fresh(&scope, &serde_json::to_vec(&permission)?)?;
-                    ensure!(
-                        self.fence.0.lock().unwrap().epoch == plan.epoch,
-                        "Listening request cancelled"
-                    );
-                    self.fence.watch(job.child.clone())
-                };
-                if let Err(e) = publish() {
-                    self.fence.revoke();
-                    job.stop();
-                    return Err(e);
-                }
-                self.listening_path = Some(listening);
-                self.notes = plan.notes.len();
-                self.active = Some(job);
-                Ok(json!({"started":true}))
-            }
             _ => {
                 let mut result = desk.request(cmd, true)?;
                 if result["opened"] == true {
-                    self.review = None;
+                    self.fence.revoke();
                     self.catalog = Value::Null
                 }
                 if (crate::PLANNED.contains(&op)
@@ -1277,78 +1223,202 @@ impl Harness {
             }
         }
     }
-    pub fn poll(&mut self, desk: &mut Desk) -> Result<Option<Value>> {
-        for install in [false, true] {
-            let slot = if install {
-                &mut self.installer
+
+    fn message(&mut self, desk: &Desk, session: u64, mut cmd: Value) -> Result<Value> {
+        if cmd["op"] == "review" {
+            self.fence.0.lock().unwrap().insert(session, Run::Preparing);
+            // Earlier messages are context for the harness, not part of the request.
+            let earlier = cmd
+                .as_object_mut()
+                .context("Expected a request")?
+                .remove("conversation")
+                .map(conversation)
+                .transpose()?;
+            let plan = review(desk, &cmd, earlier, self.path_only)?;
+            let result = json!({"review":plan.info});
+            let mut runs = self.fence.0.lock().unwrap();
+            let run = runs
+                .get_mut(&session)
+                .context("Listening request cancelled")?;
+            *run = Run::Reviewed(Box::new(plan));
+            return Ok(result);
+        }
+
+        let plan = {
+            let mut runs = self.fence.0.lock().unwrap();
+            let run = runs.get_mut(&session).context("Send the message again")?;
+            let Run::Reviewed(plan) = std::mem::replace(run, Run::Preparing) else {
+                bail!("Send the message again");
+            };
+            *plan
+        };
+        let parent = desk.view(&cmd)?;
+        let listening = PathBuf::from(field(&plan.scope, "workspace")?);
+        let v = snapshot(&listening, Some(field(&plan.scope, "token")?))?;
+        ensure!(
+            parent["token"] == plan.parent_token
+                && cmd["id"] == plan.info["id"]
+                && cmd["listen"] == true
+                && plan.scope["token"] == v["token"]
+                && plan.scope["digest"] == v["digest"]
+                && listening.parent() == desk.path()?.parent(),
+            "The song changed. Send the message again."
+        );
+        verify(&plan.pins)?;
+        let argv: Vec<String> = serde_json::from_value(plan.info["argv"].clone())?;
+        let mut c = program(Path::new(&argv[0]));
+        let cwd = desk.path()?.parent().unwrap();
+        c.args(&argv[1..])
+            .current_dir(if plan.events == Events::Antigravity {
+                plain_path(cwd)
             } else {
-                &mut self.active
-            };
-            let Some(j) = slot.as_mut() else { continue };
-            if j.install.is_some() && j.started.elapsed() > Duration::from_secs(300) {
-                j.stop()
+                cwd.to_path_buf()
+            });
+        let stage = note::Folder::new(plan.folder.clone())?;
+        let lease = fs::File::create_new(plan.folder.join("owner.lock"))?;
+        lease.try_lock()?;
+        let mcp_config = &plan.info["listening"]["mcp_config"];
+        if !mcp_config.is_null() {
+            let agents = plan.folder.join("mcp/.agents");
+            fs::create_dir_all(&agents)?;
+            fresh(
+                &agents.join("mcp_config.json"),
+                &serde_json::to_vec(mcp_config)?,
+            )?;
+        }
+        let settings = &plan.info["listening"]["settings"];
+        if !settings.is_null() {
+            let file = plan.folder.join("settings.json");
+            fresh(&file, &serde_json::to_vec(settings)?)?;
+        }
+        // The listener checks these private copies against the reviewed digests.
+        for (i, bytes) in plan.notes.iter().enumerate() {
+            fresh(&plan.folder.join(listen::note_file(i + 1)), bytes)?;
+        }
+        let scope = plan.folder.join("scope.json");
+        let raw_stdin = field(&plan.info, "stdin")?.to_owned();
+        let input = if plan.events == Events::Antigravity {
+            let prompt = format!("Follow the Philoop JSON request.\n\n{raw_stdin}");
+            format!("{}\n", json!({"event":"user","message":{"content":prompt}}))
+        } else {
+            raw_stdin
+        };
+        let mut runs = self.fence.0.lock().unwrap();
+        let run = runs
+            .get_mut(&session)
+            .context("Listening request cancelled")?;
+        let mut job = spawn(c, plan.folder, Some(input), plan.events, None)?;
+        job.cleanup = Some(stage);
+        let mut permission = plan.scope;
+        permission["harness_pid"] = json!(job.child.lock().unwrap().id());
+        *run = Run::Listening(lease, scope.clone(), job.child.clone());
+        drop(runs);
+        let publish = || -> Result<()> {
+            fresh(&scope, &serde_json::to_vec(&permission)?)?;
+            ensure!(
+                self.fence.0.lock().unwrap().contains_key(&session),
+                "Listening request cancelled"
+            );
+            self.fence.watch(session, job.child.clone())
+        };
+        if let Err(e) = publish() {
+            self.fence.revoke_session(session);
+            job.stop();
+            return Err(e);
+        }
+        self.active.push_back(Active {
+            session,
+            job,
+            listening_path: listening,
+            notes: plan.notes.len(),
+        });
+        Ok(json!({"started":true}))
+    }
+
+    fn poll_install(&mut self, desk: &mut Desk) -> Result<Option<Value>> {
+        let Some(j) = &mut self.installer else {
+            return Ok(None);
+        };
+        if j.started.elapsed() > Duration::from_secs(300) {
+            j.stop();
+        }
+        let Some(status) = j.child.lock().unwrap().try_wait()? else {
+            return Ok(None);
+        };
+        let job = self.installer.take().unwrap();
+        let (reply, log) = job.output();
+        let installed = if status.success() {
+            job.install.context("Missing installation plan")?.commit()
+        } else {
+            Err(anyhow::anyhow!("npm exited with {status}. {reply}{log}"))
+        };
+        let mut result = self.handle(desk, &json!({"op":"discover_harnesses"}))?;
+        result["setup_finished"] = json!(true);
+        result["setup_failed"] = json!(installed.is_err());
+        result["setup_message"] = match installed {
+            Ok(()) => json!("Installed. Select Use to choose the harness."),
+            Err(e) => json!(format!("Installation failed. {e:#}")),
+        };
+        Ok(Some(result))
+    }
+
+    /// Return one update, rotating after every check so a busy conversation
+    /// cannot delay another's reply indefinitely. Installation is shared.
+    pub fn poll(&mut self, desk: &mut Desk) -> Result<Option<Value>> {
+        match self.poll_install(desk) {
+            Ok(Some(result)) => return Ok(Some(result)),
+            Err(e) => {
+                if let Some(mut job) = self.installer.take() {
+                    job.stop();
+                }
+                return Ok(Some(json!({
+                    "setup_failed":true,"setup_finished":true,"setup_message":format!("{e:#}")
+                })));
             }
-            let status = j.child.lock().unwrap().try_wait()?;
-            if !install && status.is_none() {
-                // The reply, log and step as they grow, with listening progress.
-                let mut update = j.transcript.lock().unwrap().update();
-                if let Some(p) = preview_report(&j.stage) {
-                    if p != j.progress {
-                        j.progress = p;
-                        let summary = preview_summary(&j.progress, self.notes);
-                        update.insert("listening".into(), json!(summary));
+            Ok(None) => {}
+        }
+        for _ in 0..self.active.len() {
+            let mut run = self.active.pop_front().unwrap();
+            let session = run.session;
+            let j = &mut run.job;
+            let status = j.child.lock().unwrap().try_wait();
+            let status = match status {
+                Ok(None) => {
+                    let mut update = j.transcript.lock().unwrap().update();
+                    if let Some(p) = preview_report(&j.stage) {
+                        if p != j.progress {
+                            j.progress = p;
+                            let summary = preview_summary(&j.progress, run.notes);
+                            update.insert("listening".into(), json!(summary));
+                        }
                     }
+                    self.active.push_back(run);
+                    if !update.is_empty() {
+                        update.insert("session".into(), json!(session));
+                        return Ok(Some(Value::Object(update)));
+                    }
+                    continue;
                 }
-                if !update.is_empty() {
-                    return Ok(Some(Value::Object(update)));
+                Ok(Some(status)) => status,
+                Err(e) => {
+                    self.fence.revoke_session(session);
+                    j.stop();
+                    return Ok(Some(
+                        json!({"session":session,"error":format!("{e:#}"),"finished":true}),
+                    ));
                 }
-            }
-            let Some(status) = status else {
-                continue;
             };
-            if !install {
-                self.fence.revoke();
-            }
-            let j = slot.take().unwrap();
-            // A descendant can keep the pipe open. Give the reader time to
-            // drain without waiting indefinitely for unrelated processes.
-            for _ in 0..20 {
-                if j.readers.is_finished() {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(5));
-            }
-            let (reply, log) = {
-                let t = j.transcript.lock().unwrap();
-                (t.reply.clone(), t.log.clone())
-            };
-            if let Some(setup) = j.install {
-                let installed = if status.success() {
-                    setup.commit()
-                } else {
-                    Err(anyhow::anyhow!("npm exited with {status}. {reply}{log}"))
-                };
-                let mut result = self.handle(desk, &json!({"op":"discover_harnesses"}))?;
-                result["setup_finished"] = json!(true);
-                result["setup_failed"] = json!(installed.is_err());
-                result["setup_message"] = match installed {
-                    Ok(()) => json!("Installed. Select Use to choose the harness."),
-                    Err(e) => json!(format!("Installation failed. {e:#}")),
-                };
-                return Ok(Some(result));
-            }
-            let progress = preview_report(&j.stage).unwrap_or(j.progress);
-            drop(j.cleanup);
-            let ws = self
-                .listening_path
-                .take()
-                .context("Missing listening workspace")?;
-            let digest = snapshot(&ws, None)
+            self.fence.revoke_session(session);
+            let (reply, log) = j.output();
+            let progress = preview_report(&j.stage).unwrap_or_else(|| j.progress.take());
+            drop(j.cleanup.take());
+            let ws = &run.listening_path;
+            let digest = snapshot(ws, None)
                 .ok()
                 .and_then(|v| v["digest"].as_str().map(str::to_owned));
-            let summary = final_preview(&ws, &progress, std::mem::take(&mut self.notes));
+            let summary = final_preview(ws, &progress, run.notes);
             return Ok(Some(
-                json!({"finished":true,"reply":reply,"log":log,"success":status.success(),
+                json!({"session":session,"finished":true,"reply":reply,"log":log,"success":status.success(),
                     "digest":digest,"status":format!("Harness exited with {status}"),"listening":summary}),
             ));
         }
@@ -1467,10 +1537,19 @@ fn revoke_stops_the_selected_child_without_waiting_for_authoring() -> Result<()>
     let child = job.child.clone();
     job.cleanup = Some(folder);
     let mut h = Harness::default();
-    h.active = Some(job);
+    h.active.push_back(Active {
+        session: 1,
+        job,
+        listening_path: root.join("song.phlp"),
+        notes: 0,
+    });
     let fence = h.fence();
-    fence.0.lock().unwrap().lease = Some((owner, scope.clone(), child.clone()));
-    fence.watch(child.clone())?;
+    fence
+        .0
+        .lock()
+        .unwrap()
+        .insert(1, Run::Listening(owner, scope.clone(), child.clone()));
+    fence.watch(1, child.clone())?;
     let start = Instant::now();
     while !root.join("running").exists() {
         assert!(start.elapsed() < Duration::from_secs(5));
@@ -1505,8 +1584,12 @@ fn natural_exit_ends_listening_without_an_authoring_poll() -> Result<()> {
     let job = spawn(c, dir.path().to_owned(), None, Events::Text, None)?;
     let child = job.child.clone();
     let fence = Fence::default();
-    fence.0.lock().unwrap().lease = Some((owner, scope.clone(), child.clone()));
-    fence.watch(child.clone())?;
+    fence
+        .0
+        .lock()
+        .unwrap()
+        .insert(1, Run::Listening(owner, scope.clone(), child.clone()));
+    fence.watch(1, child.clone())?;
     let start = Instant::now();
     while scope.exists() {
         assert!(start.elapsed() < Duration::from_secs(5));
@@ -1514,6 +1597,6 @@ fn natural_exit_ends_listening_without_an_authoring_poll() -> Result<()> {
     }
     assert!(child.lock().unwrap().wait()?.success());
     assert!(fs::File::open(lock)?.try_lock().is_ok());
-    assert!(fence.0.lock().unwrap().lease.is_none());
+    assert!(fence.0.lock().unwrap().is_empty());
     Ok(())
 }

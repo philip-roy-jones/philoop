@@ -82,12 +82,11 @@ fn right_click(d: &mut Desktop, key: &str) {
 
 /// A reply that ran, as the harness would report it.
 fn answered(d: &mut Desktop, request: &str, reply: &str) {
-    d.app
-        .agent
-        .post(&json!({"harness":"Codex","model":"GPT-6.3 Astra",
+    let session = d.app.agent.shown_mut().unwrap();
+    session.post(&json!({"harness":"Codex","model":"GPT-6.3 Astra",
         "stdin":json!({"request":request}).to_string(),"listening":{}}));
-    d.app.agent.started();
-    d.app.agent.finished(agent::Finished {
+    session.started();
+    session.finished(agent::Finished {
         reply: Some(reply.into()),
         success: Some(true),
         ..Default::default()
@@ -246,6 +245,7 @@ fn agent_sessions_live_under_agents_with_their_own_drafts() {
     assert_eq!(first_provider.model, "gemini-4-neon");
     assert_eq!(first_provider.effort, "xhigh");
     assert!(shows(&mut d, "Send"));
+    assert!(!shows(&mut d, "Save file"));
     assert!(shows(&mut d, "Antigravity · Gemini Neon"));
     answered(
         &mut d,
@@ -304,22 +304,26 @@ fn agent_sessions_live_under_agents_with_their_own_drafts() {
     assert_eq!(d.app.agent.shown().unwrap().id, second);
     assert_eq!(d.app.agent.draft(), ("Round the bass", 0));
 
-    // Offline (file-only) sessions can be created even without a harness,
-    // including via Ctrl+Enter without focusing a text field (windows behind
-    // the modal must not steal Ctrl+Enter).
+    // Only harnesses and their models appear in search. Ctrl+Enter also
+    // works without focusing a text field in the modal.
     click(&mut d, "browser-new-session");
     d.frame(vec![]);
     click(&mut d, "new-session-harness");
     d.frame(vec![]);
-    click(&mut d, "new-session-harness-offline");
+    click(&mut d, "new-session-search");
+    d.frame(vec![Input::Text("save file".into())]);
+    assert!(shows(&mut d, "No matching models"));
+    d.key(Key::Escape, Modifiers::NONE);
     d.frame(vec![]);
     d.key(Key::Enter, Modifiers::COMMAND);
     d.frame(vec![]);
     assert!(d.app.dialog == Dialog::None);
     assert!(d.app.range.is_none());
     let third = d.app.agent.shown().unwrap().id;
-    assert!(d.app.agent.shown().unwrap().provider.is_none());
-    assert!(shows(&mut d, "Offline session"));
+    assert_eq!(
+        d.app.agent.shown().unwrap().provider.as_ref().unwrap().id,
+        "codex"
+    );
 
     // Deleting sessions removes them; deleting the last returns to Instruments.
     for id in [third, second] {

@@ -68,15 +68,21 @@ pub(crate) struct Session {
     pub(crate) id: u64,
     /// Optional custom name given in the New session modal.
     name: String,
-    /// The harness, model and reasoning effort chosen for this session, or
-    /// `None` for a file-only (offline) request session.
+    /// The session can lose its harness if the selection is cleared or
+    /// the program is no longer installed. Keep its drafts either way.
     pub(crate) provider: Option<Provider>,
     request: String,
-    // Recorded attachments in order. They go with Send or Save file, never alone.
+    // Enter confirms an input method's candidate while it is being composed.
+    composing: bool,
+    // Recorded attachments in order, included when the musician sends.
     notes: Vec<AudioNote>,
     turns: Vec<Turn>,
     // The context of the message being sent.
     context: Option<String>,
+    whole_for: Option<Scope>,
+    // Send is waiting for the worker to check this message.
+    pub(crate) sending: bool,
+    pub(crate) unread: bool,
 }
 
 impl Session {
@@ -86,10 +92,51 @@ impl Session {
             name,
             provider,
             request: String::new(),
+            composing: false,
             notes: vec![],
             turns: vec![],
             context: None,
+            whole_for: None,
+            sending: false,
+            unread: false,
         }
+    }
+
+    pub(crate) fn busy(&self) -> bool {
+        self.sending || self.running()
+    }
+
+    fn send_key(&mut self, field: &Response) -> bool {
+        use eframe::egui::Event;
+
+        if !field.enabled() || !field.has_focus() {
+            self.composing = false;
+            return false;
+        }
+        let mut composing = self.composing;
+        let mut enter = false;
+        field.ctx.input_mut(|input| {
+            input.events.retain(|event| match event {
+                Event::Ime(ime) => {
+                    // A commit and the Enter that confirmed it can arrive together.
+                    composing = true;
+                    self.composing = matches!(ime, ImeEvent::Preedit(text) if !text.is_empty());
+                    true
+                }
+                Event::Key {
+                    key: Key::Enter,
+                    pressed: true,
+                    repeat,
+                    modifiers,
+                    ..
+                } if modifiers.is_none() => {
+                    enter |= !repeat;
+                    false
+                }
+                _ => true,
+            });
+        });
+        enter && !composing && !self.busy() && !field.ctx.memory(|m| m.any_popup_open())
     }
 
     /// Stop its recording and wait for it. Empty takes leave no note.
@@ -133,8 +180,6 @@ pub(crate) struct NewSession {
     /// Selected harness ID in the modal (`None` uses the last-used or first
     /// installed harness as the form's default without granting permission).
     pub(crate) provider: Option<String>,
-    /// File-only (offline) request session instead of launching a harness.
-    pub(crate) offline: bool,
     /// Optional session name.
     pub(crate) name: String,
     /// Filter query inside the unified harness/model popover.
@@ -146,11 +191,6 @@ pub(crate) struct NewSession {
 
 #[derive(Default)]
 pub struct Agent {
-    /// A harness run is active. One session runs at a time.
-    pub running: bool,
-    // Send was clicked and the harness is checking the message. It runs as
-    // soon as the check succeeds.
-    pub sending: bool,
     // This song's edits in this session, newest first, which the browser
     // shows under Current project.
     history: Vec<String>,
@@ -158,8 +198,6 @@ pub struct Agent {
     sessions: Vec<Session>,
     // The session the browser shows, by ID.
     shown: Option<u64>,
-    // The session whose message is being checked or run.
-    busy: Option<u64>,
     // The last session's ID.
     made: u64,
     pub(crate) draft_session: NewSession,
@@ -175,7 +213,6 @@ pub struct Agent {
     scanning: bool,
     installing: Option<String>,
     notice: Option<(bool, String)>,
-    whole_for: Option<Scope>,
 }
 
 impl Agent {
@@ -183,7 +220,7 @@ impl Agent {
         Self::default()
     }
 
-    /// Create a session with its chosen harness (or offline) and show it.
+    /// Create a session with its chosen harness and show it.
     pub(crate) fn create_session(&mut self, name: String, provider: Option<Provider>) -> u64 {
         self.made += 1;
         self.sessions
@@ -209,8 +246,11 @@ impl Agent {
         self.sessions.iter().find(|s| s.id == id)
     }
 
-    fn shown_mut(&mut self) -> Option<&mut Session> {
-        let id = self.shown?;
+    pub(crate) fn shown_mut(&mut self) -> Option<&mut Session> {
+        self.session_mut(self.shown?)
+    }
+
+    pub(crate) fn session_mut(&mut self, id: u64) -> Option<&mut Session> {
         self.sessions.iter_mut().find(|s| s.id == id)
     }
 
@@ -225,18 +265,32 @@ impl Agent {
         error
     }
 
-    /// The session whose message is being checked or run.
-    pub(crate) fn busy(&self) -> Option<u64> {
-        self.busy.filter(|_| self.running || self.sending)
+    pub(crate) fn busy(&self) -> bool {
+        self.sessions.iter().any(Session::busy)
+    }
+
+    pub(crate) fn stop_all(&mut self) {
+        for session in &mut self.sessions {
+            session.sending = false;
+            session.stopping();
+        }
+    }
+
+    /// The desktop rejected the request before it reached the worker.
+    pub(crate) fn unsent(&mut self, id: u64, error: &str) {
+        if let Some(session) = self.session_mut(id) {
+            session.sending = false;
+            session.finished(Finished {
+                error: Some(error.into()),
+                ..Default::default()
+            });
+        }
     }
 
     /// Delete a session that isn't running. The next one shows in its
     /// place, or none when it was the last.
     pub(crate) fn delete_session(&mut self, id: u64) -> bool {
-        if self.busy() == Some(id) {
-            return false;
-        }
-        let Some(i) = self.sessions.iter().position(|s| s.id == id) else {
+        let Some(i) = self.sessions.iter().position(|s| s.id == id && !s.busy()) else {
             return false;
         };
         self.sessions.remove(i);
@@ -246,20 +300,6 @@ impl Agent {
             self.shown = Some(self.sessions[i.min(self.sessions.len() - 1)].id);
         }
         true
-    }
-
-    /// The session that gets what a run reports: the one that sent it.
-    fn sender(&mut self) -> Option<&mut Session> {
-        let id = self.busy.or(self.shown)?;
-        self.sessions.iter_mut().find(|s| s.id == id)
-    }
-
-    /// The check of a message ended without a run.
-    pub(crate) fn unsend(&mut self) {
-        self.sending = false;
-        if !self.running {
-            self.busy = None;
-        }
     }
 
     /// The shown session's audio notes, in order.
@@ -287,8 +327,6 @@ impl Agent {
     pub fn switch(&mut self) -> Option<String> {
         let error = self.finish_recording();
         self.playing = None;
-        self.whole_for = None;
-        self.busy = None;
         self.sessions.clear();
         self.shown = None;
         self.history.clear();
@@ -349,6 +387,9 @@ impl Agent {
         let item = self.active_provider()?;
         let mut cmd = self.compose(scope);
         cmd["op"] = json!("review");
+        if let Some(id) = self.shown {
+            cmd["session"] = json!(id);
+        }
         cmd["provider"] = json!(item.id);
         cmd["entry"] = json!(item.entry);
         cmd["model"] = json!(item.model);
@@ -475,7 +516,7 @@ impl Agent {
 }
 
 impl Studio {
-    fn request(&mut self, s: &Song, scope: &Scope, offline: bool) {
+    fn request(&mut self, s: &Song, scope: &Scope) {
         if self.agent.recording() {
             self.dialog = Dialog::Error("Stop recording the audio note first.".into());
             return;
@@ -487,36 +528,8 @@ impl Studio {
             self.dialog = Dialog::Error("Write a request or record an audio note first.".into());
             return;
         }
-        if offline {
-            #[cfg(test)]
-            let path = s.workspace.with_file_name("request.json");
-            #[cfg(not(test))]
-            let Some(path) = ({
-                let mut dialog = match self.saved_path.as_deref().and_then(Path::parent) {
-                    Some(dir) => FileDialog::new().set_directory(dir),
-                    None => FileDialog::new(),
-                };
-                dialog = dialog
-                    .set_file_name("Idea.philoop.json")
-                    .set_title("Save request")
-                    .add_filter("JSON", &["json"]);
-                dialog.save_file()
-            }) else {
-                return;
-            };
-            let mut cmd = self.agent.compose(scope);
-            cmd["op"] = json!("handoff");
-            cmd["path"] = json!(path);
-            self.send(cmd);
-        } else if let Some(cmd) = self.agent.review_request(scope) {
-            if self.agent.sending {
-                return;
-            }
-            if self.agent.running {
-                self.dialog = Dialog::Error(
-                    "Another agent session is running. Wait for it to finish or stop it first."
-                        .into(),
-                );
+        if let Some(cmd) = self.agent.review_request(scope) {
+            if shown.busy() {
                 return;
             }
             if self.exporting {
@@ -525,19 +538,17 @@ impl Studio {
             }
             // Label the message with what it was about once it is sent.
             let (detail, span) = scope.detail(s);
-            let shown_id = self.agent.shown;
             if let Some(shown) = self.agent.shown_mut() {
+                shown.sending = true;
                 shown.context = Some(if *scope == Scope::Song {
                     format!("Whole song   ·   {span}")
                 } else {
                     format!("{detail}   ·   {span}")
                 });
             }
-            // The click is the musician's permission to run the harness. The
+            // Send is the musician's permission to run the harness. The
             // worker checks the message first, then `send_checked` runs it in
             // this session.
-            self.agent.sending = true;
-            self.agent.busy = shown_id;
             self.send(cmd);
         } else {
             self.scan_harnesses();
@@ -551,6 +562,9 @@ impl Studio {
         let Some(session) = self.agent.shown else {
             return;
         };
+        if let Some(shown) = self.agent.shown_mut() {
+            shown.unread = false;
+        }
         self.agent_drop(ui, r);
         let p = ui.painter().clone();
         p.block(r, 0, PANEL);
@@ -688,7 +702,7 @@ impl Studio {
                 self.dialog = Dialog::Harness;
             }
             let row_y = composer + 30.;
-            let locked = self.agent.running || self.agent.sending;
+            let locked = self.agent.shown().is_some_and(Session::busy);
             let efforts = selected.available_efforts();
             let (model_w, effort_rect) = if !efforts.is_empty() {
                 let effort_w = (w * 0.36).clamp(84., 112.);
@@ -794,6 +808,7 @@ impl Studio {
             }
         }
         let edit = rect(x, edit_top, w, input_h);
+        let mut send_key = false;
         ui.scope_builder(UiBuilder::new().max_rect(edit), |ui| {
             ui.set_clip_rect(edit);
             ScrollArea::vertical()
@@ -801,10 +816,11 @@ impl Studio {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     if let Some(shown) = self.agent.shown_mut() {
-                        ui.add_sized(
+                        let field = ui.add_sized(
                             [w, input_h],
                             TextEdit::multiline(&mut shown.request)
                                 .id_salt(("request", session))
+                                .return_key(KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter))
                                 .desired_width(w)
                                 // Keep text clear of the microphone in the corner.
                                 .margin(Margin {
@@ -819,6 +835,7 @@ impl Studio {
                                     "Describe a change to this selection…"
                                 }),
                         );
+                        send_key = shown.send_key(&field);
                     }
                 });
         });
@@ -875,35 +892,22 @@ impl Studio {
         if !self.agent.notes().is_empty() {
             self.note_rows(ui, rect(x, edit.bottom() + 6., w, strip - 6.));
         }
-        // Only the session that runs can stop. The others can still write.
-        let mine = self.agent.busy() == Some(session);
-        if self.agent.running && mine {
-            if button(ui, rect(x, bottom, w, 36.), ph::X, "Stop harness", false) {
-                self.agent.stopping();
-                self.send(json!({"op":"cancel_harness"}));
+        let action = rect(x, bottom, w, 36.);
+        if self.agent.shown().is_some_and(Session::running) {
+            if button(ui, action, ph::X, "Stop harness", false) {
+                if let Some(shown) = self.agent.shown_mut() {
+                    shown.stopping();
+                }
+                self.send(json!({"op":"cancel_harness","session":session}));
             }
         } else {
-            if button(
-                ui,
-                rect(x, bottom, w * 0.5 - 4., 36.),
-                ph::FILE_TEXT,
-                "Save file",
-                false,
-            ) {
-                self.request(s, &scope, true);
-            }
-            if button(
-                ui,
-                rect(x + w * 0.5 + 4., bottom, w * 0.5 - 4., 36.),
-                ph::PAPER_PLANE_RIGHT,
-                if self.agent.sending && mine {
-                    "Sending…"
-                } else {
-                    "Send"
-                },
-                false,
-            ) {
-                self.request(s, &scope, false);
+            let label = if self.agent.shown().is_some_and(|s| s.sending) {
+                "Sending…"
+            } else {
+                "Send"
+            };
+            if button(ui, action, ph::PAPER_PLANE_RIGHT, label, false) || send_key {
+                self.request(s, &scope);
             }
         }
     }
@@ -1227,13 +1231,63 @@ impl Studio {
         action
     }
 
+    /// Route by sender even when the musician has switched sessions.
+    pub(super) fn agent_event(&mut self, id: u64, ev: &mut bridge::Event) {
+        let hidden = self.agent.shown != Some(id) || !self.fl.browser.shows_session();
+        let Some(session) = self.agent.session_mut(id) else {
+            self.bridge.revoke_session(id);
+            return;
+        };
+        if ev.reviewed && !std::mem::take(&mut session.sending) {
+            // Close can overtake the check. Keep the draft and discard permission.
+            self.bridge.revoke_session(id);
+            ev.error = None;
+            ev.status = None;
+            return;
+        }
+        if ev.started {
+            session.started();
+        }
+        if ev.finished {
+            session.finished(Finished {
+                reply: ev.reply.take(),
+                log: ev.log.take(),
+                listening: ev.listening.take(),
+                status: ev.status.clone(),
+                success: ev.success,
+                error: ev.error.clone(),
+            });
+            session.unread = hidden && ev.error.is_none();
+        } else {
+            if let Some(message) = ev.listening.take() {
+                session.progress(message);
+            }
+            session.streamed(ev.reply.take(), ev.log.take(), ev.step.take());
+        }
+        if hidden {
+            if let Some(error) = &mut ev.error {
+                *error = format!("{}\n{error}", session.title());
+            }
+            if let Some(status) = &mut ev.status {
+                *status = format!("{}   ·   {status}", session.title());
+            }
+        }
+        if ev.reviewed {
+            if let Some(review) = ev.review.take() {
+                self.send_checked(id, &review);
+            }
+        }
+    }
+
     /// Run a message the worker has checked and prepared. It joins the
     /// conversation at once. A run that cannot start returns it to the composer.
-    pub fn send_checked(&mut self, review: &Value) {
-        if self.agent.playing.take().is_some() {
+    fn send_checked(&mut self, id: u64, review: &Value) {
+        if self.agent.shown == Some(id) && self.agent.playing.take().is_some() {
             self.send(json!({"op":"stop"}));
         }
-        self.agent.post(review);
-        self.send(json!({"op":"run_harness","id":review["id"],"listen":true}));
+        if let Some(session) = self.agent.session_mut(id) {
+            session.post(review);
+            self.send(json!({"op":"run_harness","session":id,"id":review["id"],"listen":true}));
+        }
     }
 }

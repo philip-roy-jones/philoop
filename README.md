@@ -35,7 +35,9 @@ Edit by hand or alongside an agent. The Playlist stays above the Mixer and Piano
 
 ## Work with an agent
 
-The browser on the left lists Philoop's instruments and effects, your sample folders and your agent sessions under **Agents**. Click **New session** to choose a harness, pick a passage or leave **Whole song** active, type a request or [record audio notes](docs/editor.md#record-audio-notes) to hum or say what you mean, and click **Send**. The agent edits the open working copy directly (your saved `.phlp` file on disk stays untouched until you choose **Save**). **Send** runs the external tool at once, so read [what a request shares](docs/editor.md#ask-for-an-edit) first.
+The browser on the left lists Philoop's instruments and effects, your sample folders and your agent sessions under **Agents**. Click **New session** to choose a harness, pick a passage or leave **Whole song** active, type a request or [record audio notes](docs/editor.md#record-audio-notes) to hum or say what you mean, and press **Enter** or click **Send**. Use **Shift+Enter** for a new line. The agent edits the open working copy directly (your saved `.phlp` file on disk stays untouched until you choose **Save**). **Send** runs the external tool at once, so read [what a request shares](docs/editor.md#ask-for-an-edit) first.
+
+To [work on several ideas at once](docs/editor.md#run-several-agent-sessions), send a request in another session while the first one runs. Click a session under **Agents** to follow its reply or stop it. Each session keeps its own conversation and audio notes. All sessions edit the same working copy.
 
 ## Reference
 

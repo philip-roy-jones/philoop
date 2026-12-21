@@ -385,6 +385,8 @@ pub struct Event {
     pub refresh: bool,
     #[serde(skip)]
     pub save_finished: bool,
+    // The desktop conversation that sent the request.
+    pub session: Option<u64>,
     // The answer to a message check, prepared or refused.
     #[serde(skip)]
     pub reviewed: bool,
@@ -449,6 +451,9 @@ impl Bridge {
     }
     pub fn revoke(&self) {
         self.fence.revoke()
+    }
+    pub fn revoke_session(&self, session: u64) {
+        self.fence.revoke_session(session);
     }
 
     pub fn start(ctx: Context) -> std::io::Result<Self> {
@@ -516,7 +521,7 @@ impl Bridge {
             message["load_id"] = Value::from(self.requested + 1);
         }
         if message["op"] == "cancel_harness" {
-            self.revoke()
+            self.revoke_session(message["session"].as_u64().unwrap_or_default());
         }
         self.commands.as_ref().unwrap().send(message).map_err(|_| {
             std::io::Error::new(std::io::ErrorKind::BrokenPipe, "Authoring bridge closed")
@@ -547,6 +552,11 @@ fn author(
             event.refresh = command.is_some_and(|cmd| cmd["op"] == "refresh");
             event.save_finished = command.is_some_and(|cmd| cmd["op"] == "save_song");
             event.reviewed = command.is_some_and(|cmd| cmd["op"] == "review");
+            // Direct replies, including failed checks and launches, belong
+            // to the sender. Polled updates carry their own session ID.
+            if let Some(cmd) = command {
+                event.session = cmd["session"].as_u64();
+            }
             event.working = working;
             let sent = tx.send(event).is_ok();
             ctx.request_repaint();

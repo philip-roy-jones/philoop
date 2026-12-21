@@ -1,5 +1,5 @@
 //! Record an audio note from a synthetic file through the real audio helper,
-//! hear it on Manual output and save it beside a request. No device opens.
+//! hear it on Manual output and try sending it. No device or harness opens.
 use super::pages::{click, open, saved};
 use super::*;
 use philoop::note::Note;
@@ -97,7 +97,7 @@ fn text_at(d: &mut Desktop, s: &str) -> Pos2 {
         .unwrap_or_else(|| panic!("Missing {s}"))
 }
 
-/// Opens the fixture song with a fresh offline session showing in the browser.
+/// Opens the fixture song with a fresh session showing in the browser.
 fn open_session() -> Desktop {
     let mut d = open();
     d.app.create_session(String::new(), None);
@@ -106,7 +106,7 @@ fn open_session() -> Desktop {
 }
 
 #[test]
-fn audio_notes_record_continue_play_and_save_with_a_request() {
+fn audio_notes_record_continue_play_and_survive_a_refused_send() {
     let mut d = open_session();
     let source = d.dir.path().join("hum.wav");
     hum(&source);
@@ -135,33 +135,7 @@ fn audio_notes_record_continue_play_and_save_with_a_request() {
     }
     click(&mut d, "note-left-1");
     assert!(!d.app.playing);
-    // Without text, the notes alone make the request. Save file keeps them
-    // in order beside the request, outside the song.
-    let save = text_at(&mut d, "Save file");
-    click_at(&mut d, save);
-    saved(&mut d);
-    let ws = d.workspace();
-    let root = ws.parent().unwrap();
-    let request: Value =
-        serde_json::from_slice(&std::fs::read(root.join("request.json")).unwrap()).unwrap();
-    assert_eq!(request["request"], "");
-    for (i, note) in notes.iter().enumerate() {
-        let name = format!("request.note-{}.wav", i + 1);
-        let bytes = std::fs::read(root.join(&name)).unwrap();
-        assert_eq!(bytes, note.wav().unwrap());
-        assert_eq!(
-            request["audio_notes"][i],
-            json!({"file":name,"sha256":philoop::hash(&root.join(&name)).unwrap(),
-                "seconds":(note.samples.len() as u64 * 1000 / 48000) as f64 / 1000.})
-        );
-    }
-    philoop::harness::verify_request(&ws, &request).unwrap();
-    let song = philoop::snapshot(&ws, None).unwrap();
-    assert!(song["files"]
-        .as_object()
-        .unwrap()
-        .keys()
-        .all(|f| !f.contains(".note-")));
+    send_audio_only(&mut d, &[&notes[0], &notes[1]]);
     // Delete removes only that note's private recording.
     let folder = d.app.agent.notes()[0].file.parent().unwrap().to_owned();
     let kept = d.app.agent.notes()[1].file.clone();
@@ -191,16 +165,8 @@ fn error(d: &mut Desktop) -> String {
     }
 }
 
-#[test]
-fn send_runs_a_checked_message_at_once_and_a_refused_run_returns_it() {
-    let mut d = open_session();
-    let save = text_at(&mut d, "Save file");
-    click_at(&mut d, save - vec2(0., 80.));
-    d.frame(vec![Input::Text("Widen the chorus".into())]);
-    assert_eq!(d.app.agent.draft(), ("Widen the chorus", 0));
-    // Send has no review step. The worker checks the message first. This
-    // harness is not installed, so the check fails, nothing runs and the
-    // words stay in the composer.
+// The worker refuses this provider before anything can run.
+fn choose_missing_harness(d: &mut Desktop) {
     d.app.agent.choose(bridge::Provider {
         id: "codex".into(),
         name: "Codex".into(),
@@ -216,17 +182,115 @@ fn send_runs_a_checked_message_at_once_and_a_refused_run_returns_it() {
         managed: false,
         occupied: false,
     });
-    let send = text_at(&mut d, "Send");
-    click_at(&mut d, send);
-    assert!(d.app.agent.sending);
+}
+
+// A message can consist entirely of audio. A failed check must leave every
+// private WAV in its original position, ready to try again.
+fn send_audio_only(d: &mut Desktop, expected: &[&Note]) {
+    let files: Vec<_> = d.app.agent.notes().iter().map(|n| n.file.clone()).collect();
+    let ws = d.workspace();
+    let before = philoop::snapshot(&ws, None).unwrap();
+    choose_missing_harness(d);
+    assert_eq!(d.app.agent.draft(), ("", 0));
+    assert!(!shows(&d.frame_output(vec![], false), "Save file"));
+    // The left half of the composer button also sends.
+    let at = text_at(d, "Send") - vec2(60., 0.);
+    d.motion(at);
+    d.button(at, true);
+    d.button(at, false);
+    assert!(d.app.agent.shown().unwrap().sending);
+    assert!(error(d).contains("Choose the harness again"));
+    assert!(!d.app.agent.busy());
+    assert_eq!(d.app.agent.draft(), ("", 0));
+    assert_eq!(d.app.agent.notes().len(), expected.len());
+    for (i, note) in d.app.agent.notes().iter().enumerate() {
+        assert_eq!(note.file, files[i]);
+        assert!(!note.file.starts_with(ws.parent().unwrap()));
+        assert_eq!(&note.note, expected[i]);
+        assert_eq!(
+            std::fs::read(&note.file).unwrap(),
+            expected[i].wav().unwrap()
+        );
+    }
+    assert_eq!(
+        philoop::snapshot(&ws, None).unwrap()["digest"],
+        before["digest"]
+    );
+}
+
+fn focus_composer(d: &mut Desktop) {
+    let send = text_at(d, "Send");
+    click_at(d, send - vec2(0., 80.));
+}
+
+#[test]
+fn enter_sends_only_from_the_focused_composer_and_shift_enter_starts_a_line() {
+    let mut d = open_session();
+    choose_missing_harness(&mut d);
+    d.app.agent.write("Keep the kick");
+    d.key(Key::Enter, Modifiers::NONE);
+    assert!(!d.app.agent.busy());
+    d.app.agent.write("");
+    focus_composer(&mut d);
+    d.frame(vec![Input::Text("Keep the kick".into())]);
+    d.key(Key::Enter, Modifiers::SHIFT);
+    assert_eq!(d.app.agent.draft(), ("Keep the kick\n", 0));
+    assert!(!d.app.agent.busy());
+    d.frame(vec![Input::Text("Soften the snare".into())]);
+    d.key(Key::Enter, Modifiers::NONE);
+    assert!(d.app.agent.shown().unwrap().sending);
     assert!(error(&mut d).contains("Choose the harness again"));
-    assert!(!d.app.agent.sending);
+    assert_eq!(d.app.agent.draft(), ("Keep the kick\nSoften the snare", 0));
+}
+
+#[test]
+fn enter_can_confirm_composed_text_without_sending() {
+    let mut d = open_session();
+    focus_composer(&mut d);
+    d.frame(vec![
+        Input::Ime(ImeEvent::Enabled),
+        Input::Ime(ImeEvent::Preedit("音".into())),
+    ]);
+    d.key(Key::Enter, Modifiers::NONE);
+    assert!(matches!(d.app.dialog, Dialog::None));
+    d.frame(vec![Input::Ime(ImeEvent::Commit("音".into()))]);
+    assert_eq!(d.app.agent.draft(), ("音", 0));
+    d.key(Key::Enter, Modifiers::NONE);
+    assert!(matches!(d.app.dialog, Dialog::Harness));
+}
+
+#[test]
+fn send_runs_a_checked_message_at_once_and_a_refused_run_returns_it() {
+    let mut d = open_session();
+    // A reply under way in the first session leaves Send available in the second.
+    let drums = d.app.agent.shown_mut().unwrap();
+    drums.post(&json!({"harness":"Test","model":"Local",
+        "stdin":json!({"request":"Tighten the kick"}).to_string(),"listening":{}}));
+    drums.started();
+    let first = drums.id;
+    d.app.create_session("Chorus".into(), None);
+    let second = d.app.agent.shown().unwrap().id;
+    focus_composer(&mut d);
+    d.frame(vec![Input::Text("Widen the chorus".into())]);
+    assert_eq!(d.app.agent.draft(), ("Widen the chorus", 0));
+    choose_missing_harness(&mut d);
+    let send = text_at(&mut d, "Send");
+    d.motion(send);
+    d.button(send, true);
+    d.button(send, false);
+    // Inspect this frame before the next one can collect the worker's refusal.
+    assert!(d.app.agent.shown().unwrap().sending);
+    assert!(!d.app.agent.delete_session(second));
+    assert!(error(&mut d).contains("Choose the harness again"));
+    assert!(!d.app.agent.shown().unwrap().busy());
+    assert!(d.app.agent.session_mut(first).unwrap().running());
     assert_eq!(d.app.agent.draft(), ("Widen the chorus", 0));
     // A checked message runs as soon as it arrives. It joins the
     // conversation at once. This one is unknown to the worker, so the run is
     // refused and the words return to the composer.
     let checked = || {
         let mut ev = Event::default();
+        ev.session = Some(second);
         ev.reviewed = true;
         ev.review = Some(
             json!({"id":"gone","harness":"Codex","model":"GPT-6.3 Astra",
@@ -235,13 +299,20 @@ fn send_runs_a_checked_message_at_once_and_a_refused_run_returns_it() {
         );
         ev
     };
-    d.app.agent.sending = true;
+    d.app.agent.shown_mut().unwrap().sending = true;
+    // Switch before the check returns. The first session must keep its reply.
+    d.app.show_session(first);
     d.app.event(checked());
+    d.app.show_session(second);
     assert_eq!(d.app.agent.draft(), ("", 2));
     assert!(error(&mut d).contains("Send the message again"));
+    assert!(d.app.agent.session_mut(first).unwrap().running());
     assert_eq!(d.app.agent.draft(), ("Widen the chorus", 0));
-    // Without a pending send, for example after a failed check, nothing runs.
+    // Closing while the first runs and the second checks cancels that check.
+    d.app.agent.shown_mut().unwrap().sending = true;
+    d.app.stop_for_close();
     d.app.event(checked());
+    assert!(!d.app.bridge.unsettled());
     d.frame(vec![]);
     assert_eq!(d.app.agent.draft(), ("Widen the chorus", 0));
     assert!(matches!(d.app.dialog, Dialog::None));
@@ -259,13 +330,16 @@ fn shows(output: &FullOutput, s: &str) -> bool {
 }
 
 #[test]
-fn audio_files_attach_by_picker_or_drop_and_travel_with_a_request() {
+fn audio_files_attach_by_picker_or_drop_and_keep_their_order_on_send() {
     let mut d = open_session();
     let root = d.dir.path().to_owned();
     let groove = root.join("Groove.wav");
     let tail = root.join("Tail.wav");
     hum(&groove);
-    hum(&tail);
+    let full = Note::read(&groove).unwrap();
+    let mut short = full.clone();
+    short.samples.truncate(4800);
+    std::fs::write(&tail, short.wav().unwrap()).unwrap();
     // The session in the browser on the left, and the Piano roll in the
     // bottom pane.
     let pane = d.app.fl.browser.rect.center();
@@ -308,32 +382,17 @@ fn audio_files_attach_by_picker_or_drop_and_travel_with_a_request() {
     d.app.dialog = Dialog::None;
     assert_eq!(std::fs::read(&mp3).unwrap(), b"ID3");
     assert_eq!(d.app.agent.notes().len(), 4);
-    // Attached audio travels like a recording, as a mono copy beside the request.
-    let save = text_at(&mut d, "Save file");
-    click_at(&mut d, save);
-    saved(&mut d);
-    let ws = d.workspace();
-    let req_dir = ws.parent().unwrap();
-    let request: Value =
-        serde_json::from_slice(&std::fs::read(req_dir.join("request.json")).unwrap()).unwrap();
-    assert_eq!(request["audio_notes"].as_array().unwrap().len(), 4);
-    let expected = Note::read(&groove).unwrap().wav().unwrap();
-    assert_eq!(
-        std::fs::read(req_dir.join("request.note-1.wav")).unwrap(),
-        expected
-    );
-    philoop::harness::verify_request(&ws, &request).unwrap();
+    send_audio_only(&mut d, &[&full, &short, &full, &short]);
 }
 
 #[test]
 fn replies_show_their_markdown_formatted() {
     let mut d = open_session();
-    d.app
-        .agent
-        .post(&json!({"harness":"Codex","model":"GPT-6.3 Astra",
+    let session = d.app.agent.shown_mut().unwrap();
+    session.post(&json!({"harness":"Codex","model":"GPT-6.3 Astra",
         "stdin":json!({"request":"Round the bass"}).to_string(),"listening":{}}));
-    d.app.agent.started();
-    d.app.agent.finished(agent::Finished {
+    session.started();
+    session.finished(agent::Finished {
         reply: Some("I set **Bass Synth** to `900 Hz`.\n\n- Softer attack".into()),
         success: Some(true),
         ..Default::default()
@@ -345,20 +404,37 @@ fn replies_show_their_markdown_formatted() {
     );
     assert!(texts.iter().any(|t| t == "Softer attack"), "{texts:?}");
     assert!(texts.iter().all(|t| !t.contains("**") && !t.contains('`')));
+
+    // Only the musician's message has a bubble in the conversation.
+    let shapes = d.frame_output(vec![], false).shapes;
+    let in_bubble = |text: &str| {
+        shapes.iter().any(|label| {
+            let Shape::Text(t) = &label.shape else {
+                return false;
+            };
+            if t.galley.text() != text {
+                return false;
+            }
+            let center = t.visual_bounding_rect().center();
+            shapes.iter().any(|background| {
+                matches!(&background.shape, Shape::Rect(r)
+                    if r.corner_radius != CornerRadius::ZERO && r.rect.contains(center))
+            })
+        })
+    };
+    assert!(in_bubble("Round the bass"));
+    assert!(!in_bubble("I set Bass Synth to 900 Hz."));
 }
 
 #[test]
 fn replies_stream_in_while_the_harness_works() {
     let mut d = open_session();
-    d.app
-        .agent
-        .post(&json!({"harness":"Gemini","model":"Gemini 3.8 Flash",
+    let session = d.app.agent.shown_mut().unwrap();
+    session.post(&json!({"harness":"Gemini","model":"Gemini 3.8 Flash",
         "stdin":json!({"request":"Widen the chorus"}).to_string(),"listening":{}}));
-    d.app.agent.started();
+    session.started();
     let step = Some("Listening to the song".into());
-    d.app
-        .agent
-        .streamed(Some("I'll hear the **chorus** first.".into()), None, step);
+    session.streamed(Some("I'll hear the **chorus** first.".into()), None, step);
     let partial = texts(&mut d);
     assert!(
         partial.contains(&"I'll hear the chorus first.".into()),
@@ -366,11 +442,13 @@ fn replies_stream_in_while_the_harness_works() {
     );
     assert!(partial.contains(&"Listening to the song…".into()));
     // Each update replaces the reply so far. The step ends with the run.
-    d.app
-        .agent
-        .streamed(Some("I'll hear the chorus first.\n\nIt".into()), None, None);
+    d.app.agent.shown_mut().unwrap().streamed(
+        Some("I'll hear the chorus first.\n\nIt".into()),
+        None,
+        None,
+    );
     assert!(texts(&mut d).contains(&"It".into()));
-    d.app.agent.finished(agent::Finished {
+    d.app.agent.shown_mut().unwrap().finished(agent::Finished {
         reply: Some("I'll hear the chorus first.\n\nIt is wider.".into()),
         success: Some(true),
         ..Default::default()
@@ -378,4 +456,60 @@ fn replies_stream_in_while_the_harness_works() {
     let done = texts(&mut d);
     assert!(done.contains(&"It is wider.".into()), "{done:?}");
     assert!(!done.iter().any(|t| t.contains("Listening") || t == "It"));
+}
+
+#[test]
+fn concurrent_sessions_keep_replies_and_stop_with_their_own_requests() {
+    let mut d = open_session();
+    let start = |d: &mut Desktop, text: &str| {
+        let session = d.app.agent.shown_mut().unwrap();
+        session.post(&json!({"harness":"Test","model":"Local",
+            "stdin":json!({"request":text}).to_string(),"listening":{}}));
+        session.started();
+        session.id
+    };
+    let update = |id, text: &str, success: Option<bool>| {
+        let mut ev = Event::default();
+        ev.session = Some(id);
+        ev.reply = Some(text.into());
+        ev.finished = success.is_some();
+        ev.success = success;
+        ev
+    };
+    let drums = start(&mut d, "Tighten the kick");
+    d.app.agent.write("Keep the snare dry");
+    let path = d.dir.path().join("Idea.wav");
+    hum(&path);
+    d.app.attach(vec![path]);
+    let file = d.app.agent.notes()[0].file.clone();
+    d.app.create_session("Bass".into(), None);
+    let bass = start(&mut d, "Round the bass");
+    assert!(d.app.agent.notes().is_empty());
+    assert!(!d.app.agent.delete_session(drums));
+    assert!(!d.app.agent.delete_session(bass));
+    d.app.event(update(drums, "Checking the kick.", None));
+    d.app.event(update(bass, "Checking the bass.", None));
+    let visible = texts(&mut d);
+    assert!(visible.contains(&"Checking the bass.".into()));
+    assert!(!visible.contains(&"Checking the kick.".into()));
+
+    // Stop the second request. The first still protects the open working copy.
+    let stop = text_at(&mut d, "Stop harness");
+    click_at(&mut d, stop);
+    d.wait(|a| !a.bridge.unsettled());
+    d.app.event(update(bass, "Checking the bass.", Some(false)));
+    assert!(texts(&mut d).contains(&"Stopped before finishing.".into()));
+    assert!(!d.app.agent.shown().unwrap().busy());
+    assert!(d.app.switch_blocked() && d.app.close_pending());
+    d.app.save_song(None);
+    d.app.save_requested();
+    assert!(error(&mut d).contains("agent"));
+    click(&mut d, &format!("browser-session-{drums}"));
+    assert!(texts(&mut d).contains(&"Checking the kick.".into()));
+    assert_eq!(d.app.agent.draft(), ("Keep the snare dry", 2));
+    assert_eq!(d.app.agent.notes()[0].file, file);
+    d.app
+        .event(update(drums, "The kick is tighter.", Some(true)));
+    assert!(texts(&mut d).contains(&"The kick is tighter.".into()));
+    assert!(!d.app.agent.busy() && !d.app.close_pending());
 }

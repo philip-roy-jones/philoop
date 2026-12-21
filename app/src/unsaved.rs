@@ -23,6 +23,16 @@ fn same_path(saved: &Path, dest: &Path) -> bool {
 }
 
 impl Studio {
+    fn wait_for_agents(&mut self) -> bool {
+        if !self.agent.busy() {
+            return false;
+        }
+        self.dialog = Dialog::Error(
+            "Let all agent requests finish or stop them before saving or switching songs.".into(),
+        );
+        true
+    }
+
     /// Whether the open song has changes that have not been saved to disk.
     pub fn dirty(&self) -> bool {
         let Some(song) = &self.song else {
@@ -34,6 +44,9 @@ impl Studio {
     /// Like FL Studio's New: a new untitled song at once. Any song with
     /// unsaved changes asks to be saved first.
     pub fn new_song(&mut self) {
+        if self.wait_for_agents() {
+            return;
+        }
         if self.dirty() {
             self.dialog = Dialog::Unsaved(Next::New);
             return;
@@ -76,6 +89,9 @@ impl Studio {
     pub(crate) fn ask_to_save(&mut self, cmd: &Value) -> bool {
         if !matches!(cmd["op"].as_str(), Some("new" | "open")) {
             return false;
+        }
+        if self.wait_for_agents() {
+            return true;
         }
         if self.dirty() {
             self.dialog = Dialog::Unsaved(Next::Send(cmd.clone()));
@@ -177,8 +193,7 @@ impl Studio {
         let Some(song) = self.song.clone() else {
             return;
         };
-        if self.agent.running {
-            self.dialog = Dialog::Error("Stop the agent request before saving the song.".into());
+        if self.wait_for_agents() {
             return;
         }
         if self.pending()
