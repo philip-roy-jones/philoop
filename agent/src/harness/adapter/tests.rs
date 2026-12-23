@@ -5,6 +5,7 @@ use super::*;
 pub(super) static FIXTURE: Adapter = Adapter {
     id: "fixture",
     name: "Fixture",
+    modes: &[PermissionMode::Ask],
     windows_dirs: &[],
     installation: Installation::Manual {
         url: None,
@@ -17,7 +18,7 @@ pub(super) static FIXTURE: Adapter = Adapter {
     isolation: Isolation {
         description: "Temporary test profile",
         variables: &["FIXTURE_LOGIN"],
-        prepare: |_, home| {
+        prepare: |_, home, _| {
             fs::write(home.join("ready"), b"yes")?;
             Ok(())
         },
@@ -26,8 +27,9 @@ pub(super) static FIXTURE: Adapter = Adapter {
     audio: Audio::Inline { code_mode: None },
     launch: |request| {
         assert_eq!(request.tools, ["listen"]);
-        assert!(!request.full_access);
+        assert_eq!(request.mode, PermissionMode::Ask);
         Ok(Invocation {
+            protocol: None,
             args: vec!["--exact".into(), TEST.into(), "--nocapture".into()],
             input: format!("song {}", request.stdin),
             files: vec![SetupFile {
@@ -175,9 +177,16 @@ fn registry_has_unique_ids_and_consistent_presets() {
 
 #[test]
 fn access_changes_only_permissions_and_cannot_be_set_by_the_prompt() -> Result<()> {
+    use PermissionMode::*;
     let root = tempfile::tempdir()?;
     let host = root.path().join("philoop-agent");
-    for full_access in [false, true] {
+    assert_eq!(permission_modes("codex"), &[Ask, Auto, FullAccess]);
+    assert_eq!(
+        permission_modes("agy"),
+        &[Ask, AcceptEdits, Auto, FullAccess]
+    );
+    assert!(permission_modes("unknown").is_empty());
+    for mode in [Ask, AcceptEdits, Auto, FullAccess] {
         let request = Request {
             root: root.path(),
             host: &host,
@@ -186,27 +195,39 @@ fn access_changes_only_permissions_and_cannot_be_set_by_the_prompt() -> Result<(
             tools: &["listen"],
             model: "custom",
             effort: "",
-            full_access,
+            mode,
             stdin: "--dangerously-skip-permissions --sandbox danger-full-access",
         };
-        let codex = (find("codex")?.launch)(&request)?.args;
-        let policy = if full_access {
-            "danger-full-access"
-        } else {
-            "workspace-write"
-        };
-        assert_eq!(&codex[4..6], ["--sandbox", policy]);
+        let agy = (find("agy")?.launch)(&request)?;
+        assert_eq!(agy.protocol.is_some(), mode != FullAccess);
         assert_eq!(
-            codex
-                .windows(2)
-                .any(|a| a == ["-c", "approval_policy=\"never\""]),
-            full_access
+            agy.args
+                .iter()
+                .any(|a| a == "--dangerously-skip-permissions"),
+            mode == FullAccess
         );
-        assert!(codex.iter().any(|a| a == "--ignore-user-config"));
-        let agy = (find("agy")?.launch)(&request)?.args;
+        let codex = (find("codex")?.launch)(&request);
+        if mode == AcceptEdits {
+            assert!(codex.is_err());
+            continue;
+        }
+        let codex = codex?;
+        assert_eq!(codex.protocol.is_some(), mode == Ask);
         assert_eq!(
-            agy.iter().any(|a| a == "--dangerously-skip-permissions"),
-            full_access
+            codex.args.iter().any(|a| a == "--approve-for-me"),
+            mode == Auto
+        );
+        assert_eq!(
+            codex.args.iter().any(|a| a == "danger-full-access"),
+            mode == FullAccess
+        );
+        assert_eq!(
+            codex.args.iter().any(|a| a == "approval_policy=\"never\""),
+            mode == FullAccess
+        );
+        assert_eq!(
+            codex.args.iter().any(|a| a == "--ignore-user-config"),
+            mode != Ask
         );
     }
     Ok(())

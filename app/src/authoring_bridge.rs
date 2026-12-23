@@ -352,6 +352,7 @@ pub struct Event {
     pub reply: Option<String>,
     pub log: Option<String>,
     pub step: Option<String>,
+    pub approval: Option<philoop::harness::Approval>,
     pub listening: Option<String>,
     pub started: bool,
     pub finished: bool,
@@ -481,6 +482,7 @@ impl Bridge {
                 | "handoff"
                 | "review"
                 | "run_harness"
+                | "answer_harness"
                 | "cancel_harness"
                 | "discover_harnesses"
                 | "install_harness"

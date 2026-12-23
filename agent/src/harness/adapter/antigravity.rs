@@ -1,5 +1,6 @@
-//! Antigravity stream-json, with a private MCP directory for WAV delivery.
+//! Antigravity ACP and stream-json, with a private MCP directory for WAV delivery.
 use super::*;
+mod acp;
 mod events;
 
 const AGY_4_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh"];
@@ -11,6 +12,12 @@ const ISOLATION: &str = "Philoop · Temporary home for settings, hooks and skill
 pub(super) static ADAPTER: Adapter = Adapter {
     id: "agy",
     name: "Antigravity",
+    modes: &[
+        PermissionMode::Ask,
+        PermissionMode::AcceptEdits,
+        PermissionMode::Auto,
+        PermissionMode::FullAccess,
+    ],
     windows_dirs: &[("LOCALAPPDATA", "agy/bin")],
     installation: Installation::Manual {
         url: Some("https://antigravity.google/docs/getting-started?tab=cli"),
@@ -64,7 +71,8 @@ pub(super) static ADAPTER: Adapter = Adapter {
             "GOOGLE_CLOUD_LOCATION",
             "GOOGLE_CLOUD_QUOTA_PROJECT",
         ],
-        prepare: |_, home| {
+        prepare: |child, home, _| {
+            child.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
             if let Some(profile) = env::home_dir().filter(|path| path.is_absolute()) {
                 antigravity_sign_in(&profile, home)?;
             }
@@ -81,6 +89,16 @@ pub(super) static ADAPTER: Adapter = Adapter {
 
 fn launch(r: &Request<'_>) -> Result<Invocation> {
     let mcp_dir = r.folder.join("mcp");
+    let prompt = format!("Follow the Philoop JSON request.\n\n{}", r.stdin);
+    let mode = match r.mode {
+        PermissionMode::Ask => Some("default"),
+        PermissionMode::AcceptEdits => Some("accept-edits"),
+        PermissionMode::Auto => Some("auto"),
+        PermissionMode::FullAccess => None,
+    };
+    if let Some(mode) = mode {
+        return acp::launch(r, &mcp_dir, mode, prompt);
+    }
     let settings_file = r.folder.join("settings.json");
     let eager: serde_json::Map<String, Value> = r
         .tools
@@ -116,10 +134,8 @@ fn launch(r: &Request<'_>) -> Result<Invocation> {
             .into(),
         "--model".into(),
         r.model.into(),
+        "--dangerously-skip-permissions".into(),
     ];
-    if r.full_access {
-        args.push("--dangerously-skip-permissions".into());
-    }
     if !r.effort.is_empty() {
         args.extend(["--effort".into(), r.effort.into()]);
     }
@@ -133,11 +149,11 @@ fn launch(r: &Request<'_>) -> Result<Invocation> {
         ]
         .map(String::from),
     );
-    let prompt = format!("Follow the Philoop JSON request.\n\n{}", r.stdin);
     let input = format!("{}\n", json!({"event":"user","message":{"content":prompt}}));
     Ok(Invocation {
         args,
         input,
+        protocol: None,
         files: vec![
             SetupFile {
                 key: "mcp_config",

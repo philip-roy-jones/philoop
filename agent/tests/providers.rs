@@ -1,6 +1,8 @@
 //! Standalone integration process. The only tools on its path are copies
 //! of itself in a new temporary directory. No provider, npm or Node runs.
 mod fixture;
+#[path = "providers/permissions.rs"]
+mod permissions;
 
 use anyhow::{ensure, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -28,8 +30,7 @@ const VERSE: &str = "Check the verse too.";
 const CHECKING: &str = "Checking the verse.";
 const FIRST: &str = "I'll listen to the chorus first.";
 const ANSWER: &str = "The chorus is wider now.";
-const STANDARD_SESSION: &str = "Check the standard access session.";
-const FULL_SESSION: &str = "Check the full access session.";
+const CHECK_SESSION: &str = "Check the configured session.";
 const UNIFIED_SESSION: &str = ".gemini/antigravity-unified-session";
 
 fn provider<'a>(response: &'a Value, id: &str) -> &'a Value {
@@ -41,7 +42,8 @@ fn provider<'a>(response: &'a Value, id: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("Missing {id}"))
 }
 
-fn check_session(name: &str, args: &[String], full_access: bool) -> Result<()> {
+fn check_session(name: &str, args: &[String], mode: &str) -> Result<String> {
+    let full_access = mode == "full-access";
     let root = env::current_dir()?.parent().unwrap().to_owned();
     let home = PathBuf::from(env::var_os("HOME").unwrap());
     assert_eq!(home, PathBuf::from(env::var_os("USERPROFILE").unwrap()));
@@ -66,18 +68,19 @@ fn check_session(name: &str, args: &[String], full_access: bool) -> Result<()> {
         .starts_with("ORCA_")));
     let codex = name == "codex";
     if codex {
-        let sandbox = if full_access {
-            "danger-full-access"
-        } else {
-            "workspace-write"
-        };
-        assert_eq!(flag_value(args, "--sandbox"), sandbox);
+        if full_access {
+            assert_eq!(flag_value(args, "--sandbox"), "danger-full-access");
+        }
+        assert_eq!(args.iter().any(|a| a == "--approve-for-me"), mode == "auto");
+        assert_eq!(
+            args.iter().any(|a| a == "--ignore-user-config"),
+            mode != "ask"
+        );
         assert_eq!(
             args.iter().any(|a| a == "approval_policy=\"never\""),
             full_access
         );
         for arg in [
-            "--ignore-user-config",
             "features.hooks=false",
             "skills.include_instructions=false",
             "features.plugins=false",
@@ -93,8 +96,13 @@ fn check_session(name: &str, args: &[String], full_access: bool) -> Result<()> {
         } else {
             "codex-data"
         };
-        assert_eq!(store.canonicalize()?, root.join(expected).canonicalize()?);
-        assert_eq!(env::var("CODEX_API_KEY")?, "test-codex-key");
+        if mode == "ask" {
+            assert!(store.canonicalize()?.starts_with(home.canonicalize()?));
+            assert!(!store.join("hooks.json").exists());
+        } else {
+            assert_eq!(store.canonicalize()?, root.join(expected).canonicalize()?);
+            assert_eq!(env::var("CODEX_API_KEY")?, "test-codex-key");
+        }
     } else {
         assert_eq!(
             args.iter()
@@ -102,7 +110,9 @@ fn check_session(name: &str, args: &[String], full_access: bool) -> Result<()> {
             full_access
         );
         assert_eq!(env::var("GEMINI_API_KEY")?, "test-gemini-key");
-        assert!(Path::new(flag_value(args, "--settings")).is_file());
+        if full_access {
+            assert!(Path::new(flag_value(args, "--settings")).is_file());
+        }
     }
     assert!(env::var_os(if codex {
         "GEMINI_API_KEY"
@@ -113,8 +123,7 @@ fn check_session(name: &str, args: &[String], full_access: bool) -> Result<()> {
     assert!(!home.starts_with(env::current_dir()?));
     assert!(home.parent().unwrap().join("owner.lock").is_file());
     fs::write(home.join("transient"), b"private")?;
-    say(name, &format!("{name}\n{}", home.display()));
-    Ok(())
+    Ok(format!("{name}\n{mode}\n{}", home.display()))
 }
 
 fn say(name: &str, text: &str) {
@@ -312,6 +321,9 @@ fn bass_client(name: &str, args: &[String], request: &Value) -> Result<()> {
 }
 fn tool(name: &str) -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
+    if matches!(args.first().map(String::as_str), Some("acp" | "app-server")) {
+        return permissions::interactive(name, &args);
+    }
     if name == "node" {
         assert!(env::var_os("ORCA_CLI_COMMAND").is_none());
         assert!(env::var_os("VSCODE_IPC_HOOK_CLI").is_none());
@@ -336,11 +348,18 @@ fn tool(name: &str) -> Result<()> {
     } else {
         serde_json::from_reader(std::io::stdin())?
     };
-    if request["request"] == STANDARD_SESSION || request["request"] == FULL_SESSION {
+    if request["request"] == CHECK_SESSION {
         harness::verify_request(&env::current_dir()?.join("song.phlp"), &request)?;
+        assert!(request.get("permission_mode").is_none());
         assert!(request.get("full_access").is_none());
         assert!(request.get("personal_config").is_none());
-        return check_session(name, &args, request["request"] == FULL_SESSION);
+        let mode = if args.iter().any(|a| a == "--approve-for-me") {
+            "auto"
+        } else {
+            "full-access"
+        };
+        say(name, &check_session(name, &args, mode)?);
+        return Ok(());
     }
     if request["request"] == LOWER || request["request"] == RESUME {
         return bass_client(name, &args, &request);
@@ -437,7 +456,7 @@ fn tool(name: &str) -> Result<()> {
             ),
             "unexpected model {model}"
         );
-        assert_eq!(&args[4..6], ["--sandbox", "workspace-write"]);
+        assert_eq!(&args[4..6], ["--sandbox", "danger-full-access"]);
         assert!(args.iter().any(|a| a.contains("--listen")));
         let effort = args
             .iter()
@@ -658,31 +677,41 @@ fn main() -> Result<()> {
     let agy = provider(&installed, "agy");
     let pairs = [(codex, agy), (agy, codex)];
     for (p, other) in pairs {
-        let mut ask = json!({"op":"review","listen":true,"token":v["token"],"text":STANDARD_SESSION,
+        let mut ask = json!({"op":"review","listen":true,"token":v["token"],"text":CHECK_SESSION,
             "provider":p["id"],"entry":p["entry"],"model":p["model"]});
         let mut invalid = ask.clone();
         invalid["personal_config"] = json!(true);
         assert!(h.handle(&mut d, &invalid).is_err());
         invalid = ask.clone();
-        invalid["full_access"] = json!("true");
+        invalid["full_access"] = json!(true);
         assert!(h.handle(&mut d, &invalid).is_err());
-        for (text, full_access) in [(STANDARD_SESSION, false), (FULL_SESSION, true)] {
-            ask["text"] = json!(text);
-            ask["full_access"] = json!(full_access);
+        for mode in ["standard", "own", "plan", "accept-edits"] {
+            if p["id"] == "agy" && mode == "accept-edits" {
+                continue;
+            }
+            ask["permission_mode"] = json!(mode);
+            assert!(h.handle(&mut d, &ask).is_err());
+        }
+        let modes = harness::permission_modes(p["id"].as_str().unwrap());
+        assert_eq!(p["permission_modes"], json!(modes));
+        for &mode in modes {
+            ask["permission_mode"] = json!(mode);
             let review = h.handle(&mut d, &ask)?["review"].take();
-            assert_eq!(review["full_access"], full_access);
+            assert_eq!(review["permission_mode"], json!(mode));
             assert!(review["isolation"].as_str().unwrap().starts_with("Philoop"));
             for value in ["test-editor-session", "test-codex-key", "test-gemini-key"] {
                 assert!(!review.to_string().contains(value));
             }
             let run = json!({"op":"run_harness","token":v["token"],"id":review["id"],"listen":true,
-                "provider":other["id"],"entry":other["entry"],"personal_config":true,"full_access":!full_access,
+                "provider":other["id"],"entry":other["entry"],"personal_config":true,"permission_mode":"full-access",
                 "env":{"CODEX_API_KEY":"late","GEMINI_API_KEY":"late"}});
             h.handle(&mut d, &run)?;
-            let event = finish(&mut h, &mut d)?;
+            let event = permissions::complete(&mut h, &mut d, p, mode)?;
             assert_eq!(event["success"], true, "{event}");
             let reply = event["reply"].as_str().unwrap().trim();
-            let (launched, path) = reply.split_once('\n').unwrap();
+            let (launched, rest) = reply.split_once('\n').unwrap();
+            let (actual_mode, path) = rest.split_once('\n').unwrap();
+            assert_eq!(json!(mode), actual_mode);
             assert_eq!(p["id"], launched);
             let home = Path::new(path);
             assert!(home.is_absolute());
@@ -695,6 +724,7 @@ fn main() -> Result<()> {
     if env::args().nth(1).as_deref() == Some("sessions-only") {
         return Ok(());
     }
+    request["permission_mode"] = json!("full-access");
     for (p, other) in pairs {
         assert_eq!(
             p["entry"],
@@ -838,7 +868,7 @@ fn main() -> Result<()> {
     }
     for p in [codex, agy] {
         for text in ["", FIRST_ONLY, UNHEARD] {
-            let ask = json!({"op":"review","listen":true,"token":v["token"],"text":text,"audio_notes":[hum,tap],
+            let ask = json!({"op":"review","permission_mode":"full-access","listen":true,"token":v["token"],"text":text,"audio_notes":[hum,tap],
                 "provider":p["id"],"entry":p["entry"],"model":p["model"]});
             let plan = h.handle(&mut d, &ask)?;
             assert_eq!(
@@ -879,7 +909,7 @@ fn main() -> Result<()> {
         {"from":"agent","text":"I lowered the cutoff."}
     ]);
     for p in [codex, agy] {
-        let mut ask = json!({"op":"review","listen":true,"token":v["token"],"text":FOLLOW_UP,
+        let mut ask = json!({"op":"review","permission_mode":"full-access","listen":true,"token":v["token"],"text":FOLLOW_UP,
             "provider":p["id"],"entry":p["entry"],"model":p["model"],"conversation":earlier});
         concurrent_sessions(&mut h, &mut d, &song, &ask)?;
         let plan = h.handle(&mut d, &ask)?;
@@ -946,7 +976,6 @@ fn main() -> Result<()> {
     let approved = song.join("main.phlp");
     fs::write(song.join("approved.json"), serde_json::to_vec(&approved)?)?;
     request["token"] = v["token"].clone();
-    request["full_access"] = json!(true);
     request["provider"] = codex["id"].clone();
     request["entry"] = codex["entry"].clone();
     request["model"] = codex["model"].clone();

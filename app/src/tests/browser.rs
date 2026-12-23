@@ -167,24 +167,73 @@ fn agent_access_is_chosen_from_the_chat_shield_between_messages() {
     d.app.agent.write("Keep the bass");
     d.app.set_range(Some([0, 4096]));
     click(&mut d, "agent-access");
-    assert!(shows(&mut d, "Standard access"));
-    assert!(shows(&mut d, "Full access"));
+    let menu = [
+        "Ask for approval",
+        "Accept edits",
+        "Approve for me",
+        "Full access",
+    ];
+    assert!(menu.iter().all(|label| shows(&mut d, label)));
+    assert!(menu
+        .windows(2)
+        .all(|pair| at(&d, pair[0]).y < at(&d, pair[1]).y));
     d.key(Key::Escape, Modifiers::NONE);
-    assert!(!shows(&mut d, "Standard access"));
+    assert!(!shows(&mut d, "Ask for approval"));
     assert_eq!(d.app.range, Some([0, 4096]));
     assert!(shows(&mut d, ph::SHIELD_WARNING));
     click(&mut d, "agent-access");
-    click(&mut d, "access-standard");
-    assert!(shows(&mut d, ph::SHIELD_CHECK));
-    assert!(!shows(&mut d, "Standard access"));
+    click(&mut d, "Accept edits");
+    assert!(shows(&mut d, ph::NOTE_PENCIL));
+    assert!(!shows(&mut d, "Ask for approval"));
     assert_eq!(d.app.agent.draft(), ("Keep the bass", 0));
     assert!(!d.app.agent.busy());
     answered(&mut d, "Keep the bass", "Done");
     click(&mut d, "agent-access");
-    click(&mut d, "access-full");
+    click(&mut d, "Ask for approval");
+    assert!(shows(&mut d, ph::HAND_PALM));
+    click(&mut d, "agent-access");
+    click(&mut d, "Full access");
     assert!(shows(&mut d, ph::SHIELD_WARNING));
     assert!(shows(&mut d, "Send"));
     assert!(!shows(&mut d, "Send with full access"));
+}
+
+#[test]
+fn a_hidden_approval_waits_in_its_own_chat_until_answered_or_stopped() {
+    let mut d = super::untitled::launch();
+    d.app.create_session("Drums".into(), None);
+    let drums = d.app.agent.shown_mut().unwrap();
+    drums.post(&json!({"harness":"Codex","model":"Test",
+        "stdin":json!({"request":"Check the drums"}).to_string(),"listening":{}}));
+    drums.started();
+    let id = drums.id;
+    d.app.create_session("Bass".into(), None);
+    let approval = || {
+        serde_json::from_value(json!({
+            "session":id,
+            "approval":{"id":"test","title":"Run command","details":"check --track drums"}
+        }))
+        .unwrap()
+    };
+    d.app.event(approval());
+    d.app
+        .event(serde_json::from_value(json!({"session":id, "step":"Reading"})).unwrap());
+    assert!(d.app.agent.session_mut(id).unwrap().approval().is_some());
+    assert!(!shows(&mut d, "Allow once"));
+    assert!(!shows(&mut d, "check --track drums"));
+    click(&mut d, &format!("browser-session-{id}"));
+    assert!(shows(&mut d, "Run command"));
+    assert!(shows(&mut d, "check --track drums"));
+    assert!(shows(&mut d, "Deny"));
+    assert!(shows(&mut d, "Allow once"));
+    d.key(Key::Enter, Modifiers::NONE);
+    assert!(d.app.agent.shown().unwrap().approval().is_some());
+    assert!(!d.app.bridge.unsettled());
+    click(&mut d, "stop-harness");
+    d.wait(|a| !a.bridge.unsettled());
+    d.app.event(approval());
+    assert!(d.app.agent.shown().unwrap().approval().is_none());
+    assert!(!shows(&mut d, "Allow once"));
 }
 
 #[test]
@@ -310,7 +359,11 @@ fn agent_sessions_live_under_agents_with_their_own_drafts() {
     assert_eq!(second_provider.id, "codex");
     assert_eq!(second_provider.effort, "low");
     click(&mut d, "agent-access");
-    click(&mut d, "access-standard");
+    assert!(shows(&mut d, "Ask for approval"));
+    assert!(!shows(&mut d, "Accept edits"));
+    assert!(shows(&mut d, "Approve for me"));
+    assert!(shows(&mut d, "Full access"));
+    click(&mut d, "Approve for me");
     assert!(shows(&mut d, "Send"));
     assert!(shows(&mut d, ph::SHIELD_CHECK));
     d.app.agent.write("Round the bass");
@@ -405,6 +458,7 @@ fn save_request(d: &mut Desktop, draft: &str) {
     let request = d.workspace().with_file_name("request.json");
     let data: Value = serde_json::from_slice(&std::fs::read(request).unwrap()).unwrap();
     assert_eq!(data["request"], draft);
+    assert!(data.get("permission_mode").is_none());
     assert!(data.get("full_access").is_none());
     assert!(data.get("personal_config").is_none());
     assert!(data.get("session").is_none());

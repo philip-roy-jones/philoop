@@ -53,10 +53,10 @@ impl Agent {
         let mut lost_provider = false;
         for session in &mut self.sessions {
             if let Some(active) = &session.provider {
-                session.provider = Choice::from(active).resolve(&catalog);
+                session.set_provider(Choice::from(active).resolve(&catalog));
                 lost_provider |= session.provider.is_none();
             } else if let Some(choice) = &session.pending_provider {
-                session.provider = choice.resolve(&catalog);
+                session.set_provider(choice.resolve(&catalog));
                 if session.provider.is_some() {
                     session.pending_provider = None;
                 } else {
@@ -86,7 +86,7 @@ impl Agent {
     fn select_provider(&mut self, provider: Option<Provider>) {
         self.selected = provider.clone();
         if let Some(shown) = self.shown_mut() {
-            shown.provider = provider;
+            shown.set_provider(provider);
             shown.pending_provider = None;
             self.changed();
         }
@@ -1683,19 +1683,44 @@ mod tests {
             let scope = Scope::Song;
             let review = |agent: &Agent| agent.review_request(&scope).unwrap();
             assert!(review(&agent).get("personal_config").is_none());
-            assert_eq!(review(&agent)["full_access"], true);
-            assert!(agent.compose(&scope).get("full_access").is_none());
+            assert_eq!(review(&agent)["permission_mode"], "full-access");
+            assert!(agent.compose(&scope).get("permission_mode").is_none());
             let first = agent.shown().unwrap().id;
-            agent.shown_mut().unwrap().access = Access::Standard;
-            assert!(review(&agent).get("personal_config").is_none());
-            assert!(review(&agent).get("full_access").is_none());
+            for &mode in permission_modes(id) {
+                agent.shown_mut().unwrap().permission_mode = mode;
+                let cmd = review(&agent);
+                assert_eq!(cmd["permission_mode"], json!(mode));
+                assert!(cmd.get("full_access").is_none());
+                assert!(cmd.get("personal_config").is_none());
+                assert!(agent.compose(&scope).get("permission_mode").is_none());
+            }
+            agent.shown_mut().unwrap().permission_mode = PermissionMode::Auto;
             agent.new_session();
-            assert_eq!(review(&agent)["full_access"], true);
+            assert_eq!(review(&agent)["permission_mode"], "full-access");
             agent.show(first);
-            assert!(review(&agent).get("full_access").is_none());
+            assert_eq!(review(&agent)["permission_mode"], "auto");
             assert!(agent.switch().is_none());
-            assert!(review(&agent).get("full_access").is_none());
+            assert!(review(&agent).get("permission_mode").is_none());
         }
+    }
+
+    #[test]
+    fn changing_harness_falls_back_to_ask_without_expanding_edit_access() {
+        let mut agent = Agent::new();
+        let mut agy = example(Some("/app/agy"));
+        agy.id = "agy".into();
+        agent.create_session(String::new(), Some(agy.clone()));
+        agent.shown_mut().unwrap().permission_mode = PermissionMode::AcceptEdits;
+        agent.select_provider(Some(example(Some("/app/codex"))));
+        let mode =
+            |agent: &Agent| agent.review_request(&Scope::Song).unwrap()["permission_mode"].clone();
+        assert_eq!(mode(&agent), "ask");
+        agent.shown_mut().unwrap().permission_mode = PermissionMode::Auto;
+        agent.select_provider(Some(agy.clone()));
+        assert_eq!(mode(&agent), "auto");
+        agy.id = "unknown".into();
+        agent.select_provider(Some(agy));
+        assert_eq!(mode(&agent), "ask");
     }
 
     fn recorded(samples: Vec<i16>) -> AudioNote {

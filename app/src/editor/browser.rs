@@ -905,7 +905,15 @@ impl Studio {
                     let key = format!("browser-session-{id}");
                     let row = session_side_row(ui, w, provider_id, &title, on);
                     self.pages.probe(&key, row.rect.center());
-                    if session.busy() {
+                    if session.approval().is_some() {
+                        ui.painter().label(
+                            pos2(row.rect.right() - 12., row.rect.center().y),
+                            Align2::CENTER_CENTER,
+                            ph::HAND_PALM,
+                            15.,
+                            ACCENT,
+                        );
+                    } else if session.busy() {
                         let at = Rect::from_center_size(
                             pos2(row.rect.right() - 12., row.rect.center().y),
                             vec2(12., 12.),
@@ -918,7 +926,11 @@ impl Studio {
                             ACCENT,
                         );
                     }
-                    let row = row.on_hover_text(title);
+                    let row = row.on_hover_text(if session.approval().is_some() {
+                        format!("{title}\nWaiting for approval")
+                    } else {
+                        title
+                    });
                     if row.clicked() {
                         act = Some(Act::Session(id));
                     }

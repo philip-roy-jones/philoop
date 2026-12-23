@@ -25,6 +25,7 @@ pub(super) fn find(id: &str) -> Result<&'static Adapter> {
 pub(super) struct Adapter {
     pub id: &'static str,
     pub name: &'static str,
+    pub modes: &'static [PermissionMode],
     pub windows_dirs: &'static [(&'static str, &'static str)],
     pub installation: Installation,
     pub models: &'static [Model],
@@ -87,6 +88,7 @@ impl Adapter {
         };
         Ok(json!({
             "id":self.id,"name":self.name,"model":default.id,"model_name":default.name,
+            "permission_modes":self.modes,
             "effort":default.default_effort,"models":self.models,"custom_efforts":self.custom_efforts,
             "package":package,"install_url":url,"install_command":command,"login_command":login,
         }))
@@ -177,11 +179,12 @@ pub(super) struct Request<'a> {
     pub tools: &'a [&'a str],
     pub model: &'a str,
     pub effort: &'a str,
-    pub full_access: bool,
+    pub mode: PermissionMode,
     pub stdin: &'a str,
 }
 
 pub(super) struct Invocation {
+    pub protocol: Option<Box<dyn Protocol>>,
     pub args: Vec<String>,
     pub input: String,
     pub files: Vec<SetupFile>,

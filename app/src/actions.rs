@@ -74,7 +74,7 @@ impl Studio {
         let load = matches!(op, "new" | "open");
         let session = cmd["session"]
             .as_u64()
-            .filter(|_| matches!(op, "review" | "run_harness"));
+            .filter(|_| matches!(op, "review" | "run_harness" | "answer_harness"));
         if load && cmd.get("work_root").is_none() {
             if let Some(home) = &self.home {
                 cmd["work_root"] = json!(philoop::untitled::root(home));
@@ -82,7 +82,8 @@ impl Studio {
         }
         match op {
             "undo" | "redo" => return self.reverse_history(op == "undo"),
-            "discover_harnesses" | "install_harness" | "cancel_harness" | "refresh" => {}
+            "discover_harnesses" | "install_harness" | "cancel_harness" | "answer_harness"
+            | "refresh" => {}
             _ => {
                 if (load && self.switch_blocked())
                     || (!load && (self.pending() || self.gesture.is_some()))

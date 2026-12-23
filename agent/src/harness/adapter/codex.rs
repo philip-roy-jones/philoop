@@ -1,18 +1,24 @@
 //! Codex CLI and npm distribution.
 use super::*;
 mod events;
+mod server;
 
 const CODEX_EFFORTS: &[&str] = &["", "low", "medium", "high", "xhigh", "max", "ultra"];
 const CODEX_CUSTOM_EFFORTS: &[&str] = &[
     "", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
 ];
 
-const ISOLATION: &str = "Philoop · Temporary home. Requests no user config, hooks, automatic skill instructions, plugins or apps. Codex keeps its sign-in directory and may read global instructions there.";
+const ISOLATION: &str = "Philoop · Temporary home. Requests no user config, hooks, automatic skill instructions, plugins or apps. Ask for approval uses a private Codex home. Other modes keep the sign-in directory and may read global instructions there.";
 const CODE_MODE: &str = "In Code Mode, use audio(block) for MCP audio and text(block.text) for metadata. Never print base64.";
 
 pub(super) static ADAPTER: Adapter = Adapter {
     id: "codex",
     name: "Codex",
+    modes: &[
+        PermissionMode::Ask,
+        PermissionMode::Auto,
+        PermissionMode::FullAccess,
+    ],
     windows_dirs: &[("LOCALAPPDATA", "Programs/OpenAI/Codex/bin")],
     installation: Installation::Npm {
         package: "@openai/codex",
@@ -49,7 +55,7 @@ pub(super) static ADAPTER: Adapter = Adapter {
     decode: events::decode,
 };
 
-fn sign_in(child: &mut Command, _home: &Path) -> Result<()> {
+fn sign_in(child: &mut Command, home: &Path, mode: PermissionMode) -> Result<()> {
     let store = env::var_os("CODEX_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -58,8 +64,13 @@ fn sign_in(child: &mut Command, _home: &Path) -> Result<()> {
                 .map(|p| p.join(".codex"))
                 .filter(|p| p.is_dir())
         });
-    if let Some(store) = store {
+    if let Some(store) = &store {
         ensure!(store.is_absolute(), "Choose an absolute CODEX_HOME");
+    }
+    if mode == PermissionMode::Ask {
+        return server::isolate(child, home, store.as_deref());
+    }
+    if let Some(store) = store {
         child.env("CODEX_HOME", store);
     }
     Ok(())
@@ -76,24 +87,41 @@ fn launch(r: &Request<'_>) -> Result<Invocation> {
         "mcp_servers.{}={{command={},args={},required=true,tool_timeout_sec=150,tools={{{tools}}}}}",
         r.server, json!(r.host), json!(["--listen", r.folder])
     );
-    let sandbox = if r.full_access {
-        "danger-full-access"
-    } else {
-        "workspace-write"
+    let mut args = Vec::<String>::new();
+    let protocol: Option<Box<dyn Protocol>> = match r.mode {
+        PermissionMode::Ask => {
+            args.extend(["app-server".into(), "--stdio".into()]);
+            for setting in [
+                "approval_policy=\"on-request\"",
+                "approvals_reviewer=\"user\"",
+                "sandbox_mode=\"read-only\"",
+            ] {
+                args.extend(["-c".into(), setting.into()]);
+            }
+            Some(Box::new(server::Server::new(r)))
+        }
+        PermissionMode::Auto | PermissionMode::FullAccess => {
+            args.extend([
+                "exec".into(),
+                "--json".into(),
+                "--model".into(),
+                r.model.into(),
+            ]);
+            if r.mode == PermissionMode::Auto {
+                args.push("--approve-for-me".into());
+            } else {
+                args.extend(["--sandbox".into(), "danger-full-access".into()]);
+            }
+            args.extend([
+                "--skip-git-repo-check".into(),
+                "--ignore-user-config".into(),
+            ]);
+            None
+        }
+        PermissionMode::AcceptEdits => bail!("Codex does not offer Accept edits"),
     };
-    let mut args = vec![
-        "exec".into(),
-        "--json".into(),
-        "--model".into(),
-        r.model.into(),
-        "--sandbox".into(),
-        sandbox.into(),
-        "--skip-git-repo-check".into(),
-        "--ignore-user-config".into(),
-        "-c".into(),
-        config,
-    ];
-    if r.full_access {
+    args.extend(["-c".into(), config]);
+    if r.mode == PermissionMode::FullAccess {
         args.extend(["-c".into(), "approval_policy=\"never\"".into()]);
     }
     for setting in [
@@ -110,8 +138,11 @@ fn launch(r: &Request<'_>) -> Result<Invocation> {
             format!("model_reasoning_effort=\"{}\"", r.effort),
         ]);
     }
-    args.push("-".into());
+    if protocol.is_none() {
+        args.push("-".into());
+    }
     Ok(Invocation {
+        protocol,
         args,
         input: r.stdin.into(),
         files: vec![],

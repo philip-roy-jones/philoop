@@ -1,5 +1,6 @@
 use super::*;
 use authoring_bridge::{Catalog, Provider};
+use philoop::harness::{permission_modes, Approval, PermissionMode};
 #[cfg(not(test))]
 use rfd::FileDialog;
 use std::{path::Path, time::Instant};
@@ -57,26 +58,12 @@ fn bars(p: &Painter, wave: Rect, peaks: &[f32], recording: bool, played: Option<
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum Access {
-    Standard,
-    #[default]
-    Full,
-}
-
-impl Access {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Standard => "Standard access",
-            Self::Full => "Full access",
-        }
-    }
-
-    fn shield(self) -> &'static str {
-        match self {
-            Self::Standard => ph::SHIELD_CHECK,
-            Self::Full => ph::SHIELD_WARNING,
-        }
+fn permission_icon(mode: PermissionMode) -> &'static str {
+    match mode {
+        PermissionMode::Ask => ph::HAND_PALM,
+        PermissionMode::AcceptEdits => ph::NOTE_PENCIL,
+        PermissionMode::Auto => ph::SHIELD_CHECK,
+        PermissionMode::FullAccess => ph::SHIELD_WARNING,
     }
 }
 
@@ -85,7 +72,7 @@ pub(crate) struct Session {
     name: String,
     pub(crate) provider: Option<Provider>,
     pending_provider: Option<picker::Choice>,
-    access: Access,
+    permission_mode: PermissionMode,
     request: String,
     composing: bool,
     notes: Vec<AudioNote>,
@@ -98,12 +85,12 @@ pub(crate) struct Session {
 
 impl Session {
     fn new(id: u64, name: String, provider: Option<Provider>) -> Self {
-        Self {
+        let mut session = Self {
             id,
             name,
-            provider,
+            provider: None,
             pending_provider: None,
-            access: Access::default(),
+            permission_mode: PermissionMode::default(),
             request: String::new(),
             composing: false,
             notes: vec![],
@@ -112,7 +99,18 @@ impl Session {
             whole_for: None,
             sending: false,
             unread: false,
+        };
+        session.set_provider(provider);
+        session
+    }
+
+    fn set_provider(&mut self, provider: Option<Provider>) {
+        if let Some(next) = &provider {
+            if !permission_modes(&next.id).contains(&self.permission_mode) {
+                self.permission_mode = PermissionMode::Ask;
+            }
         }
+        self.provider = provider;
     }
 
     pub(crate) fn busy(&self) -> bool {
@@ -349,7 +347,7 @@ impl Agent {
     pub fn choose(&mut self, provider: Provider) {
         self.selected = Some(provider.clone());
         if let Some(s) = self.shown_mut() {
-            s.provider = Some(provider);
+            s.set_provider(Some(provider));
         }
     }
 
@@ -377,9 +375,7 @@ impl Agent {
         cmd["op"] = json!("review");
         if let Some(session) = self.shown() {
             cmd["session"] = json!(session.id);
-            if session.access == Access::Full {
-                cmd["full_access"] = json!(true);
-            }
+            cmd["permission_mode"] = json!(session.permission_mode);
         }
         cmd["provider"] = json!(item.id);
         cmd["entry"] = json!(item.entry);
@@ -577,6 +573,14 @@ impl Studio {
         p.block(r, 0, PANEL);
         let x = r.left() + 12.;
         let w = r.width() - 24.;
+        let bottom = r.bottom() - 56.;
+        let action = rect(x, bottom, w, 36.);
+        if self.agent.shown().and_then(Session::approval).is_some() {
+            let panel = rect(x, r.top() + 12., w, bottom - r.top() - 22.);
+            self.approval_panel(ui, panel, session);
+            self.stop_button(ui, action, session);
+            return;
+        }
         let top = r.top() + 22.;
         p.bold(
             pos2(x, top + 2.),
@@ -658,7 +662,6 @@ impl Studio {
             WHITE,
         );
         let input_h = (r.height() * 0.185).clamp(93., 171.);
-        let bottom = r.bottom() - 56.;
         let strip = self.agent.notes().len().min(3) as f32 * 46.;
         let show_controls =
             self.agent.installing.is_none() && self.agent.active_provider().is_some();
@@ -903,14 +906,8 @@ impl Studio {
         if !self.agent.notes().is_empty() {
             self.note_rows(ui, rect(x, edit.bottom() + 6., w, strip - 6.));
         }
-        let action = rect(x, bottom, w, 36.);
         if self.agent.shown().is_some_and(Session::running) {
-            if button(ui, action, ph::X, "Stop harness", false) {
-                if let Some(shown) = self.agent.shown_mut() {
-                    shown.stopping();
-                }
-                self.send(json!({"op":"cancel_harness","session":session}));
-            }
+            self.stop_button(ui, action, session);
         } else {
             let shown = self.agent.shown();
             let sending = shown.is_some_and(|s| s.sending);
@@ -932,18 +929,87 @@ impl Studio {
         }
     }
 
+    fn stop_button(&mut self, ui: &Ui, r: Rect, id: u64) {
+        self.pages.probe("stop-harness", r.center());
+        if button(ui, r, ph::X, "Stop harness", false) {
+            if let Some(session) = self.agent.session_mut(id) {
+                session.stopping();
+            }
+            self.send(json!({"op":"cancel_harness","session":id}));
+        }
+    }
+
+    fn approval_panel(&mut self, ui: &mut Ui, panel: Rect, id: u64) {
+        let w = panel.width();
+        let split = (panel.height() * 0.46).min(panel.height() - 170.).max(0.);
+        if split > 40. {
+            let body = rect(panel.left(), panel.top(), w, split - 12.);
+            ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
+                ScrollArea::vertical()
+                    .id_salt(("thread", id))
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| self.thread(ui, w - 10.));
+            });
+        }
+        let Some(session) = self.agent.session_mut(id) else {
+            return;
+        };
+        let Some(approval) = session.approval() else {
+            return;
+        };
+        let top = panel.top() + split;
+        let card = rect(panel.left(), top, w, panel.bottom() - top - 44.);
+        let mut ui = ui.new_child(UiBuilder::new().max_rect(panel).id_salt((
+            "approval",
+            id,
+            &approval.id,
+        )));
+        ui.painter().block(card, 8, BG);
+        ui.painter().outline(card, 8, LINE);
+        ui.scope_builder(UiBuilder::new().max_rect(card.shrink(10.)), |ui| {
+            ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Approval needed").strong().color(ACCENT));
+                    ui.add(Label::new(RichText::new(&approval.title).strong()).wrap());
+                    ui.add(
+                        Label::new(RichText::new(&approval.details).monospace().size(12.))
+                            .wrap()
+                            .selectable(true),
+                    );
+                });
+        });
+        let y = panel.bottom() - 36.;
+        let deny_width = (w - 8.) * 0.39;
+        let deny = rect(panel.left(), y, deny_width, 36.);
+        let allow = rect(deny.right() + 8., y, w - deny_width - 8., 36.);
+        self.pages.probe("approval-deny", deny.center());
+        self.pages.probe("approval-allow", allow.center());
+        let denied = button(&ui, deny, "", "Deny", false);
+        let allowed = button(&ui, allow, "", "Allow once", true);
+        if denied || allowed {
+            if let Some(cmd) = session.answer_approval(allowed && !denied) {
+                self.send(cmd);
+            }
+        }
+    }
+
     fn access_menu(&mut self, ui: &Ui, r: Rect) {
         let Some(session) = self.agent.shown_mut() else {
             return;
         };
-        let current = session.access;
+        let Some(provider) = &session.provider else {
+            return;
+        };
+        let modes = permission_modes(&provider.id);
+        let current = session.permission_mode;
         let popup = ui.make_persistent_id(("agent-access", session.id));
         let p = ui.painter();
         if session.busy() {
             p.label(
                 r.center(),
                 Align2::CENTER_CENTER,
-                current.shield(),
+                permission_icon(current),
                 19.,
                 QUIET,
             );
@@ -964,7 +1030,7 @@ impl Studio {
         p.label(
             r.center(),
             Align2::CENTER_CENTER,
-            current.shield(),
+            permission_icon(current),
             19.,
             if open { WHITE } else { rgb(0xd5d5db) },
         );
@@ -979,21 +1045,27 @@ impl Studio {
             AboveOrBelow::Above,
             PopupCloseBehavior::CloseOnClick,
             |ui| {
-                ui.set_width(156.);
+                ui.set_width(206.);
                 ui.spacing_mut().item_spacing.y = 3.;
-                for (mode, key) in [
-                    (Access::Standard, "access-standard"),
-                    (Access::Full, "access-full"),
-                ] {
-                    let option = ui.selectable_value(&mut session.access, mode, mode.label());
-                    self.pages.probe(key, option.rect.center());
+                ui.spacing_mut().button_padding.x = 31.;
+                for &mode in modes {
+                    let option =
+                        ui.selectable_value(&mut session.permission_mode, mode, mode.label());
+                    ui.painter().label(
+                        pos2(option.rect.left() + 16., option.rect.center().y),
+                        Align2::CENTER_CENTER,
+                        permission_icon(mode),
+                        16.,
+                        WHITE,
+                    );
+                    self.pages.probe(mode.label(), option.rect.center());
                     if option.clicked() {
                         ui.memory_mut(|m| m.close_popup());
                     }
                 }
             },
         );
-        if session.access != current {
+        if session.permission_mode != current {
             self.agent.changed();
         }
     }
@@ -1305,6 +1377,9 @@ impl Studio {
             });
             session.unread = hidden && ev.error.is_none();
         } else {
+            if let Some(approval) = ev.approval.take() {
+                session.request_approval(approval);
+            }
             if let Some(message) = ev.listening.take() {
                 session.progress(message);
             }

@@ -29,6 +29,8 @@ pub(super) struct Reply {
     log: String,
     #[serde(skip)]
     step: String,
+    #[serde(skip)]
+    approval: Option<Approval>,
     listening: Option<String>,
     outcome: Option<Outcome>,
     #[serde(skip)]
@@ -96,10 +98,9 @@ impl Reply {
             ),
             (
                 "Access",
-                sent["full_access"].as_bool().map(|full| {
-                    let mode = if full { Access::Full } else { Access::Standard };
-                    Cow::Borrowed(mode.label())
-                }),
+                serde_json::from_value::<PermissionMode>(sent["permission_mode"].clone())
+                    .ok()
+                    .map(|mode| Cow::Borrowed(mode.label())),
             ),
             (
                 "Program and arguments",
@@ -237,6 +238,7 @@ impl Session {
             text: String::new(),
             log: String::new(),
             step: String::new(),
+            approval: None,
             listening: None,
             outcome: None,
             started: false,
@@ -257,6 +259,7 @@ impl Session {
 
     pub(crate) fn finished(&mut self, end: Finished) {
         let Some(r) = self.current() else { return };
+        r.approval = None;
         r.text = end.reply.unwrap_or_default().trim().to_owned();
         r.log = end.log.unwrap_or_default().trim().to_owned();
         if end.listening.is_some() {
@@ -309,7 +312,28 @@ impl Session {
     pub fn stopping(&mut self) {
         if let Some(r) = self.current() {
             r.stopped = true;
+            r.approval = None;
         }
+    }
+
+    pub(crate) fn approval(&self) -> Option<&Approval> {
+        match self.turns.last()? {
+            Turn::Agent(r) => r.approval.as_ref(),
+            Turn::Musician(_) => None,
+        }
+    }
+
+    pub(super) fn request_approval(&mut self, approval: Approval) {
+        if let Some(r) = self.current().filter(|r| !r.stopped) {
+            r.approval = Some(approval);
+        }
+    }
+
+    pub(super) fn answer_approval(&mut self, allow: bool) -> Option<Value> {
+        let approval = self.current()?.approval.take()?;
+        Some(
+            json!({"op":"answer_harness","session":self.id,"approval_id":approval.id,"allow":allow}),
+        )
     }
 }
 
@@ -420,7 +444,7 @@ impl Studio {
                             RichText::new("The harness finished without a reply.").color(QUIET),
                         );
                     }
-                    if r.outcome.is_none() {
+                    if r.outcome.is_none() && r.approval.is_none() {
                         ui.horizontal(|ui| {
                             ui.spinner();
                             ui.label(match (r.stopped, r.step.as_str()) {
@@ -535,14 +559,14 @@ mod tests {
         let mut agent = Session::new(1, String::new(), None);
         let mut request = review("Ease the bass", &[]);
         request["isolation"] = json!("Isolated");
-        request["full_access"] = json!(true);
+        request["permission_mode"] = json!("auto");
         agent.post(&request);
-        request["full_access"] = json!(false);
+        request["permission_mode"] = json!("ask");
         let reply = agent.current().unwrap();
         assert!(reply.has_details());
         assert!(reply
             .details()
-            .contains(&("Access", Cow::Borrowed("Full access"))));
+            .contains(&("Access", Cow::Borrowed("Approve for me"))));
         assert!(reply
             .details()
             .contains(&("Agent configuration", Cow::Borrowed("Isolated"))));
@@ -550,6 +574,47 @@ mod tests {
             agent.conversation(),
             Some(json!([{"from":"musician","text":"Ease the bass"}]))
         );
+    }
+
+    #[test]
+    fn approvals_apply_once_to_the_current_turn_and_are_never_saved_or_replayed() {
+        let mut s = Session::new(17, String::new(), None);
+        let prompt = || Approval {
+            id: "nonce".into(),
+            title: "Run command".into(),
+            details: "exact arguments".into(),
+        };
+        s.post(&review("Check the lead", &[]));
+        s.started();
+        for allow in [true, false] {
+            s.request_approval(prompt());
+            s.streamed(Some("Listening".into()), None, None);
+            assert_eq!(s.approval().unwrap().details, "exact arguments");
+            assert!(!serde_json::to_string(&s.turns)
+                .unwrap()
+                .contains("exact arguments"));
+            assert!(!s
+                .conversation()
+                .unwrap()
+                .to_string()
+                .contains("exact arguments"));
+            assert_eq!(
+                s.answer_approval(allow).unwrap(),
+                json!({"op":"answer_harness","session":17,"approval_id":"nonce","allow":allow})
+            );
+            assert!(s.answer_approval(allow).is_none());
+        }
+        s.request_approval(prompt());
+        s.stopping();
+        s.request_approval(prompt());
+        assert!(s.answer_approval(true).is_none());
+        s.finished(Finished::default());
+        s.post(&review("Check the kick", &[]));
+        s.started();
+        s.request_approval(prompt());
+        s.finished(Finished::default());
+        assert!(s.approval().is_none());
+        assert!(s.answer_approval(true).is_none());
     }
 
     #[test]

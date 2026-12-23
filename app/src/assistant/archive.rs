@@ -22,6 +22,8 @@ struct Record<T> {
     unread: bool,
     #[serde(default)]
     standard_access: bool,
+    #[serde(default)]
+    permission_mode: Option<PermissionMode>,
     provider: Option<picker::Choice>,
     turns: T,
 }
@@ -128,9 +130,13 @@ impl Agent {
                 let mut s = Session::new(id, record.name, None);
                 s.request = record.request;
                 s.unread = record.unread;
-                if record.standard_access {
-                    s.access = Access::Standard;
-                }
+                s.permission_mode = record.permission_mode.unwrap_or_else(|| {
+                    if record.standard_access {
+                        PermissionMode::Ask
+                    } else {
+                        PermissionMode::default()
+                    }
+                });
                 s.pending_provider = record.provider;
                 s.restore_turns(record.turns)?;
                 sessions.push(s);
@@ -167,7 +173,8 @@ impl Agent {
                 name: s.name.clone(),
                 request: s.request.clone(),
                 unread: s.unread,
-                standard_access: s.access == Access::Standard,
+                standard_access: s.permission_mode != PermissionMode::FullAccess,
+                permission_mode: Some(s.permission_mode),
                 provider: s
                     .provider
                     .as_ref()
@@ -278,26 +285,48 @@ mod tests {
         let first = original.shown.unwrap();
         original.new_session();
         original.write("Leave the tempo alone");
-        original.shown_mut().unwrap().access = Access::Standard;
+        original.shown_mut().unwrap().permission_mode = PermissionMode::Auto;
         original.save(true).unwrap();
         let bytes = store().read().unwrap().unwrap();
         let mut history: Value = serde_json::from_slice(&bytes).unwrap();
         let session = &mut history["sessions"][1];
         assert!(session.get("permissions").is_none());
         assert_eq!(session["standard_access"], true);
+        assert_eq!(session["permission_mode"], "auto");
         session["permissions"] = json!({"full_access":true,"personal_config":true});
+        fs::write(store().path, serde_json::to_vec(&history).unwrap()).unwrap();
+        let mut restored = Agent::new();
+        restored.restore(store(), true).unwrap();
+        assert_eq!(restored.draft(), ("Leave the tempo alone", 0));
+        assert_eq!(
+            restored.shown().unwrap().permission_mode,
+            PermissionMode::Auto
+        );
+        restored.show(first);
+        assert_eq!(restored.draft(), ("Revise the chorus", 0));
+        assert_eq!(
+            restored.shown().unwrap().permission_mode,
+            PermissionMode::FullAccess
+        );
+        for session in history["sessions"].as_array_mut().unwrap() {
+            session.as_object_mut().unwrap().remove("permission_mode");
+        }
         history["sessions"][0]
             .as_object_mut()
             .unwrap()
             .remove("standard_access");
         fs::write(store().path, serde_json::to_vec(&history).unwrap()).unwrap();
-        let mut restored = Agent::new();
-        restored.restore(store(), true).unwrap();
-        assert_eq!(restored.draft(), ("Leave the tempo alone", 0));
-        assert!(restored.shown().unwrap().access == Access::Standard);
-        restored.show(first);
-        assert_eq!(restored.draft(), ("Revise the chorus", 0));
-        assert!(restored.shown().unwrap().access == Access::Full);
+        let mut migrated = Agent::new();
+        migrated.restore(store(), true).unwrap();
+        assert_eq!(
+            migrated.shown().unwrap().permission_mode,
+            PermissionMode::Ask
+        );
+        migrated.show(first);
+        assert_eq!(
+            migrated.shown().unwrap().permission_mode,
+            PermissionMode::FullAccess
+        );
     }
 
     #[test]

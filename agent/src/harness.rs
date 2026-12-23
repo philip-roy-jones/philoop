@@ -2,6 +2,8 @@
 //! The launch plan lives only in this process and is consumed exactly once.
 use super::*;
 use adapter::Installation;
+pub use permissions::{permission_modes, Approval, PermissionMode};
+use permissions::{Action, Protocol};
 use std::{
     collections::{BTreeMap, VecDeque},
     env,
@@ -13,6 +15,7 @@ use transcript::{Decoder, Transcript};
 
 mod adapter;
 mod configuration;
+mod permissions;
 mod transcript;
 
 pub fn task(path: &Path, v: &Value, cmd: &Value) -> Result<Value> {
@@ -537,6 +540,7 @@ struct Review {
     invocation: adapter::Invocation,
     cwd: PathBuf,
     adapter: &'static adapter::Adapter,
+    mode: PermissionMode,
 }
 fn pin(path: &Path) -> Result<(PathBuf, String)> {
     Ok((path.into(), hash(path)?))
@@ -553,10 +557,9 @@ fn review(desk: &Desk, mut request: Value, path_only: bool) -> Result<Review> {
         .remove("conversation")
         .map(conversation)
         .transpose()?;
-    let full_access = match fields.remove("full_access") {
-        None => false,
-        Some(Value::Bool(flag)) => flag,
-        _ => bail!("Expected a boolean for full access"),
+    let mode = match fields.remove("permission_mode") {
+        Some(value) => serde_json::from_value(value).context("Unknown permission mode")?,
+        None => PermissionMode::Ask,
     };
     let cmd = &request;
     let path = desk.path()?;
@@ -573,6 +576,11 @@ fn review(desk: &Desk, mut request: Value, path_only: bool) -> Result<Review> {
         "Choose the harness again"
     );
     let adapter = adapter::find(key)?;
+    ensure!(
+        adapter.modes.contains(&mode),
+        "Permission mode unavailable for {}",
+        adapter.name
+    );
     let (model, effort, model_display) = adapter.selection(cmd)?;
     let entry = field(p, "entry")?;
     let mut pins = vec![pin(Path::new(entry))?];
@@ -637,7 +645,7 @@ fn review(desk: &Desk, mut request: Value, path_only: bool) -> Result<Review> {
         tools: &tools,
         model,
         effort,
-        full_access,
+        mode,
         stdin: &stdin,
     })?;
     invocation.args.splice(..0, argv);
@@ -651,13 +659,14 @@ fn review(desk: &Desk, mut request: Value, path_only: bool) -> Result<Review> {
         files.push(file.key);
     }
     let info = json!({"id":run,"argv":invocation.args,"cwd":cwd,"harness":adapter.name,"model":model_display,
-        "full_access":full_access,"isolation":adapter.isolation.description,"configuration_files":files,"listening":listening,"stdin":stdin});
+        "permission_mode":mode,"isolation":adapter.isolation.description,"configuration_files":files,"listening":listening,"stdin":stdin});
     Ok(Review {
         parent_token: v["token"].clone(),
         info,
         scope,
         folder,
         adapter,
+        mode,
         pins,
         notes: notes.into_iter().map(|(_, bytes)| bytes).collect(),
         invocation,
@@ -797,6 +806,7 @@ fn spawn(
     stage: PathBuf,
     input: Option<String>,
     decode: Decoder,
+    protocol: Option<Box<dyn Protocol>>,
     install: Option<Install>,
 ) -> Result<Job> {
     let mut child = c
@@ -808,7 +818,7 @@ fn spawn(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    if let Some(text) = input {
+    if let Some(text) = input.filter(|_| protocol.is_none()) {
         let mut pipe = child.stdin.take().unwrap();
         thread::spawn(move || {
             let _ = pipe.write_all(text.as_bytes());
@@ -816,7 +826,12 @@ fn spawn(
     }
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
-    let (transcript, readers) = transcript::follow(decode, stdout, stderr);
+    let (transcript, readers) = match protocol {
+        Some(protocol) => {
+            permissions::connect(protocol, child.stdin.take().unwrap(), stdout, stderr)
+        }
+        None => transcript::follow(decode, stdout, stderr),
+    };
     Ok(Job {
         child: Arc::new(Mutex::new(child)),
         stage,
@@ -849,13 +864,31 @@ impl Harness {
     /// Callers with one conversation can keep using the default session 0.
     pub fn handle(&mut self, desk: &mut Desk, cmd: &Value) -> Result<Value> {
         let op = field(cmd, "op")?;
-        if matches!(op, "review" | "run_harness" | "cancel_harness") {
+        if matches!(
+            op,
+            "review" | "run_harness" | "cancel_harness" | "answer_harness"
+        ) {
             let mut message = cmd.clone();
             let session = match message.as_object_mut().unwrap().remove("session") {
                 Some(id) => id.as_u64().context("Invalid agent session")?,
                 None => 0,
             };
             let active = self.active.iter_mut().find(|run| run.session == session);
+            if op == "answer_harness" {
+                let job = &active.context("No active agent request")?.job;
+                let runs = self.fence.0.lock().unwrap();
+                ensure!(
+                    matches!(runs.get(&session), Some(Run::Listening(..))),
+                    "Agent request ended"
+                );
+                job.transcript.lock().unwrap().dialogue.answer(
+                    field(cmd, "approval_id")?,
+                    cmd["allow"]
+                        .as_bool()
+                        .context("Choose Allow once or Deny")?,
+                )?;
+                return Ok(json!({}));
+            }
             if op == "cancel_harness" {
                 self.fence.revoke_session(session);
                 if let Some(run) = active {
@@ -948,6 +981,7 @@ impl Harness {
                     stage,
                     None,
                     transcript::text,
+                    None,
                     Some(Install {
                         stage: setup,
                         destination: dir.join(key),
@@ -1034,7 +1068,9 @@ impl Harness {
         let mut c = program(Path::new(&argv[0]));
         c.args(&argv[1..]).current_dir(&plan.cwd);
         let stage = note::Folder::new(plan.folder.clone())?;
-        plan.adapter.isolation.apply(&mut c, &plan.folder)?;
+        plan.adapter
+            .isolation
+            .apply(&mut c, &plan.folder, plan.mode)?;
         let lease = fs::File::create_new(plan.folder.join("owner.lock"))?;
         lease.try_lock()?;
         for file in &plan.invocation.files {
@@ -1053,6 +1089,7 @@ impl Harness {
             plan.folder,
             Some(plan.invocation.input),
             plan.adapter.decode,
+            plan.invocation.protocol,
             None,
         )?;
         job.cleanup = Some(stage);
@@ -1128,6 +1165,9 @@ impl Harness {
             let mut run = self.active.pop_front().unwrap();
             let session = run.session;
             let j = &mut run.job;
+            if j.transcript.lock().unwrap().dialogue.needs_stop() {
+                j.stop();
+            }
             let status = j.child.lock().unwrap().try_wait();
             let status = match status {
                 Ok(None) => {
@@ -1157,6 +1197,13 @@ impl Harness {
             };
             self.fence.revoke_session(session);
             let (reply, log) = j.output();
+            let (success, status) = j
+                .transcript
+                .lock()
+                .unwrap()
+                .dialogue
+                .outcome()
+                .unwrap_or_else(|| (status.success(), format!("Harness exited with {status}")));
             let progress = preview_report(&j.stage).unwrap_or_else(|| j.progress.take());
             drop(j.cleanup.take());
             let ws = &run.listening_path;
@@ -1165,8 +1212,8 @@ impl Harness {
                 .and_then(|v| v["digest"].as_str().map(str::to_owned));
             let summary = final_preview(ws, &progress, run.notes);
             return Ok(Some(
-                json!({"session":session,"finished":true,"reply":reply,"log":log,"success":status.success(),
-                    "digest":digest,"status":format!("Harness exited with {status}"),"listening":summary}),
+                json!({"session":session,"finished":true,"reply":reply,"log":log,"success":success,
+                    "digest":digest,"status":status,"listening":summary}),
             ));
         }
         Ok(None)
@@ -1279,7 +1326,7 @@ fn revoke_stops_the_selected_child_without_waiting_for_authoring() -> Result<()>
         "--exact",
         "harness::revoke_stops_the_selected_child_without_waiting_for_authoring",
     ]);
-    let mut job = spawn(c, stage.clone(), None, transcript::text, None)?;
+    let mut job = spawn(c, stage.clone(), None, transcript::text, None, None)?;
     let child = job.child.clone();
     job.cleanup = Some(folder);
     let mut h = Harness::default();
@@ -1326,7 +1373,7 @@ fn natural_exit_ends_listening_without_an_authoring_poll() -> Result<()> {
     fs::write(&scope, b"{}")?;
     let mut c = program(&env::current_exe()?);
     c.arg("--list");
-    let job = spawn(c, dir.path().to_owned(), None, transcript::text, None)?;
+    let job = spawn(c, dir.path().to_owned(), None, transcript::text, None, None)?;
     let child = job.child.clone();
     let fence = Fence::default();
     fence

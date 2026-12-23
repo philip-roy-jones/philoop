@@ -6,11 +6,16 @@ use super::*;
 pub(super) struct Isolation {
     pub description: &'static str,
     pub variables: &'static [&'static str],
-    pub prepare: fn(&mut Command, &Path) -> Result<()>,
+    pub prepare: fn(&mut Command, &Path, PermissionMode) -> Result<()>,
 }
 
 impl Isolation {
-    pub(super) fn apply(&self, child: &mut Command, folder: &Path) -> Result<()> {
+    pub(super) fn apply(
+        &self,
+        child: &mut Command,
+        folder: &Path,
+        mode: PermissionMode,
+    ) -> Result<()> {
         let home = plain_path(folder).join("home");
         fs::create_dir(&home)?;
         child
@@ -65,7 +70,7 @@ impl Isolation {
                 child.env(key, value);
             }
         }
-        (self.prepare)(child, &home)
+        (self.prepare)(child, &home, mode)
     }
 }
 

@@ -17,6 +17,7 @@ pub(super) fn text(t: &mut Transcript, line: &str) {
 
 #[derive(Default)]
 pub(super) struct Transcript {
+    pub(super) dialogue: permissions::Dialogue,
     pub(super) reply: String,
     pub(super) log: String,
     step: String,
@@ -40,7 +41,7 @@ pub(super) fn follow(
     (transcript, readers)
 }
 
-fn lines(mut pipe: impl Read, mut each: impl FnMut(&str)) {
+pub(super) fn lines(mut pipe: impl Read, mut each: impl FnMut(&str)) {
     let mut line = vec![];
     let mut skipping = false;
     let mut chunk = [0; 8192];
@@ -76,6 +77,9 @@ impl Transcript {
             ("step", &self.step),
         ];
         let mut changed = serde_json::Map::new();
+        if let Some(approval) = self.dialogue.prompt() {
+            changed.insert("approval".into(), json!(approval));
+        }
         for ((key, text), unseen) in parts.into_iter().zip(&mut self.unseen) {
             if std::mem::take(unseen) {
                 changed.insert(key.into(), json!(text));
