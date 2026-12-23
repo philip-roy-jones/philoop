@@ -490,10 +490,24 @@ impl PactInstance {
         events: &[Event],
         transport: &Transport,
     ) -> Result<()> {
-        for ch in outputs.iter_mut() {
-            let n = frames.min(ch.len());
-            ch[..n].fill(0.0);
+        let result = self.process_inner(inputs, outputs, frames, events, transport);
+        if result.is_err() {
+            for ch in outputs {
+                let n = frames.min(ch.len());
+                ch[..n].fill(0.0);
+            }
         }
+        result
+    }
+
+    fn process_inner(
+        &mut self,
+        inputs: &[&[f32]],
+        outputs: &mut [&mut [f32]],
+        frames: usize,
+        events: &[Event],
+        transport: &Transport,
+    ) -> Result<()> {
         if let Some(reason) = &self.fault {
             bail!("PACT instance faulted: {reason}");
         }
@@ -608,29 +622,16 @@ impl PactInstance {
 
         let data = self.memory.data(&self.store);
         let stride = frames * 4;
-        let mut non_finite = None;
-        'copy: for (c, slice) in outputs.iter_mut().enumerate() {
+        for (c, slice) in outputs.iter_mut().enumerate() {
             let start = self.arena.out_ptr as usize + c * stride;
-            let bytes = &data[start..start + frames * 4];
-            for (dst, &raw) in slice[..frames].iter_mut().zip(bytes.as_chunks::<4>().0) {
-                let s = f32::from_le_bytes(raw);
-                if !s.is_finite() {
-                    non_finite = Some(s);
-                    break 'copy;
-                }
-                *dst = if s.is_subnormal() { 0.0 } else { s };
+            if let Some(s) = copy_output(&mut slice[..frames], &data[start..start + stride]) {
+                let msg = format!(
+                    "PACT {} emitted non-finite audio sample ({s})",
+                    self.manifest.id
+                );
+                self.fault = Some(msg.clone());
+                bail!("{msg}");
             }
-        }
-        if let Some(s) = non_finite {
-            for ch in outputs.iter_mut() {
-                ch[..frames].fill(0.0);
-            }
-            let msg = format!(
-                "PACT {} emitted non-finite audio sample ({s})",
-                self.manifest.id
-            );
-            self.fault = Some(msg.clone());
-            bail!("{msg}");
         }
         Ok(())
     }
@@ -1011,6 +1012,47 @@ impl PactInstance {
         self.fault = Some(msg.clone());
         anyhow::anyhow!(msg)
     }
+}
+
+/// Aggregate invalid samples so the common path can vectorize. Preserve both
+/// signed zeros and flush only subnormals, then locate the first fault on error.
+fn copy_output(dst: &mut [f32], bytes: &[u8]) -> Option<f32> {
+    debug_assert_eq!(bytes.len(), std::mem::size_of_val(dst));
+    let mut invalid = false;
+    for (sample, &raw) in dst.iter_mut().zip(bytes.as_chunks::<4>().0) {
+        let s = f32::from_le_bytes(raw);
+        invalid |= !s.is_finite();
+        *sample = if s.is_subnormal() { 0.0 } else { s };
+    }
+    if invalid {
+        return dst.iter().copied().find(|s| !s.is_finite());
+    }
+    None
+}
+
+#[test]
+fn output_copy_preserves_normal_samples_and_signed_zero_and_reports_first_fault() {
+    let samples = [
+        0.,
+        -0.,
+        f32::MIN_POSITIVE,
+        -f32::MIN_POSITIVE,
+        f32::from_bits(1),
+        f32::from_bits(0x807f_ffff),
+        f32::MAX,
+        f32::MIN,
+        1.5,
+    ];
+    let mut bytes: Vec<_> = samples.into_iter().flat_map(f32::to_le_bytes).collect();
+    let mut out = [1.; 9];
+    assert!(copy_output(&mut out, &bytes).is_none());
+    let mut expected = samples;
+    expected[4..6].fill(0.);
+    assert_eq!(out.map(f32::to_bits), expected.map(f32::to_bits));
+    bytes[32..].copy_from_slice(&f32::NAN.to_le_bytes());
+    assert!(copy_output(&mut out, &bytes).unwrap().is_nan());
+    bytes[4..8].copy_from_slice(&f32::NEG_INFINITY.to_le_bytes());
+    assert_eq!(copy_output(&mut out, &bytes), Some(f32::NEG_INFINITY));
 }
 
 fn grow_to(store: &mut Store<SandboxState>, memory: &Memory, end_bytes: usize) -> Result<()> {

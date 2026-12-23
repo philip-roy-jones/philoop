@@ -1,9 +1,10 @@
 //! High-performance, sandboxed Cranelift JIT host for PACT v1 `.wasm`
 //! portable audio cores.
 //!
-//! Safety and determinism guarantees:
+//! Runtime guarantees:
 //! - Zero WASI, filesystem, network, or OS syscalls (only pure `pact_math` imports allowed).
-//! - Deterministic IEEE-754 NaN canonicalization + `libm` transcendentals across CPUs/OSes.
+//! - Pure `libm` math imports. Intermediate NaN bit patterns may vary across CPUs.
+//! - A non-finite audio sample faults the instance and silences the output block.
 //! - Bounded linear memory via `wasmtime::ResourceLimiter`.
 //! - Background epoch watchdog aborts runaway loops cleanly without hanging audio or UI.
 //! - Pre-allocated linear-memory I/O arena so real-time `process()` performs zero allocations.

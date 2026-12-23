@@ -118,7 +118,7 @@ impl PactEngine {
     pub fn new(config: HostConfig) -> Result<Self> {
         let mut wt_cfg = Config::new();
         wt_cfg.cranelift_opt_level(OptLevel::Speed);
-        wt_cfg.cranelift_nan_canonicalization(true);
+        wt_cfg.cranelift_nan_canonicalization(false);
         wt_cfg.wasm_simd(true);
         wt_cfg.wasm_multi_value(true);
         wt_cfg.epoch_interruption(true);

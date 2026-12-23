@@ -1,9 +1,8 @@
 //! Shared PACT Cranelift JIT runtime, `.pact` bundle loader, and real-time
 //! `session::Effect` bridges for both PACT instruments and stereo effects.
 //!
-//! Because `PactInstance::process` is block-size independent and deterministic
-//! (NaN-canonicalized Cranelift JIT + `libm`), live `Session` playback and
-//! offline `Batch` renders match bit-for-bit.
+//! Live `Session` playback and offline `Batch` rendering share the same
+//! processing path and sample-accurate event timing.
 use crate::session::{Controls, Effect, Playhead, MIX_FRAMES};
 use anyhow::{ensure, Context, Result};
 use pact_host::{HostConfig, PactEngine, PactInstance};
@@ -877,8 +876,7 @@ impl Effect for PactEffect {
 }
 
 /// Real-time safe polyphonic PACT instrument plugged directly onto a channel bus
-/// in `session::Session`, rendering in 64-frame Wasm blocks for high-speed live
-/// playback while staying bit-identical to Batch.
+/// in `session::Session`, rendering up to 64 frames per Wasm call.
 pub struct PactInstrument {
     inst: PactInstance,
     feedback: Option<feedback::Publisher>,
@@ -959,6 +957,18 @@ impl PactInstrument {
             host,
             looping: None,
         })
+    }
+
+    fn ensure_chunk(&mut self, position: u64, remaining: usize) -> bool {
+        if self.inst.fault().is_some() {
+            return false;
+        }
+        if self.buf_pos < self.buf_len
+            && (self.ringing || self.buf_start + self.buf_pos as u64 == position)
+        {
+            return true;
+        }
+        self.render_chunk(position, remaining)
     }
 
     fn render_chunk(&mut self, position: u64, remaining: usize) -> bool {
@@ -1065,18 +1075,29 @@ impl Effect for PactInstrument {
     }
 
     fn tick_span(&mut self, position: u64, input: [f32; 2], remaining: usize) -> [f32; 2] {
-        if self.inst.fault().is_some() {
-            return input;
-        }
-        if (self.buf_pos >= self.buf_len
-            || (!self.ringing && self.buf_start + self.buf_pos as u64 != position))
-            && !self.render_chunk(position, remaining)
-        {
+        if !self.ensure_chunk(position, remaining) {
             return input;
         }
         let out = [self.buf_l[self.buf_pos], self.buf_r[self.buf_pos]];
         self.buf_pos += 1;
         [input[0] + out[0], input[1] + out[1]]
+    }
+
+    fn process_block(&mut self, mut position: u64, mut frames: &mut [[f32; 2]]) {
+        while !frames.is_empty() && self.ensure_chunk(position, frames.len()) {
+            let len = frames.len().min(self.buf_len - self.buf_pos);
+            let (chunk, rest) = frames.split_at_mut(len);
+            let range = self.buf_pos..self.buf_pos + len;
+            let left = &self.buf_l[range.clone()];
+            let right = &self.buf_r[range];
+            for (i, frame) in chunk.iter_mut().enumerate() {
+                frame[0] += left[i];
+                frame[1] += right[i];
+            }
+            self.buf_pos += len;
+            position = position.saturating_add(len as u64);
+            frames = rest;
+        }
     }
 
     fn reset(&mut self) {
@@ -1209,6 +1230,47 @@ impl Effect for PactInstrument {
     fn controls(&mut self) -> Option<&mut dyn Controls> {
         Some(self)
     }
+}
+
+#[test]
+fn instrument_blocks_match_spans_across_buffered_audio_and_tempo_changes() -> Result<()> {
+    let bundle = serde_json::from_slice(include_bytes!(
+        "../../tests/fixtures/pact/parity-synth.pact"
+    ))?;
+    let events = parse_midi_events(&json!([
+        {"frame":3,"midi":[144,48,110]},
+        {"frame":70,"midi":[144,55,95]},
+        {"frame":98,"midi":[128,48,0]},
+        {"frame":163,"midi":[128,55,0]}
+    ]))?;
+    let host = HostInfo {
+        time: Tempo::new([(0, 120., 0.), (70, 60., 70. / 24000.)])?,
+        ..HostInfo::default()
+    };
+    let open = || PactInstrument::open(&bundle, 48000, events.clone(), None, None, host.clone());
+    let mut synth = open()?;
+    let mut reference = open()?;
+    let input: [_; 163] = std::array::from_fn(|i| [i as f32 / 512., -(i as f32) / 256.]);
+    let mut actual = input;
+    let mut expected = input;
+    for (i, frame) in expected.iter_mut().enumerate() {
+        let end = if i < 17 { 17 } else { input.len() };
+        *frame = reference.tick_span(i as u64, *frame, end - i);
+    }
+    crate::callback_tests::assert_no_alloc(|| {
+        actual[0] = synth.tick_span(0, actual[0], 17);
+        synth.process_block(1, &mut actual[1..4]);
+        synth.process_block(4, &mut actual[4..]);
+    });
+    assert_ne!(actual, input);
+    assert_eq!(
+        actual.map(|f| f.map(f32::to_bits)),
+        expected.map(|f| f.map(f32::to_bits))
+    );
+    assert_eq!(synth.cursor, 3);
+    assert_eq!(synth.buf_start, reference.buf_start);
+    assert_eq!(synth.buf_pos, synth.buf_len);
+    Ok(())
 }
 
 #[test]

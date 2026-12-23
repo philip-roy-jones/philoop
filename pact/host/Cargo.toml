@@ -15,4 +15,10 @@ sha2 = "0.10"
 wasmtime = { version = "51.0", default-features = false, features = ["cranelift", "runtime"] }
 
 [dev-dependencies]
+libloading = "0.8"
+tempfile = "3"
 wasm-encoder = "0.263"
+
+[[example]]
+name = "pact_profile"
+path = "../../benches/pact/profile.rs"

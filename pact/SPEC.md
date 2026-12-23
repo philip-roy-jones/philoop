@@ -9,9 +9,9 @@ This draft defines DSP ABI **v1** and the **`pact.bundle/2`** package. A plugin 
 1. **Vibe-Code & Sandbox Safe:** Every DSP core runs inside a strict `wasm32` Cranelift JIT sandbox. Out-of-bounds memory access, integer divide-by-zero, infinite loops (epoch watchdog), memory bombs (`ResourceLimiter`), and `NaN`/denormal outputs are trapped or sanitized without ever crashing the host DAW or glitching the OS audio thread.
 2. **Language-independent DSP.** A plugin author can use any toolchain that produces a `wasm32` module conforming to the PACT ABI. The module exposes its manifest through `pact_describe`. Musicians can load and play the compiled bundle without installing the author's toolchain.
 3. **Optional Project Portability (`redistributable` & `CoreRef`):**
-   - When `redistributable: true` (default for custom, open, vibe-coded, and promo cores), the self-contained `.pact` bundle embeds directly inside a DAW project (e.g., `Plugins/<slug>.pact` inside `.phlp`) and plays bit-identically on Windows, macOS, and Linux with zero installation.
+   - When `redistributable: true` (default for custom, open, vibe-coded, and promo cores), the self-contained `.pact` bundle embeds directly inside a DAW project (e.g., `Plugins/<slug>.pact` inside `.phlp`). A PACT host can play the project on Windows, macOS, and Linux without a separate plugin installation.
    - When `redistributable: false` (commercial/licensed indie cores installed locally), hosts store a lightweight `CoreRef` (`id`, `version`, `wasm_sha256`, optional `frozen_stem`) instead of copying the binary into shared projects.
-4. **Deterministic & Bit-Identical:** For the same inputs, host information and parameters, a core produces bit-identical output in live playback, offline rendering and on every OS, whatever block sizes the host chooses. This rests on `NaN` canonicalization, the deterministic `"pact_math"` imports, no wall clock or WASI, and the per-frame position rule of §4.4. A core that changes its DSP between the realtime and offline render modes (§4.5) gives up identity between those modes by design, so a host that compares a performance with a render renders it in the same mode.
+4. **Consistent timing and playback.** A core should preserve event timing and sound when the host splits the same performance into different block sizes (§4.4). PACT does not require bit-identical audio across processors, operating systems, block sizes or render modes. Hosts may use the processor's native NaN handling. Cores should avoid relying on the bit pattern of an intermediate NaN and must produce finite audio samples.
 5. **Plugin-owned editors.** The plugin author defines the controls, appearance and interactions in HTML, CSS and JavaScript. The host supplies the WebView and the `window.pact` bridge to the plugin instance. A core MUST work with the editor closed or absent, including during offline rendering.
 
 ---
@@ -160,6 +160,8 @@ With `HAS_SECONDS_TIMELINE`, frame `f` is at `seconds + f / sample_rate` seconds
 | `1` | `RENDER_OFFLINE`: the output is rendered for a file or a bounce, at any speed. |
 
 A core MUST accept both modes. It MAY use them, for example to raise its oversampling offline. A host calls `pact_set_render_mode` before the first block and between blocks whenever the mode changes. Without the call a core assumes `RENDER_REALTIME`. The transport's `IS_OFFLINE` flag always matches the last mode given.
+
+When comparing a performance with a render, use the same mode for both so that the core applies the same quality settings.
 
 ### 4.6 Track Information (280 bytes, little-endian)
 
