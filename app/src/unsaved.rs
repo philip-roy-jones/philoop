@@ -17,6 +17,16 @@ impl SongSave {
 }
 
 impl Studio {
+    fn wait_for_agents(&mut self) -> bool {
+        if !self.agent.busy() {
+            return false;
+        }
+        self.dialog = Dialog::Error(
+            "Let all agent requests finish or stop them before saving or switching songs.".into(),
+        );
+        true
+    }
+
     pub fn dirty(&self) -> bool {
         let Some(song) = &self.song else {
             return false;
@@ -25,6 +35,9 @@ impl Studio {
     }
 
     pub fn new_song(&mut self) {
+        if self.wait_for_agents() {
+            return;
+        }
         if self.dirty() {
             self.dialog = Dialog::Unsaved(Next::New);
             return;
@@ -61,6 +74,9 @@ impl Studio {
     pub(crate) fn ask_to_save(&mut self, cmd: &Value) -> bool {
         if !matches!(cmd["op"].as_str(), Some("new" | "open")) {
             return false;
+        }
+        if self.wait_for_agents() {
+            return true;
         }
         if self.dirty() {
             self.dialog = Dialog::Unsaved(Next::Send(cmd.clone()));
@@ -155,8 +171,7 @@ impl Studio {
         let Some(song) = self.song.clone() else {
             return;
         };
-        if self.agent.running {
-            self.dialog = Dialog::Error("Stop the agent request before saving the song.".into());
+        if self.wait_for_agents() {
             return;
         }
         if self.pending()

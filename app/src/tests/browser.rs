@@ -2,6 +2,7 @@ use super::pages::{at, click, double_click, menu, saved};
 use super::*;
 use crate::editor::Label;
 use crate::windows::Win;
+use std::path::Path;
 
 fn texts(d: &mut Desktop) -> Vec<String> {
     d.frame_output(vec![], false)
@@ -33,7 +34,7 @@ fn data_of(a: &Studio) -> &authoring_bridge::Pages {
     a.song.as_ref().unwrap().pages.as_ref().unwrap()
 }
 
-fn wav(path: &std::path::Path) {
+fn wav(path: &Path) {
     std::fs::write(
         path,
         philoop::listen::wav(48000, &vec![[0.25, -0.25]; 4800], false).unwrap(),
@@ -75,12 +76,11 @@ fn right_click(d: &mut Desktop, key: &str) {
 }
 
 fn answered(d: &mut Desktop, request: &str, reply: &str) {
-    d.app
-        .agent
-        .post(&json!({"harness":"Codex","model":"GPT-6.3 Astra",
+    let session = d.app.agent.shown_mut().unwrap();
+    session.post(&json!({"harness":"Codex","model":"GPT-6.3 Astra",
         "stdin":json!({"request":request}).to_string(),"listening":{}}));
-    d.app.agent.started();
-    d.app.agent.finished(assistant::Finished {
+    session.started();
+    session.finished(assistant::Finished {
         reply: Some(reply.into()),
         success: Some(true),
         ..Default::default()
@@ -113,6 +113,8 @@ fn sample_catalog() -> authoring_bridge::Catalog {
                 ],
                 custom_efforts: vec!["".into(), "low".into(), "high".into()],
                 install_url: None,
+                login_command: None,
+                install_command: None,
                 package: String::new(),
                 entry: Some("/app/agy".into()),
                 managed: false,
@@ -133,6 +135,8 @@ fn sample_catalog() -> authoring_bridge::Catalog {
                 }],
                 custom_efforts: vec!["".into(), "low".into(), "high".into()],
                 install_url: None,
+                login_command: None,
+                install_command: None,
                 package: "@openai/codex".into(),
                 entry: Some("/app/codex".into()),
                 managed: false,
@@ -144,6 +148,95 @@ fn sample_catalog() -> authoring_bridge::Catalog {
 }
 
 #[test]
+fn agent_access_is_chosen_from_the_chat_shield_between_messages() {
+    let mut d = super::untitled::launch();
+    d.app.agent.detected(sample_catalog());
+    click(&mut d, "browser-new-session");
+    d.frame(vec![]);
+    assert!(!shows(&mut d, "Full access"));
+    assert!(!shows(&mut d, "Use personal agent configuration"));
+    click(&mut d, "new-session-create");
+    assert!(shows(&mut d, "Send"));
+    assert!(shows(&mut d, ph::SHIELD_WARNING));
+
+    d.app.dialog = Dialog::Harness;
+    d.frame(vec![]);
+    assert!(!shows(&mut d, "Full access"));
+    assert!(!shows(&mut d, "Use personal agent configuration"));
+    d.key(Key::Escape, Modifiers::NONE);
+    d.app.agent.write("Keep the bass");
+    d.app.set_range(Some([0, 4096]));
+    click(&mut d, "agent-access");
+    let menu = [
+        "Ask for approval",
+        "Accept edits",
+        "Approve for me",
+        "Full access",
+    ];
+    assert!(menu.iter().all(|label| shows(&mut d, label)));
+    assert!(menu
+        .windows(2)
+        .all(|pair| at(&d, pair[0]).y < at(&d, pair[1]).y));
+    d.key(Key::Escape, Modifiers::NONE);
+    assert!(!shows(&mut d, "Ask for approval"));
+    assert_eq!(d.app.range, Some([0, 4096]));
+    assert!(shows(&mut d, ph::SHIELD_WARNING));
+    click(&mut d, "agent-access");
+    click(&mut d, "Accept edits");
+    assert!(shows(&mut d, ph::NOTE_PENCIL));
+    assert!(!shows(&mut d, "Ask for approval"));
+    assert_eq!(d.app.agent.draft(), ("Keep the bass", 0));
+    assert!(!d.app.agent.busy());
+    answered(&mut d, "Keep the bass", "Done");
+    click(&mut d, "agent-access");
+    click(&mut d, "Ask for approval");
+    assert!(shows(&mut d, ph::HAND_PALM));
+    click(&mut d, "agent-access");
+    click(&mut d, "Full access");
+    assert!(shows(&mut d, ph::SHIELD_WARNING));
+    assert!(shows(&mut d, "Send"));
+    assert!(!shows(&mut d, "Send with full access"));
+}
+
+#[test]
+fn a_hidden_approval_waits_in_its_own_chat_until_answered_or_stopped() {
+    let mut d = super::untitled::launch();
+    d.app.create_session("Drums".into(), None);
+    let drums = d.app.agent.shown_mut().unwrap();
+    drums.post(&json!({"harness":"Codex","model":"Test",
+        "stdin":json!({"request":"Check the drums"}).to_string(),"listening":{}}));
+    drums.started();
+    let id = drums.id;
+    d.app.create_session("Bass".into(), None);
+    let approval = || {
+        serde_json::from_value(json!({
+            "session":id,
+            "approval":{"id":"test","title":"Run command","details":"check --track drums"}
+        }))
+        .unwrap()
+    };
+    d.app.event(approval());
+    d.app
+        .event(serde_json::from_value(json!({"session":id, "step":"Reading"})).unwrap());
+    assert!(d.app.agent.session_mut(id).unwrap().approval().is_some());
+    assert!(!shows(&mut d, "Allow once"));
+    assert!(!shows(&mut d, "check --track drums"));
+    click(&mut d, &format!("browser-session-{id}"));
+    assert!(shows(&mut d, "Run command"));
+    assert!(shows(&mut d, "check --track drums"));
+    assert!(shows(&mut d, "Deny"));
+    assert!(shows(&mut d, "Allow once"));
+    d.key(Key::Enter, Modifiers::NONE);
+    assert!(d.app.agent.shown().unwrap().approval().is_some());
+    assert!(!d.app.bridge.unsettled());
+    click(&mut d, "stop-harness");
+    d.wait(|a| !a.bridge.unsettled());
+    d.app.event(approval());
+    assert!(d.app.agent.shown().unwrap().approval().is_none());
+    assert!(!shows(&mut d, "Allow once"));
+}
+
+#[test]
 fn agent_sessions_live_under_agents_with_their_own_drafts() {
     let mut d = super::untitled::launch();
     d.app.agent.detected(sample_catalog());
@@ -151,6 +244,7 @@ fn agent_sessions_live_under_agents_with_their_own_drafts() {
     assert!(d.app.agent.sessions().is_empty());
     assert!(d.app.agent.shown().is_none());
     assert!(shows(&mut d, "New session") && !shows(&mut d, "Send"));
+    assert!(!shows(&mut d, ph::SHIELD_WARNING));
     let split_x = at(&d, "browser-split").x;
     let sidebar_new = d
         .frame_output(vec![], false)
@@ -183,6 +277,12 @@ fn agent_sessions_live_under_agents_with_their_own_drafts() {
         .ctx
         .memory(|m| m.is_popup_open(Id::new("new-session-harness-popup"))));
     assert!(shows(&mut d, "·  Gemini Helium  ·  High"));
+    assert!(!d
+        .app
+        .pages
+        .probes
+        .contains_key("new-session-harness-offline"));
+    assert!(!shows(&mut d, "Save file only (offline)"));
     d.motion(outside);
     d.button(outside, true);
     d.button(outside, false);
@@ -224,7 +324,11 @@ fn agent_sessions_live_under_agents_with_their_own_drafts() {
     assert_eq!(first_provider.id, "agy");
     assert_eq!(first_provider.model, "gemini-4-neon");
     assert_eq!(first_provider.effort, "xhigh");
+    assert!(shows(&mut d, ph::SHIELD_WARNING));
     assert!(shows(&mut d, "Send"));
+    assert!(!shows(&mut d, "Save file"));
+    assert!(!lists(&mut d, ph::FILE_TEXT));
+    assert!(!d.app.pages.probes.contains_key("save-agent-request"));
     assert!(shows(&mut d, "Antigravity · Gemini Neon"));
     answered(
         &mut d,
@@ -262,6 +366,14 @@ fn agent_sessions_live_under_agents_with_their_own_drafts() {
     let second_provider = d.app.agent.shown().unwrap().provider.as_ref().unwrap();
     assert_eq!(second_provider.id, "codex");
     assert_eq!(second_provider.effort, "low");
+    click(&mut d, "agent-access");
+    assert!(shows(&mut d, "Ask for approval"));
+    assert!(!shows(&mut d, "Accept edits"));
+    assert!(shows(&mut d, "Approve for me"));
+    assert!(shows(&mut d, "Full access"));
+    click(&mut d, "Approve for me");
+    assert!(shows(&mut d, "Send"));
+    assert!(shows(&mut d, ph::SHIELD_CHECK));
     d.app.agent.write("Round the bass");
 
     click(&mut d, &format!("browser-session-{first}"));
@@ -271,8 +383,10 @@ fn agent_sessions_live_under_agents_with_their_own_drafts() {
         "agy"
     );
     assert!(shows(&mut d, "The kick is tighter."));
+    assert!(shows(&mut d, ph::SHIELD_WARNING));
     click(&mut d, "browser-audio effects");
     assert!(!shows(&mut d, "Send"));
+    assert!(!shows(&mut d, ph::SHIELD_WARNING));
     click(&mut d, &format!("browser-session-{second}"));
     assert_eq!(d.app.agent.shown().unwrap().id, second);
     assert_eq!(d.app.agent.draft(), ("Round the bass", 0));
@@ -281,15 +395,34 @@ fn agent_sessions_live_under_agents_with_their_own_drafts() {
     d.frame(vec![]);
     click(&mut d, "new-session-harness");
     d.frame(vec![]);
-    click(&mut d, "new-session-harness-offline");
+    click(&mut d, "new-session-search");
+    d.frame(vec![Input::Text("save file".into())]);
+    assert!(shows(&mut d, "No matching models"));
+    assert!(!d
+        .app
+        .pages
+        .probes
+        .contains_key("new-session-search-offline"));
+    d.key(Key::Escape, Modifiers::NONE);
     d.frame(vec![]);
     d.key(Key::Enter, Modifiers::COMMAND);
     d.frame(vec![]);
     assert!(d.app.dialog == Dialog::None);
     assert!(d.app.range.is_none());
     let third = d.app.agent.shown().unwrap().id;
-    assert!(d.app.agent.shown().unwrap().provider.is_none());
-    assert!(shows(&mut d, "Offline session"));
+    assert_eq!(
+        d.app.agent.shown().unwrap().provider.as_ref().unwrap().id,
+        "codex"
+    );
+    assert!(shows(&mut d, ph::SHIELD_WARNING));
+    d.app.agent.write("Keep the drums dry");
+    click(&mut d, &format!("browser-session-{second}"));
+    assert!(shows(&mut d, "Send"));
+    assert!(shows(&mut d, ph::SHIELD_CHECK));
+    click(&mut d, &format!("browser-session-{third}"));
+    assert!(shows(&mut d, ph::SHIELD_WARNING));
+    assert_eq!(d.app.agent.draft(), ("Keep the drums dry", 0));
+    assert!(!d.app.agent.busy());
 
     for id in [third, second] {
         right_click(&mut d, &format!("browser-session-{id}"));
@@ -304,6 +437,7 @@ fn agent_sessions_live_under_agents_with_their_own_drafts() {
     assert!(d.app.agent.shown().is_none());
     assert_eq!(d.app.editor.browser.label, Label::Instruments);
     assert!(!shows(&mut d, "Send"));
+    assert!(!shows(&mut d, ph::SHIELD_WARNING));
 
     d.app.create_session("Temp".into(), None);
     d.frame(vec![]);
@@ -313,6 +447,60 @@ fn agent_sessions_live_under_agents_with_their_own_drafts() {
     d.frame(vec![]);
     assert_eq!(d.app.editor.browser.label, Label::Instruments);
     assert_eq!(d.app.agent.draft(), ("", 0));
+}
+
+#[test]
+fn simultaneous_untitled_songs_keep_their_own_chats_through_first_save() {
+    let home = tempfile::tempdir().unwrap();
+    let projects = tempfile::tempdir().unwrap();
+    let legacy = home.path().join("Agent sessions/untitled.json");
+    std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    let old = br#"{"version":1,"shown":0,"visible":true,"sessions":[{"name":"Earlier","request":"Old draft","unread":false,"turns":[]}]}"#;
+    std::fs::write(&legacy, old).unwrap();
+    let mut first = start(home.path(), None);
+    assert!(first.app.agent.sessions().is_empty());
+    assert!(first.app.agent.history_error.is_none());
+    first.app.create_session("Tempo".into(), None);
+    first.app.agent.write("Check the tempo");
+    first.app.flush_sessions();
+    assert!(first.app.agent.history_error.is_none());
+    assert!(!first.app.agent.busy());
+    assert!(!first.workspace().with_file_name("request.json").exists());
+
+    let mut second = start(home.path(), None);
+    assert_ne!(first.workspace(), second.workspace());
+    assert!(second.app.agent.sessions().is_empty());
+    assert_eq!(second.app.agent.draft(), ("", 0));
+    second.app.create_session("Bass".into(), None);
+    answered(&mut second, "Hear the bass?", "It starts in bar two.");
+    second.app.agent.write("Bring it in earlier");
+    second.app.flush_sessions();
+    assert!(second.app.agent.history_error.is_none());
+    assert_eq!(first.app.agent.draft(), ("Check the tempo", 0));
+    first.app.agent.write("Keep the tempo steady");
+    first.app.flush_sessions();
+    assert!(first.app.agent.history_error.is_none());
+
+    for (window, name) in [(&mut first, "First.phlp"), (&mut second, "Second.phlp")] {
+        window.app.probes.save_path = Some(projects.path().join(name));
+        window.save_song();
+        assert!(window.app.agent.history_error.is_none());
+    }
+    let first_path = first.app.saved_path.clone().unwrap();
+    let second_path = second.app.saved_path.clone().unwrap();
+    drop(first);
+    drop(second);
+    let first = start(home.path(), Some(&first_path));
+    let second = start(home.path(), Some(&second_path));
+    assert_eq!(std::fs::read(&legacy).unwrap(), old);
+    assert_eq!(first.app.agent.sessions().len(), 1);
+    assert_eq!(first.app.agent.shown().unwrap().title(), "Tempo");
+    assert_eq!(first.app.agent.draft(), ("Keep the tempo steady", 0));
+    assert_eq!(second.app.agent.sessions().len(), 1);
+    let bass = second.app.agent.shown().unwrap();
+    assert_eq!(bass.title(), "Bass");
+    assert!(bass.mentions("It starts in bar two."));
+    assert_eq!(second.app.agent.draft(), ("Bring it in earlier", 2));
 }
 
 fn front(d: &mut Desktop, pane: crate::editor::Pane) {
@@ -871,28 +1059,140 @@ fn files_dropped_on_the_browser_join_the_session_or_places() {
     assert_eq!(d.app.agent.notes().len(), 2);
 }
 
+fn start(home: &Path, song: Option<&Path>) -> Desktop {
+    let app = Studio::launch(
+        &Context::default(),
+        song.map(|p| p.as_os_str().to_owned()),
+        Some(home.to_owned()),
+        Output::Manual,
+    )
+    .unwrap();
+    let mut d = Desktop {
+        app,
+        dir: tempfile::tempdir().unwrap(),
+    };
+    d.app.restore_settings(home.join("settings.json"));
+    d.wait(|a| !a.opening() && a.song.is_some() && !a.reloading);
+    d.frame(vec![]);
+    d.check();
+    d
+}
+
+#[test]
+fn sessions_restore_per_song_with_the_selected_thread_and_respect_deletion() {
+    let home = tempfile::tempdir().unwrap();
+    let projects = tempfile::tempdir().unwrap();
+    let song = projects.path().join("Groove.phlp");
+    philoop::Desk::default()
+        .request(&json!({"op":"new","path":song}), false)
+        .unwrap();
+    let other = projects.path().join("Other").join("Groove.phlp");
+    std::fs::create_dir(other.parent().unwrap()).unwrap();
+    std::fs::copy(&song, &other).unwrap();
+    let original = philoop::hash(&song).unwrap();
+
+    let mut d = start(home.path(), Some(&song));
+    d.app.create_session("Drums".into(), None);
+    let drums = d.app.agent.shown().unwrap().id;
+    answered(&mut d, "Tighten the kick", "I shortened its tail.");
+    d.app.agent.write("Keep the snare dry");
+    d.app.create_session("Bass".into(), None);
+    d.app.agent.write("Round the bass");
+    d.app.show_session(drums);
+    d.wait(|a| !a.close_pending());
+    assert!(!d.draw_frame(vec![], true));
+    drop(d);
+    assert_eq!(philoop::hash(&song).unwrap(), original);
+
+    let other_window = start(home.path(), Some(&other));
+    assert!(other_window.app.agent.sessions().is_empty());
+    drop(other_window);
+    let mut d = start(home.path(), Some(&song));
+    assert_eq!(d.app.agent.sessions().len(), 2);
+    let shown = d.app.agent.shown().unwrap();
+    assert_eq!(shown.title(), "Drums");
+    assert!(shown.mentions("Tighten the kick") && shown.mentions("shortened its tail"));
+    assert_eq!(d.app.agent.draft(), ("Keep the snare dry", 2));
+    assert!(!d.app.agent.busy());
+    let id = shown.id;
+    right_click(&mut d, &format!("browser-session-{id}"));
+    click(&mut d, &format!("browser-delete-session-{id}"));
+    drop(d);
+    let mut d = start(home.path(), Some(&song));
+    assert_eq!(d.app.agent.sessions().len(), 1);
+    let bass = d.app.agent.shown().unwrap();
+    assert_eq!(bass.title(), "Bass");
+    assert_eq!(d.app.agent.draft(), ("Round the bass", 0));
+    let id = bass.id;
+    right_click(&mut d, &format!("browser-session-{id}"));
+    click(&mut d, &format!("browser-delete-session-{id}"));
+    drop(d);
+    assert!(start(home.path(), Some(&song))
+        .app
+        .agent
+        .sessions()
+        .is_empty());
+}
+
+#[test]
+fn untitled_sessions_follow_first_save_and_save_as_keeps_independent_drafts() {
+    let home = tempfile::tempdir().unwrap();
+    let projects = tempfile::tempdir().unwrap();
+    let mut d = start(home.path(), None);
+    d.app.create_session("Intro".into(), None);
+    d.app.agent.write("Keep the first bar quiet");
+    drop(d);
+
+    let mut d = start(home.path(), None);
+    assert!(d.app.agent.sessions().is_empty());
+    d.app.create_session("Chorus".into(), None);
+    let draft = "Double only the last line";
+    d.app.agent.write(draft);
+    d.app.probes.save_path = Some(projects.path().join("Song.phlp"));
+    d.save_song();
+    let song = d.app.saved_path.clone().unwrap();
+    let bytes = std::fs::read(&song).unwrap();
+    assert!(!bytes.windows(draft.len()).any(|w| w == draft.as_bytes()));
+    drop(d);
+    let mut d = start(home.path(), None);
+    assert!(d.app.agent.sessions().is_empty());
+    d.app.create_session("Temporary".into(), None);
+    d.app.agent.write("Keep the bridge");
+    let old = d.workspace();
+    d.key(Key::N, Modifiers::COMMAND);
+    d.wait(|a| !a.opening() && a.song.as_ref().is_some_and(|s| s.workspace != old));
+    assert!(d.app.agent.sessions().is_empty());
+    assert_eq!(d.app.agent.draft(), ("", 0));
+    drop(d);
+
+    let mut d = start(home.path(), Some(&song));
+    assert_eq!(d.app.agent.draft(), (draft, 0));
+    let remix = projects.path().join("Remix.phlp");
+    d.app.probes.save_path = Some(remix.clone());
+    d.key(Key::S, Modifiers::COMMAND | Modifiers::SHIFT);
+    d.wait(|a| !a.saving && !a.bridge.unsettled());
+    assert_eq!(
+        d.app.saved_path.as_ref(),
+        Some(&remix.canonicalize().unwrap())
+    );
+    assert_eq!(d.app.agent.draft(), (draft, 0));
+    d.app.agent.write("Now double the whole chorus");
+    drop(d);
+    assert_eq!(
+        start(home.path(), Some(&song)).app.agent.draft(),
+        (draft, 0)
+    );
+    assert_eq!(
+        start(home.path(), Some(&remix)).app.agent.draft(),
+        ("Now double the whole chorus", 0)
+    );
+}
+
 #[test]
 fn the_browser_keeps_its_places_width_and_label_across_launches() {
     let home = tempfile::tempdir().unwrap();
     let library = tempfile::tempdir().unwrap();
-    let start = |home: &std::path::Path| {
-        let app = Studio::launch(
-            &Context::default(),
-            None,
-            Some(home.to_owned()),
-            Output::Manual,
-        )
-        .unwrap();
-        let mut d = Desktop {
-            app,
-            dir: tempfile::tempdir().unwrap(),
-        };
-        d.app.restore_settings(home.join("settings.json"));
-        d.wait(|a| !a.opening() && a.song.is_some() && !a.reloading);
-        d.frame(vec![]);
-        d
-    };
-    let mut d = start(home.path());
+    let mut d = start(home.path(), None);
     d.app.probes.folder_path = Some(library.path().to_owned());
     click(&mut d, "browser-add-folder");
     let width = d.app.editor.browser.rect.width();
@@ -904,7 +1204,7 @@ fn the_browser_keeps_its_places_width_and_label_across_launches() {
     let sidebar = at(&d, "browser-split").x - d.app.editor.browser.rect.left();
     click(&mut d, "browser-audio effects");
     drop(d);
-    let mut again = start(home.path());
+    let mut again = start(home.path(), None);
     assert_eq!(
         again.app.editor.browser.folders,
         [library.path().to_owned()]
@@ -923,24 +1223,7 @@ fn the_browser_keeps_its_places_width_and_label_across_launches() {
 #[test]
 fn dragging_the_browser_snaps_collapses_and_restores_like_fl_studio() {
     let home = tempfile::tempdir().unwrap();
-    let start = |home: &std::path::Path| {
-        let app = Studio::launch(
-            &Context::default(),
-            None,
-            Some(home.to_owned()),
-            Output::Manual,
-        )
-        .unwrap();
-        let mut d = Desktop {
-            app,
-            dir: tempfile::tempdir().unwrap(),
-        };
-        d.app.restore_settings(home.join("settings.json"));
-        d.wait(|a| !a.opening() && a.song.is_some() && !a.reloading);
-        d.frame(vec![]);
-        d
-    };
-    let mut d = start(home.path());
+    let mut d = start(home.path(), None);
     let initial = d.app.editor.browser.rect.width();
     let beside = d.app.editor.playlist_rect;
     let edge = at(&d, "browser-edge");
@@ -986,7 +1269,7 @@ fn dragging_the_browser_snaps_collapses_and_restores_like_fl_studio() {
     assert!(d.app.agent.notes().is_empty());
 
     drop(d);
-    let mut again = start(home.path());
+    let mut again = start(home.path(), None);
     assert!(again.app.editor.browser.collapsed);
     assert!(again.app.editor.browser.rect.width() <= 36.);
 
