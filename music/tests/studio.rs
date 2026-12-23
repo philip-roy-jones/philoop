@@ -7,6 +7,9 @@ use philoop_music::{
 use serde_json::{json, Value};
 use std::path::Path;
 
+#[path = "../../tests/fixtures/pact_render.rs"]
+mod pact_render;
+
 const RATE: u32 = 48000;
 const SONG: u64 = 192000;
 const BAR: u64 = 96000;
@@ -2070,6 +2073,7 @@ fn pact(dir: &Path, name: &str, source: &str) -> Result<(String, String)> {
 #[test]
 fn pact_plugins_follow_the_songs_tempo_map() -> Result<()> {
     use philoop_music::playlist::Note;
+    let _render = pact_render::guard();
     let dir = tempfile::tempdir()?;
     let (gain, gain_pin) = pact(dir.path(), "tempo-gain", TEMPO_GAIN)?;
     let (tone, tone_pin) = pact(dir.path(), "tempo-tone", TEMPO_TONE)?;
@@ -2191,6 +2195,7 @@ fn process(l: f32, r: f32) -> (f32, f32) {
 
 #[test]
 fn a_pact_plugin_hears_the_bar_meter_and_beat_of_every_frame() -> Result<()> {
+    let _render = pact_render::guard();
     let dir = tempfile::tempdir()?;
     let song = plugin_song(
         dir.path(),
@@ -2232,6 +2237,7 @@ fn a_pact_plugin_hears_the_bar_meter_and_beat_of_every_frame() -> Result<()> {
 
 #[test]
 fn a_new_meter_reaches_a_pact_plugin_in_loaded_playback() -> Result<()> {
+    let _render = pact_render::guard();
     let dir = tempfile::tempdir()?;
     let song = plugin_song(dir.path(), &[("bars", BAR_METER)], 12, json!({}))?;
     let db = dir.path().join("song.phlp");
@@ -2276,6 +2282,7 @@ fn process(l: f32, r: f32) -> (f32, f32) {
 
 #[test]
 fn a_pact_plugin_hears_the_loop_repeat_plays() -> Result<()> {
+    let _render = pact_render::guard();
     let dir = tempfile::tempdir()?;
     let song = plugin_song(dir.path(), &[("loops", LOOP_METER)], 8, json!({}))?;
     let db = dir.path().join("song.phlp");
@@ -2308,6 +2315,7 @@ fn process(l: f32, r: f32) -> (f32, f32) {
 
 #[test]
 fn an_export_renders_offline_and_playback_in_real_time() -> Result<()> {
+    let _render = pact_render::guard();
     let dir = tempfile::tempdir()?;
     let song = plugin_song(dir.path(), &[("mode", RENDER_MODE)], 4, json!({}))?;
     let db = dir.path().join("song.phlp");
@@ -2352,6 +2360,7 @@ fn process(l: f32, r: f32) -> (f32, f32) {
 
 #[test]
 fn a_pact_plugin_hears_its_track() -> Result<()> {
+    let _render = pact_render::guard();
     let dir = tempfile::tempdir()?;
     let (bundle, pin) = pact(dir.path(), "track-meter", TRACK_METER)?;
     let mut files = json!({});
@@ -2399,6 +2408,7 @@ fn a_pact_plugin_hears_its_track() -> Result<()> {
 
 #[test]
 fn a_track_rename_or_colour_reaches_a_playing_plugin() -> Result<()> {
+    let _render = pact_render::guard();
     let dir = tempfile::tempdir()?;
     let mut song = plugin_song(dir.path(), &[("track", TRACK_METER)], 8, json!({}))?;
     song["score"]["tracks"]["lead"]["color"] = json!("#336699");
@@ -2429,6 +2439,7 @@ fn a_track_rename_or_colour_reaches_a_playing_plugin() -> Result<()> {
 
 #[test]
 fn steps_on_instruments_and_effects_reach_every_render_path() -> Result<()> {
+    let _render = pact_render::guard();
     let dir = tempfile::tempdir()?;
     let db = dir.path().join("steps.phlp");
     let param = "param gain: pct = 0.5 (0.0..1.0)\n";
