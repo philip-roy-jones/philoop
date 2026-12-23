@@ -33,12 +33,19 @@ fn pact_session_and_batch_are_bit_identical_for_instrument_plus_effect() -> Resu
 
     let rate = 48_000u32;
     let frames = 2048usize;
-    let raw_events = json!([
+    let mut raw_events = json!([
         {"frame": 32,  "midi": [144, 48, 110], "note_id": "n1"},
         {"frame": 160, "midi": [144, 55, 95],  "note_id": "n2"},
         {"frame": 900, "midi": [128, 48, 0],   "note_id": "n1"},
         {"frame": 1100,"midi": [128, 55, 0],   "note_id": "n2"}
     ]);
+    raw_events
+        .as_array_mut()
+        .unwrap()
+        .extend(std::iter::repeat_n(
+            json!({"frame":96,"midi":[176,1,64]}),
+            pact::spec::abi::MAX_EVENTS_PER_BLOCK,
+        ));
 
     let project = json!({
         "format": "philoop.graph/1",

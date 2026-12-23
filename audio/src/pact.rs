@@ -330,6 +330,21 @@ impl Tempo {
         }
         .ppq_at(0, rate)
     }
+    pub(crate) fn transport_for(
+        &self,
+        inst: &PactInstance,
+        position: u64,
+        rate: f64,
+        playing: bool,
+        looping: Option<[u64; 2]>,
+    ) -> Transport {
+        if inst.receives_transport() {
+            self.transport(position, rate, playing, looping)
+        } else {
+            Transport::default()
+        }
+    }
+
     /// The transport at the first frame of a block starting at `frame`:
     /// the tempo and its anchor, the position in samples, quarter notes and
     /// seconds, the bar and the meter, and the loop if Repeat plays one.
@@ -548,6 +563,21 @@ pub fn sort_timeline_events(events: &mut [TimelineEvent]) {
     });
 }
 
+/// End before the first frame that would overflow the guest event buffer.
+/// Seeking can already have queued events at the start of a live block.
+pub(crate) fn event_span(
+    events: &[TimelineEvent],
+    queued: usize,
+    position: u64,
+    frames: usize,
+) -> usize {
+    let Some(excess) = events.get(MAX_EVENTS_PER_BLOCK - queued) else {
+        return frames;
+    };
+    let until = excess.frame.saturating_sub(position).max(1);
+    until.min(frames as u64) as usize
+}
+
 fn param_table(manifest: &Manifest) -> (BTreeMap<String, usize>, Vec<u32>) {
     let mut names = BTreeMap::new();
     let mut ids = Vec::new();
@@ -561,7 +591,7 @@ fn param_table(manifest: &Manifest) -> (BTreeMap<String, usize>, Vec<u32>) {
     (names, ids)
 }
 
-const INSTRUMENT_CHUNK: usize = 64;
+const INSTRUMENT_LOOKAHEAD: usize = 64;
 const HELD: usize = 64;
 
 /// Whether a note-off or choke for `channel` and `key` ends `note`, by its
@@ -574,7 +604,7 @@ fn ends(note: (u8, u8, i32), channel: u8, key: u8, note_id: i32) -> bool {
     }
 }
 
-fn with_event_frame(ev: Event, frame: u32) -> Event {
+pub(crate) fn with_event_frame(ev: Event, frame: u32) -> Event {
     match ev {
         Event::NoteOn {
             channel,
@@ -745,10 +775,6 @@ impl PactEffect {
         if let Some(port) = &mut self.feedback {
             port.apply(&mut self.inst);
         }
-        let mut in_l = [0.; MIX_FRAMES];
-        let mut in_r = [0.; MIX_FRAMES];
-        let mut out_l = [0.; MIX_FRAMES];
-        let mut out_r = [0.; MIX_FRAMES];
         while !frames.is_empty() {
             let limit = frames.len().min(MIX_FRAMES);
             let len = if tail {
@@ -765,35 +791,24 @@ impl PactEffect {
                 self.queue_steps(position, len)
             };
             let (chunk, rest) = frames.split_at_mut(len);
-            for (i, &[l, r]) in chunk.iter().enumerate() {
-                in_l[i] = l;
-                in_r[i] = r;
-            }
-            let transport =
-                self.host
-                    .time
-                    .transport(position, self.rate, self.host.playing, self.looping);
+            let transport = self.host.time.transport_for(
+                &self.inst,
+                position,
+                self.rate,
+                self.host.playing,
+                self.looping,
+            );
             #[cfg(test)]
             {
                 self.process_calls += 1;
             }
-            let result = self.inst.process(
-                &[&in_l[..len], &in_r[..len]],
-                &mut [&mut out_l[..len], &mut out_r[..len]],
-                len,
-                &self.pending,
-                &transport,
-            );
+            let result = self.inst.process_stereo(chunk, &self.pending, &transport);
             if let (Ok(()), Some(port)) = (&result, &mut self.feedback) {
                 port.publish(&mut self.inst, &self.pending);
             }
             self.pending.clear();
             if result.is_err() {
-                chunk.fill([0.; 2]);
                 return;
-            }
-            for (i, frame) in chunk.iter_mut().enumerate() {
-                *frame = [out_l[i], out_r[i]];
             }
             if !tail {
                 position = position.saturating_add(len as u64);
@@ -876,7 +891,7 @@ impl Effect for PactEffect {
 }
 
 /// Real-time safe polyphonic PACT instrument plugged directly onto a channel bus
-/// in `session::Session`, rendering up to 64 frames per Wasm call.
+/// in `session::Session`, rendering up to one mixer block per Wasm call.
 pub struct PactInstrument {
     inst: PactInstance,
     feedback: Option<feedback::Publisher>,
@@ -887,8 +902,8 @@ pub struct PactInstrument {
     held: Vec<(u8, u8, i32)>,
     sounding: Vec<usize>,
     frame_events: Vec<Event>,
-    buf_l: [f32; INSTRUMENT_CHUNK],
-    buf_r: [f32; INSTRUMENT_CHUNK],
+    buf_l: [f32; MIX_FRAMES],
+    buf_r: [f32; MIX_FRAMES],
     buf_start: u64,
     buf_len: usize,
     buf_pos: usize,
@@ -918,6 +933,12 @@ impl PactInstrument {
             bundle.manifest.name
         );
         sort_timeline_events(&mut events);
+        ensure!(
+            events
+                .windows(MAX_EVENTS_PER_BLOCK + 1)
+                .all(|w| w[0].frame != w[MAX_EVENTS_PER_BLOCK].frame),
+            "more than {MAX_EVENTS_PER_BLOCK} PACT events at one frame"
+        );
         let mut last = BTreeMap::new();
         let mut superseded = vec![events.len(); events.len()];
         for (i, te) in events.iter().enumerate() {
@@ -932,7 +953,8 @@ impl PactInstrument {
             }
         }
         let compiled = shared_engine()?.compile_bundle(bundle)?;
-        let mut inst = compiled.instantiate(f64::from(sample_rate), 128, Some(0), Some(2))?;
+        let mut inst =
+            compiled.instantiate(f64::from(sample_rate), MIX_FRAMES as u32, Some(0), Some(2))?;
         apply_bundle_and_spec_state(&mut inst, bundle, state, params)?;
         host.open(&mut inst)?;
         let (control_names, control_ids) = param_table(inst.manifest());
@@ -946,8 +968,8 @@ impl PactInstrument {
             held: Vec::with_capacity(HELD),
             sounding: Vec::with_capacity(HELD),
             frame_events: Vec::with_capacity(MAX_EVENTS_PER_BLOCK),
-            buf_l: [0.0; INSTRUMENT_CHUNK],
-            buf_r: [0.0; INSTRUMENT_CHUNK],
+            buf_l: [0.0; MIX_FRAMES],
+            buf_r: [0.0; MIX_FRAMES],
             buf_start: 0,
             buf_len: 0,
             buf_pos: 0,
@@ -975,12 +997,15 @@ impl PactInstrument {
         if let Some(port) = &mut self.feedback {
             port.apply(&mut self.inst);
         }
-        let (_, len) = self
-            .host
-            .time
-            .run(position, remaining.min(INSTRUMENT_CHUNK));
-        let chunk_end = position.saturating_add(len as u64);
+        let (_, mut len) = self.host.time.run(position, remaining.min(MIX_FRAMES));
         if !self.ringing {
+            len = event_span(
+                &self.events[self.cursor..],
+                self.frame_events.len(),
+                position,
+                len,
+            );
+            let chunk_end = position.saturating_add(len as u64);
             while let Some(te) = self.events.get(self.cursor) {
                 if te.frame >= chunk_end {
                     break;
@@ -1022,10 +1047,13 @@ impl PactInstrument {
             }
         }
 
-        let transport =
-            self.host
-                .time
-                .transport(position, self.rate, self.host.playing, self.looping);
+        let transport = self.host.time.transport_for(
+            &self.inst,
+            position,
+            self.rate,
+            self.host.playing,
+            self.looping,
+        );
         let ok = self
             .inst
             .process(
@@ -1075,7 +1103,7 @@ impl Effect for PactInstrument {
     }
 
     fn tick_span(&mut self, position: u64, input: [f32; 2], remaining: usize) -> [f32; 2] {
-        if !self.ensure_chunk(position, remaining) {
+        if !self.ensure_chunk(position, remaining.min(INSTRUMENT_LOOKAHEAD)) {
             return input;
         }
         let out = [self.buf_l[self.buf_pos], self.buf_r[self.buf_pos]];
@@ -1268,8 +1296,81 @@ fn instrument_blocks_match_spans_across_buffered_audio_and_tempo_changes() -> Re
         expected.map(|f| f.map(f32::to_bits))
     );
     assert_eq!(synth.cursor, 3);
-    assert_eq!(synth.buf_start, reference.buf_start);
+    assert_eq!((synth.buf_start, synth.buf_len), (70, 93));
     assert_eq!(synth.buf_pos, synth.buf_len);
+    Ok(())
+}
+
+#[test]
+fn one_instrument_call_spans_the_mixer_block_without_shifting_notes() -> Result<()> {
+    let bundle = serde_json::from_slice(include_bytes!(
+        "../../tests/fixtures/pact/parity-synth.pact"
+    ))?;
+    let events = parse_midi_events(&json!([
+        {"frame":0,"midi":[144,48,110]},
+        {"frame":63,"midi":[144,55,95]},
+        {"frame":64,"midi":[128,48,0]},
+        {"frame":127,"midi":[128,55,0]}
+    ]))?;
+    let open = || {
+        PactInstrument::open(
+            &bundle,
+            48000,
+            events.clone(),
+            None,
+            None,
+            HostInfo::default(),
+        )
+    };
+    let mut synth = open()?;
+    let mut reference = open()?;
+    let mut output = [[0.; 2]; MIX_FRAMES];
+    let mut split = output;
+    reference.process_block(0, &mut split[..64]);
+    reference.process_block(64, &mut split[64..]);
+    crate::callback_tests::assert_no_alloc(|| synth.process_block(0, &mut output));
+    assert_eq!((synth.buf_start, synth.buf_len), (0, MIX_FRAMES));
+    assert_eq!(synth.cursor, events.len());
+    assert!(synth.held.is_empty());
+    assert!(output.iter().flatten().any(|&s| s != 0.));
+    assert_eq!(output, split);
+    Ok(())
+}
+
+#[test]
+fn instrument_splits_before_events_would_overflow_after_a_seek() -> Result<()> {
+    let bundle = serde_json::from_slice(include_bytes!(
+        "../../tests/fixtures/pact/parity-synth.pact"
+    ))?;
+    let mut events = parse_midi_events(&json!([
+        {"frame":0,"midi":[176,1,30]},
+        {"frame":65,"midi":[144,55,95]}
+    ]))?;
+    events.extend(std::iter::repeat_n(
+        TimelineEvent {
+            frame: 64,
+            event: Event::MidiCc {
+                frame: 0,
+                channel: 0,
+                cc: 1,
+                value: 0.5,
+            },
+        },
+        MAX_EVENTS_PER_BLOCK - 1,
+    ));
+    let mut synth = PactInstrument::open(&bundle, 48000, events, None, None, HostInfo::default())?;
+    let mut output = [[0.; 2]; MIX_FRAMES];
+    synth.relocate(1);
+    assert_eq!(synth.frame_events.len(), 1);
+    crate::callback_tests::assert_no_alloc(|| synth.process_block(1, &mut output));
+    assert_eq!((synth.buf_start, synth.buf_len), (65, MIX_FRAMES - 64));
+    assert_eq!(synth.cursor, MAX_EVENTS_PER_BLOCK + 1);
+    assert!(output[..64].iter().flatten().all(|&s| s == 0.));
+    assert!(output[64..].iter().flatten().any(|&s| s != 0.));
+    let excessive = vec![synth.events[1]; MAX_EVENTS_PER_BLOCK + 1];
+    assert!(
+        PactInstrument::open(&bundle, 48000, excessive, None, None, HostInfo::default()).is_err()
+    );
     Ok(())
 }
 

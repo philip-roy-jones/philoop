@@ -500,13 +500,12 @@ impl PactInstance {
         result
     }
 
-    fn process_inner(
-        &mut self,
-        inputs: &[&[f32]],
-        outputs: &mut [&mut [f32]],
+    fn validate_block(
+        &self,
+        inputs: usize,
+        outputs: usize,
         frames: usize,
         events: &[Event],
-        transport: &Transport,
     ) -> Result<()> {
         if let Some(reason) = &self.fault {
             bail!("PACT instance faulted: {reason}");
@@ -517,22 +516,96 @@ impl PactInstance {
             self.max_block
         );
         ensure!(
-            inputs.len() == self.in_channels as usize,
-            "expected {} input channels, got {}",
+            inputs == self.in_channels as usize,
+            "expected {} input channels, got {inputs}",
             self.in_channels,
-            inputs.len()
         );
         ensure!(
-            outputs.len() == self.out_channels as usize,
-            "expected {} output channels, got {}",
+            outputs == self.out_channels as usize,
+            "expected {} output channels, got {outputs}",
             self.out_channels,
-            outputs.len()
         );
         ensure!(
             events.len() <= MAX_EVENTS_PER_BLOCK,
             "event count {} exceeds limit {MAX_EVENTS_PER_BLOCK}",
             events.len()
         );
+        Ok(())
+    }
+
+    /// Process an interleaved stereo effect in place. Convert directly between
+    /// mixer frames and the guest's two planes, silencing the block on error.
+    pub fn process_stereo(
+        &mut self,
+        audio: &mut [[f32; 2]],
+        events: &[Event],
+        transport: &Transport,
+    ) -> Result<()> {
+        let result = self.process_stereo_inner(audio, events, transport);
+        if result.is_err() {
+            audio.fill([0.; 2]);
+        }
+        result
+    }
+
+    fn process_stereo_inner(
+        &mut self,
+        audio: &mut [[f32; 2]],
+        events: &[Event],
+        transport: &Transport,
+    ) -> Result<()> {
+        let frames = audio.len();
+        self.validate_block(2, 2, frames, events)?;
+        if frames == 0 {
+            return Ok(());
+        }
+        let stride = frames * 4;
+        let start = self.arena.in_ptr as usize;
+        let data = self.memory.data_mut(&mut self.store);
+        let (left, right) = data[start..start + 2 * stride].split_at_mut(stride);
+        let left = left.as_chunks_mut::<4>().0;
+        let right = right.as_chunks_mut::<4>().0;
+        for (i, &[l, r]) in audio.iter().enumerate() {
+            left[i] = l.to_le_bytes();
+            right[i] = r.to_le_bytes();
+        }
+
+        self.run_guest(frames, events, transport)?;
+        let start = self.arena.out_ptr as usize;
+        let data = self.memory.data(&self.store);
+        let (left, right) = data[start..start + 2 * stride].split_at(stride);
+        let left = left.as_chunks::<4>().0;
+        let right = right.as_chunks::<4>().0;
+        let mut invalid = false;
+        for (i, frame) in audio.iter_mut().enumerate() {
+            let l = output_sample(left[i]);
+            let r = output_sample(right[i]);
+            invalid |= !l.is_finite() | !r.is_finite();
+            *frame = [l, r];
+        }
+        if invalid {
+            for channel in 0..2 {
+                if let Some(s) = audio
+                    .iter()
+                    .map(|frame| frame[channel])
+                    .find(|s| !s.is_finite())
+                {
+                    return self.non_finite_output(s);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn process_inner(
+        &mut self,
+        inputs: &[&[f32]],
+        outputs: &mut [&mut [f32]],
+        frames: usize,
+        events: &[Event],
+        transport: &Transport,
+    ) -> Result<()> {
+        self.validate_block(inputs.len(), outputs.len(), frames, events)?;
         if frames == 0 {
             return Ok(());
         }
@@ -549,7 +622,6 @@ impl PactInstance {
             );
         }
 
-        let mut written = 0;
         {
             let data = self.memory.data_mut(&mut self.store);
             let stride = frames * 4;
@@ -565,6 +637,33 @@ impl PactInstance {
                     *dst = sample.to_le_bytes();
                 }
             }
+        }
+        self.run_guest(frames, events, transport)?;
+        let data = self.memory.data(&self.store);
+        let stride = frames * 4;
+        for (c, slice) in outputs.iter_mut().enumerate() {
+            let start = self.arena.out_ptr as usize + c * stride;
+            if let Some(s) = copy_output(&mut slice[..frames], &data[start..start + stride]) {
+                return self.non_finite_output(s);
+            }
+        }
+        Ok(())
+    }
+
+    #[cold]
+    fn non_finite_output(&mut self, s: f32) -> Result<()> {
+        let msg = format!(
+            "PACT {} emitted non-finite audio sample ({s})",
+            self.manifest.id
+        );
+        self.fault = Some(msg.clone());
+        bail!("{msg}");
+    }
+
+    fn run_guest(&mut self, frames: usize, events: &[Event], transport: &Transport) -> Result<()> {
+        let mut written = 0;
+        if !events.is_empty() {
+            let data = self.memory.data_mut(&mut self.store);
             for ev in events {
                 if let Event::ParamChange { id, .. } = ev {
                     if self.writable_ids.binary_search(id).is_err() {
@@ -620,19 +719,6 @@ impl PactInstance {
             bail!("{err}");
         }
 
-        let data = self.memory.data(&self.store);
-        let stride = frames * 4;
-        for (c, slice) in outputs.iter_mut().enumerate() {
-            let start = self.arena.out_ptr as usize + c * stride;
-            if let Some(s) = copy_output(&mut slice[..frames], &data[start..start + stride]) {
-                let msg = format!(
-                    "PACT {} emitted non-finite audio sample ({s})",
-                    self.manifest.id
-                );
-                self.fault = Some(msg.clone());
-                bail!("{msg}");
-            }
-        }
         Ok(())
     }
 
@@ -1014,15 +1100,23 @@ impl PactInstance {
     }
 }
 
-/// Aggregate invalid samples so the common path can vectorize. Preserve both
-/// signed zeros and flush only subnormals, then locate the first fault on error.
+/// Preserve both signed zeros and flush only subnormals.
+fn output_sample(raw: [u8; 4]) -> f32 {
+    let s = f32::from_le_bytes(raw);
+    if s.is_subnormal() {
+        0.0
+    } else {
+        s
+    }
+}
+
+/// Aggregate invalid samples so the common path can vectorize, then locate the first fault on error.
 fn copy_output(dst: &mut [f32], bytes: &[u8]) -> Option<f32> {
     debug_assert_eq!(bytes.len(), std::mem::size_of_val(dst));
     let mut invalid = false;
     for (sample, &raw) in dst.iter_mut().zip(bytes.as_chunks::<4>().0) {
-        let s = f32::from_le_bytes(raw);
-        invalid |= !s.is_finite();
-        *sample = if s.is_subnormal() { 0.0 } else { s };
+        *sample = output_sample(raw);
+        invalid |= !sample.is_finite();
     }
     if invalid {
         return dst.iter().copied().find(|s| !s.is_finite());

@@ -1212,6 +1212,57 @@ fn non_finite_wasm_arithmetic_faults_and_silences_both_channels() -> Result<()> 
 }
 
 #[test]
+fn interleaved_effect_matches_planar_audio_and_rejects_invalid_blocks() -> Result<()> {
+    let engine = PactEngine::new(HostConfig::default())?;
+    let bundle = serde_json::from_slice(include_bytes!("../../../tests/fixtures/pact/gain.pact"))?;
+    let core = engine.compile_bundle(&bundle)?;
+    let mut planar = core.instantiate(48000., 7, None, None)?;
+    let mut stereo = core.instantiate(48000., 7, None, None)?;
+    let transport = Transport::default();
+    stereo.process_stereo(&mut [], &[], &transport)?;
+    let mut frames = [
+        [0., -0.],
+        [-0., 0.],
+        [f32::MIN_POSITIVE, -f32::MIN_POSITIVE],
+        [0.5, -0.25],
+        [0.25, 0.75],
+        [-0.5, -0.125],
+        [1., -1.],
+    ];
+    let left = frames.map(|f| f[0]);
+    let right = frames.map(|f| f[1]);
+    let (mut l, mut r) = ([0.; 7], [0.; 7]);
+    planar.process(
+        &[&left, &right],
+        &mut [&mut l, &mut r],
+        frames.len(),
+        &[],
+        &transport,
+    )?;
+    stereo.process_stereo(&mut frames, &[], &transport)?;
+    for (i, frame) in frames.into_iter().enumerate() {
+        assert_eq!(frame.map(f32::to_bits), [l[i], r[i]].map(f32::to_bits));
+    }
+    let mut too_long = [[1.; 2]; 8];
+    assert!(stereo
+        .process_stereo(&mut too_long, &[], &transport)
+        .is_err());
+    assert_eq!(too_long, [[0.; 2]; 8]);
+    assert!(stereo.fault().is_none());
+    let mut faulty = engine
+        .compile(&build_adversarial_wasm(Misbehavior::DivideChannels))?
+        .instantiate(48000., 1, None, None)?;
+    let mut block = [[1., 0.]];
+    let err = faulty
+        .process_stereo(&mut block, &[], &transport)
+        .unwrap_err();
+    assert!(err.to_string().contains("non-finite"), "{err:#}");
+    assert_eq!(block, [[0.; 2]]);
+    assert!(faulty.fault().is_some());
+    Ok(())
+}
+
+#[test]
 fn invalid_block_silences_only_the_requested_output() -> Result<()> {
     let engine = PactEngine::new(HostConfig::default())?;
     let bundle = serde_json::from_slice(include_bytes!("../../../tests/fixtures/pact/gain.pact"))?;
