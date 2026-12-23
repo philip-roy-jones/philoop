@@ -337,6 +337,7 @@ pub struct Event {
     pub exported: bool,
     pub opened: bool,
     pub reverted: bool,
+    pub untitled_backup: Option<PathBuf>,
     pub created: Vec<String>,
     pub receipt: Option<Value>,
     #[serde(skip)]

@@ -117,6 +117,16 @@ pub fn reclaim(base: &Path) {
 /// A folder another running Philoop holds stays. So does one whose song
 /// can't be read or kept, for a later Philoop. Returns the titles kept.
 pub fn recover(base: &Path, projects: Option<&Path>) -> Vec<String> {
+    recover_with(base, projects, |_, _| {})
+}
+
+/// Notify the desktop of each untitled workspace and its new backup while
+/// the working folder is still locked and both paths exist.
+pub fn recover_with(
+    base: &Path,
+    projects: Option<&Path>,
+    mut kept_untitled: impl FnMut(&Path, &Path),
+) -> Vec<String> {
     let mut kept = vec![];
     let mut written = BTreeSet::new();
     let Ok(entries) = fs::read_dir(base) else {
@@ -141,7 +151,7 @@ pub fn recover(base: &Path, projects: Option<&Path>) -> Vec<String> {
             Ok(_) => serde_json::from_str(&note).unwrap_or_default(),
             Err(_) => Value::Null,
         };
-        match leftover(&dir, &note, projects) {
+        match leftover(&dir, &note, projects, &mut kept_untitled) {
             Ok(backup) => {
                 drop(lock);
                 let _ = retry(|| fs::remove_dir_all(&dir));
@@ -167,6 +177,7 @@ fn leftover(
     dir: &Path,
     note: &Value,
     projects: Option<&Path>,
+    kept_untitled: &mut impl FnMut(&Path, &Path),
 ) -> Result<Option<(String, PathBuf)>> {
     let mut songs = vec![];
     for entry in fs::read_dir(dir)? {
@@ -195,7 +206,10 @@ fn leftover(
         .filter(|title| plain(title))
         .unwrap_or(&stem)
         .to_owned();
-    keep(song, &backups, &title, changed(dir))?;
+    let backup = keep(song, &backups, &title, changed(dir))?;
+    if saved.is_none() {
+        kept_untitled(song, &backup);
+    }
     Ok(Some((title, backups)))
 }
 

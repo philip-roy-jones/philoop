@@ -504,6 +504,9 @@ impl Desk {
                     let _ = work.describe(&title, digest, self.saved.path());
                     if recovering {
                         reply["reverted"] = json!(true);
+                        if self.saved.path().is_none() {
+                            reply["untitled_backup"] = json!(path);
+                        }
                     }
                     self.working = Some(work);
                     return Ok(reply);

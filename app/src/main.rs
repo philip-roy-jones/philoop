@@ -146,7 +146,7 @@ struct Studio {
 
 impl Drop for Studio {
     fn drop(&mut self) {
-        self.flush_sessions();
+        self.close_sessions();
         if let Some(control) = self.control.take() {
             control.close();
         }
@@ -219,7 +219,7 @@ impl Studio {
         let home = philoop::home().ok();
         let projects = philoop::projects().ok();
         let kept = home.as_deref().map_or_else(Vec::new, |home| {
-            philoop::untitled::recover(&philoop::untitled::root(home), projects.as_deref())
+            Self::recover_untitled(home, projects.as_deref())
         });
         let mut studio = Self::launch(
             ctx,
@@ -386,7 +386,7 @@ impl Studio {
                 };
             }
             if ev.opened {
-                self.flush_sessions();
+                self.close_sessions();
                 self.tempo = Default::default();
                 self.stop();
                 self.cancel_preview();
@@ -447,13 +447,12 @@ impl Studio {
             }
             self.order
                 .retain(|n| s.regions.iter().any(|r| &r.name == n));
-            let first = self.song.is_none();
             self.song = Some(Arc::new(s));
             if let (Some(previous), Some(current)) = (prev_song.as_deref(), self.song.clone()) {
                 self.follow_agent_views(previous, &current);
             }
             if ev.opened {
-                self.restore_sessions(first || ev.reverted || self.saved_path.is_some());
+                self.restore_sessions(ev.untitled_backup.as_deref());
             }
             if stop_order {
                 self.stop();

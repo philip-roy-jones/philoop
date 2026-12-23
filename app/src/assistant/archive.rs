@@ -35,14 +35,17 @@ pub(super) struct Store {
 }
 
 impl Store {
-    fn new(home: &Path, song: Option<&Path>) -> Self {
-        let name = match song {
-            Some(path) => format!(
-                "{:x}.json",
-                Sha256::digest(path.as_os_str().as_encoded_bytes())
-            ),
-            None => "untitled.json".into(),
-        };
+    fn new(home: &Path, song: &Path) -> Self {
+        Self::for_path(home, song, "")
+    }
+
+    fn untitled(home: &Path, workspace: &Path) -> Self {
+        Self::for_path(home, workspace, "working-")
+    }
+
+    fn for_path(home: &Path, song: &Path, prefix: &str) -> Self {
+        let key = Sha256::digest(song.as_os_str().as_encoded_bytes());
+        let name = format!("{prefix}{key:x}.json");
         Self {
             path: home.join("Agent sessions").join(name),
             revision: None,
@@ -75,6 +78,20 @@ impl Store {
         );
         self.revision = Some(Sha256::digest(bytes).into());
         Ok(Some(history))
+    }
+
+    fn copy_to(&mut self, destination: &mut Store) -> Result<()> {
+        if let Some(bytes) = self.read()? {
+            destination.replace(Some(&bytes))?;
+            self.revision = Some(Sha256::digest(bytes).into());
+        }
+        Ok(())
+    }
+
+    fn discard_untitled(mut self) -> Result<()> {
+        self.replace(None)?;
+        let _ = fs::remove_file(self.path.with_extension("lock"));
+        Ok(())
     }
 
     fn write_lock(&self) -> Result<fs::File> {
@@ -121,9 +138,9 @@ impl Agent {
         }
     }
 
-    fn restore(&mut self, mut store: Store, resume: bool) -> Result<bool> {
+    fn restore(&mut self, mut store: Store) -> Result<bool> {
         let mut visible = false;
-        if let Some(history) = store.load()?.filter(|_| resume) {
+        if let Some(history) = store.load()? {
             let mut sessions = Vec::with_capacity(history.sessions.len());
             for record in history.sessions {
                 let id = self.made + sessions.len() as u64 + 1;
@@ -196,10 +213,44 @@ impl Agent {
 }
 
 impl Studio {
-    pub(crate) fn restore_sessions(&mut self, resume: bool) {
-        let Some(home) = &self.home else { return };
-        let store = Store::new(home, self.saved_path.as_deref());
-        match self.agent.restore(store, resume) {
+    pub(crate) fn recover_untitled(home: &Path, projects: Option<&Path>) -> Vec<String> {
+        let keep = |workspace: &Path, backup: &Path| -> Result<()> {
+            let mut source = Store::untitled(home, &workspace.canonicalize()?);
+            source.copy_to(&mut Store::new(home, &backup.canonicalize()?))?;
+            source.discard_untitled()
+        };
+        philoop::untitled::recover_with(
+            &philoop::untitled::root(home),
+            projects,
+            |workspace, backup| {
+                if let Err(e) = keep(workspace, backup) {
+                    eprintln!(
+                        "Could not recover local conversations for {}. {e}",
+                        backup.display()
+                    );
+                }
+            },
+        )
+    }
+
+    pub(crate) fn restore_sessions(&mut self, backup: Option<&Path>) {
+        let (Some(home), Some(song)) = (&self.home, &self.song) else {
+            return;
+        };
+        let store = if let Some(path) = &self.saved_path {
+            Store::new(home, path)
+        } else {
+            let mut working = Store::untitled(home, &song.workspace);
+            if let Some(path) = backup {
+                if let Err(e) = Store::new(home, path).copy_to(&mut working) {
+                    self.agent.history_error =
+                        Some(format!("Could not restore local conversations. {e}"));
+                    return;
+                }
+            }
+            working
+        };
+        match self.agent.restore(store) {
             Ok(visible) => {
                 if visible {
                     if let Some(id) = self.agent.shown {
@@ -249,25 +300,35 @@ impl Studio {
             });
     }
 
+    pub(crate) fn close_sessions(&mut self) {
+        if self.saved_path.is_some() {
+            self.flush_sessions();
+        } else {
+            let previous = self.agent.archive.take();
+            self.release_untitled(previous);
+        }
+    }
+
+    fn release_untitled(&mut self, previous: Option<Store>) {
+        if self.saved_path.is_none() && self.agent.history_error.is_none() {
+            if let Some(store) = previous {
+                if let Err(e) = store.discard_untitled() {
+                    self.agent.history_error =
+                        Some(format!("Could not clear untitled conversations. {e}"));
+                }
+            }
+        }
+    }
+
     pub(crate) fn sessions_saved_as(&mut self, path: &Path) {
         self.flush_sessions();
         if self.saved_path.as_deref() == Some(path) {
             return;
         }
         let Some(home) = &self.home else { return };
-        let previous = self.agent.archive.replace(Store::new(home, Some(path)));
+        let previous = self.agent.archive.replace(Store::new(home, path));
         self.flush_sessions();
-        if self.saved_path.is_none()
-            && self.agent.history_error.is_none()
-            && !self.agent.sessions.is_empty()
-        {
-            if let Some(mut untitled) = previous {
-                if let Err(e) = untitled.replace(None) {
-                    self.agent.history_error =
-                        Some(format!("Could not clear untitled conversations. {e}"));
-                }
-            }
-        }
+        self.release_untitled(previous);
     }
 }
 
@@ -275,12 +336,37 @@ impl Studio {
 mod tests {
     use super::*;
 
+    fn first(home: &Path) -> Store {
+        Store::untitled(home, Path::new("first/Untitled.phlp"))
+    }
+
+    #[test]
+    fn discarding_an_untitled_chat_only_removes_its_own_files() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let mut app = Studio::start(
+            &Context::default(),
+            Value::Null,
+            philoop_music::Output::Manual,
+        )?;
+        let mut saved = Store::new(home.path(), Path::new("first/Untitled.phlp"));
+        saved.replace(Some(b"saved"))?;
+        app.agent.restore(first(home.path()))?;
+        app.agent.write("Just this project");
+        app.flush_sessions();
+        let path = first(home.path()).path;
+        assert!(path.is_file() && path.with_extension("lock").is_file());
+        app.close_sessions();
+        assert!(!path.exists() && !path.with_extension("lock").exists());
+        assert_eq!(saved.read()?.unwrap(), b"saved");
+        Ok(())
+    }
+
     #[test]
     fn restoring_a_draft_respects_the_opt_out_and_ignores_injected_permissions() {
         let home = tempfile::tempdir().unwrap();
-        let store = || Store::new(home.path(), None);
+        let store = || first(home.path());
         let mut original = Agent::new();
-        original.restore(store(), true).unwrap();
+        original.restore(store()).unwrap();
         original.write("Revise the chorus");
         let first = original.shown.unwrap();
         original.new_session();
@@ -296,7 +382,7 @@ mod tests {
         session["permissions"] = json!({"full_access":true,"personal_config":true});
         fs::write(store().path, serde_json::to_vec(&history).unwrap()).unwrap();
         let mut restored = Agent::new();
-        restored.restore(store(), true).unwrap();
+        restored.restore(store()).unwrap();
         assert_eq!(restored.draft(), ("Leave the tempo alone", 0));
         assert_eq!(
             restored.shown().unwrap().permission_mode,
@@ -317,7 +403,7 @@ mod tests {
             .remove("standard_access");
         fs::write(store().path, serde_json::to_vec(&history).unwrap()).unwrap();
         let mut migrated = Agent::new();
-        migrated.restore(store(), true).unwrap();
+        migrated.restore(store()).unwrap();
         assert_eq!(
             migrated.shown().unwrap().permission_mode,
             PermissionMode::Ask
@@ -335,7 +421,7 @@ mod tests {
         let ctx = Context::default();
         let mut app = Studio::start(&ctx, Value::Null, philoop_music::Output::Manual).unwrap();
         app.home = Some(home.path().to_owned());
-        app.restore_sessions(true);
+        app.agent.restore(first(home.path())).unwrap();
         let id = app.agent.new_session();
         let session = app.agent.shown_mut().unwrap();
         session.post(&json!({"stdin":json!({"request":"Hear the bass?"}).to_string()}));
@@ -350,16 +436,14 @@ mod tests {
         assert!(app.agent.history_error.is_none());
 
         let mut recovered = Agent::new();
-        recovered
-            .restore(Store::new(home.path(), None), true)
-            .unwrap();
+        recovered.restore(first(home.path())).unwrap();
         assert!(!recovered.busy());
         assert_eq!(recovered.draft(), ("Check the bridge too", 2));
         let earlier = recovered.conversation().unwrap();
         assert_eq!(earlier[1]["text"], "I hear");
         assert_eq!(earlier[1]["status"], "Interrupted before finishing.");
         app.agent.switch();
-        app.restore_sessions(true);
+        app.agent.restore(first(home.path())).unwrap();
         assert!(app.agent.session_mut(id).is_none());
     }
 
@@ -373,27 +457,32 @@ mod tests {
         )
         .unwrap();
         app.home = Some(home.path().to_owned());
-        app.restore_sessions(true);
+        app.agent.restore(first(home.path())).unwrap();
         let old = app.agent.new_session();
         app.agent.write("Keep the brushes");
         app.flush_sessions();
         app.agent.switch();
-        app.restore_sessions(false);
+        app.agent
+            .restore(Store::untitled(
+                home.path(),
+                Path::new("second/Untitled.phlp"),
+            ))
+            .unwrap();
         let mut event = authoring_bridge::Event::default();
         event.reply = Some("Too late".into());
         app.agent_event(old, &mut event);
         app.flush_sessions();
         assert!(app.agent.sessions().is_empty());
         app.agent.switch();
-        app.restore_sessions(true);
+        app.agent.restore(first(home.path())).unwrap();
         assert_eq!(app.agent.draft(), ("Keep the brushes", 0));
     }
 
     #[test]
     fn a_busy_writer_does_not_block_saving_another_song() {
         let home = tempfile::tempdir().unwrap();
-        let mut first = Store::new(home.path(), None);
-        let mut second = Store::new(home.path(), Some(Path::new("Song.phlp")));
+        let mut first = first(home.path());
+        let mut second = Store::untitled(home.path(), Path::new("second/Untitled.phlp"));
         let _held = first.write_lock().unwrap();
         assert!(first.replace(Some(b"busy")).is_err());
         second.replace(Some(b"ready")).unwrap();
@@ -403,14 +492,14 @@ mod tests {
     #[test]
     fn a_stale_window_cannot_restore_a_deleted_chat() {
         let home = tempfile::tempdir().unwrap();
-        let store = || Store::new(home.path(), None);
+        let store = || first(home.path());
         let mut first = Agent::new();
-        first.restore(store(), true).unwrap();
+        first.restore(store()).unwrap();
         let id = first.new_session();
         first.write("Keep only the hats");
         first.save(true).unwrap();
         let mut second = Agent::new();
-        assert!(second.restore(store(), true).unwrap());
+        assert!(second.restore(store()).unwrap());
         assert!(first.delete_session(id));
         first.save(false).unwrap();
         second.write("Double the hats");
@@ -421,7 +510,7 @@ mod tests {
     #[test]
     fn unreadable_or_newer_history_stays_intact() {
         let home = tempfile::tempdir().unwrap();
-        let store = || Store::new(home.path(), None);
+        let store = || first(home.path());
         let path = store().path;
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         for bytes in [
@@ -431,7 +520,7 @@ mod tests {
         ] {
             fs::write(&path, bytes).unwrap();
             let mut agent = Agent::new();
-            assert!(agent.restore(store(), true).is_err());
+            assert!(agent.restore(store()).is_err());
             agent.write("Still usable");
             agent.save(true).unwrap();
             assert_eq!(fs::read_to_string(&path).unwrap(), bytes);

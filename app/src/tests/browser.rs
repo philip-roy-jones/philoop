@@ -450,20 +450,57 @@ fn agent_sessions_live_under_agents_with_their_own_drafts() {
 }
 
 #[test]
-fn a_draft_autosaves_without_sending_or_writing_a_handoff() {
-    let mut d = super::untitled::launch();
-    d.app.create_session("Tempo".into(), None);
-    let draft = "Check the tempo";
-    d.app.agent.write(draft);
-    let archive = d.dir.path().join("Agent sessions/untitled.json");
-    d.wait(|_| archive.is_file());
-    assert!(!d.app.agent.busy());
-    assert!(!d.workspace().with_file_name("request.json").exists());
-    assert_eq!(d.app.agent.draft(), (draft, 0));
-    let restored = start(d.dir.path(), None);
-    assert_eq!(restored.app.agent.shown().unwrap().title(), "Tempo");
-    assert_eq!(restored.app.agent.draft(), (draft, 0));
-    assert!(!restored.app.agent.busy());
+fn simultaneous_untitled_songs_keep_their_own_chats_through_first_save() {
+    let home = tempfile::tempdir().unwrap();
+    let projects = tempfile::tempdir().unwrap();
+    let legacy = home.path().join("Agent sessions/untitled.json");
+    std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    let old = br#"{"version":1,"shown":0,"visible":true,"sessions":[{"name":"Earlier","request":"Old draft","unread":false,"turns":[]}]}"#;
+    std::fs::write(&legacy, old).unwrap();
+    let mut first = start(home.path(), None);
+    assert!(first.app.agent.sessions().is_empty());
+    assert!(first.app.agent.history_error.is_none());
+    first.app.create_session("Tempo".into(), None);
+    first.app.agent.write("Check the tempo");
+    first.app.flush_sessions();
+    assert!(first.app.agent.history_error.is_none());
+    assert!(!first.app.agent.busy());
+    assert!(!first.workspace().with_file_name("request.json").exists());
+
+    let mut second = start(home.path(), None);
+    assert_ne!(first.workspace(), second.workspace());
+    assert!(second.app.agent.sessions().is_empty());
+    assert_eq!(second.app.agent.draft(), ("", 0));
+    second.app.create_session("Bass".into(), None);
+    answered(&mut second, "Hear the bass?", "It starts in bar two.");
+    second.app.agent.write("Bring it in earlier");
+    second.app.flush_sessions();
+    assert!(second.app.agent.history_error.is_none());
+    assert_eq!(first.app.agent.draft(), ("Check the tempo", 0));
+    first.app.agent.write("Keep the tempo steady");
+    first.app.flush_sessions();
+    assert!(first.app.agent.history_error.is_none());
+
+    for (window, name) in [(&mut first, "First.phlp"), (&mut second, "Second.phlp")] {
+        window.app.probes.save_path = Some(projects.path().join(name));
+        window.save_song();
+        assert!(window.app.agent.history_error.is_none());
+    }
+    let first_path = first.app.saved_path.clone().unwrap();
+    let second_path = second.app.saved_path.clone().unwrap();
+    drop(first);
+    drop(second);
+    let first = start(home.path(), Some(&first_path));
+    let second = start(home.path(), Some(&second_path));
+    assert_eq!(std::fs::read(&legacy).unwrap(), old);
+    assert_eq!(first.app.agent.sessions().len(), 1);
+    assert_eq!(first.app.agent.shown().unwrap().title(), "Tempo");
+    assert_eq!(first.app.agent.draft(), ("Keep the tempo steady", 0));
+    assert_eq!(second.app.agent.sessions().len(), 1);
+    let bass = second.app.agent.shown().unwrap();
+    assert_eq!(bass.title(), "Bass");
+    assert!(bass.mentions("It starts in bar two."));
+    assert_eq!(second.app.agent.draft(), ("Bring it in earlier", 2));
 }
 
 fn front(d: &mut Desktop, pane: crate::editor::Pane) {
@@ -1102,13 +1139,15 @@ fn untitled_sessions_follow_first_save_and_save_as_keeps_independent_drafts() {
     let home = tempfile::tempdir().unwrap();
     let projects = tempfile::tempdir().unwrap();
     let mut d = start(home.path(), None);
-    d.app.create_session("Chorus".into(), None);
-    let draft = "Double only the last line";
-    d.app.agent.write(draft);
+    d.app.create_session("Intro".into(), None);
+    d.app.agent.write("Keep the first bar quiet");
     drop(d);
 
     let mut d = start(home.path(), None);
-    assert_eq!(d.app.agent.draft(), (draft, 0));
+    assert!(d.app.agent.sessions().is_empty());
+    d.app.create_session("Chorus".into(), None);
+    let draft = "Double only the last line";
+    d.app.agent.write(draft);
     d.app.probes.save_path = Some(projects.path().join("Song.phlp"));
     d.save_song();
     let song = d.app.saved_path.clone().unwrap();
@@ -1118,10 +1157,12 @@ fn untitled_sessions_follow_first_save_and_save_as_keeps_independent_drafts() {
     let mut d = start(home.path(), None);
     assert!(d.app.agent.sessions().is_empty());
     d.app.create_session("Temporary".into(), None);
+    d.app.agent.write("Keep the bridge");
     let old = d.workspace();
     d.key(Key::N, Modifiers::COMMAND);
     d.wait(|a| !a.opening() && a.song.as_ref().is_some_and(|s| s.workspace != old));
     assert!(d.app.agent.sessions().is_empty());
+    assert_eq!(d.app.agent.draft(), ("", 0));
     drop(d);
 
     let mut d = start(home.path(), Some(&song));
