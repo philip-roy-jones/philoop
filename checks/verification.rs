@@ -325,9 +325,18 @@ impl Checkout {
         Ok(())
     }
 
+    fn example_build(&self) -> Command {
+        let mut command = self.cargo("build", &self.examples);
+        let dependencies = self.target.join("verify-audio");
+        if dependencies.join("release").is_dir() {
+            command.env("CARGO_BUILD_BUILD_DIR", dependencies);
+        }
+        command
+    }
+
     fn example(&self, package: &str, name: &str) -> Result<PathBuf> {
         let target = &self.examples;
-        checked(self.cargo("build", target).args([
+        checked(self.example_build().args([
             "--no-default-features",
             "-p",
             package,
@@ -504,8 +513,10 @@ mod tests {
         assert_eq!(head.target, Path::new("repo/target"));
         assert_eq!(head.examples, Path::new("repo/target/file-only"));
         for side in [base, head] {
-            for (action, artifacts) in [("test", &side.target), ("build", &side.examples)] {
-                let command = side.cargo(action, artifacts);
+            for (command, artifacts) in [
+                (side.cargo("test", &side.target), &side.target),
+                (side.example_build(), &side.examples),
+            ] {
                 assert_eq!(command.get_current_dir(), Some(side.root.as_path()));
                 assert!(command.get_envs().any(|(key, value)| {
                     key == "CARGO_BUILD_BUILD_DIR" && value == Some(side.target.as_os_str())
@@ -513,6 +524,25 @@ mod tests {
                 assert_eq!(command.get_args().last(), Some(artifacts.as_os_str()));
             }
         }
+    }
+
+    #[test]
+    fn restored_audio_dependencies_are_isolated_by_revision_and_feature_set() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (base, head) = Checkout::pair(dir.path().into(), "base".into(), dir.path());
+        for side in [base, head] {
+            let audio = side.target.join("verify-audio");
+            fs::create_dir_all(audio.join("release"))?;
+            for (command, build) in [
+                (side.example_build(), &audio),
+                (side.cargo("test", &side.target), &side.target),
+            ] {
+                assert!(command.get_envs().any(|(key, value)| {
+                    key == "CARGO_BUILD_BUILD_DIR" && value == Some(build.as_os_str())
+                }));
+            }
+        }
+        Ok(())
     }
 
     #[test]

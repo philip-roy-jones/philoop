@@ -28,6 +28,12 @@ jobs:
         with:
           shared-key: native-packages
           save-if: false
+      - name: Keep the file-only Cargo fingerprints separate from the desktop cache
+        run: |
+          if [ -d target/release ]; then
+            mkdir -p target/verify-audio
+            mv target/release target/verify-audio/
+          fi
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: native-workspace
@@ -36,10 +42,12 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev libxkbcommon-dev libwayland-dev
       - name: Seed the base build with the restored release dependencies
         run: |
-          if [ -d target/release ]; then
-            mkdir -p target/verify-base
-            cp -a --reflink=auto target/release target/verify-base/
-          fi
+          mkdir -p target/verify-base
+          for deps in target/release target/verify-audio; do
+            if [ -d "$deps" ]; then
+              cp -a --reflink=auto "$deps" target/verify-base/
+            fi
+          done
       - name: Compare the proposed merge with its base
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
