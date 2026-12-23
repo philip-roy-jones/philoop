@@ -146,6 +146,7 @@ struct Studio {
 
 impl Drop for Studio {
     fn drop(&mut self) {
+        self.flush_sessions();
         if let Some(control) = self.control.take() {
             control.close();
         }
@@ -315,6 +316,7 @@ impl Studio {
             self.saving = false;
         }
         if let Some(saved_path) = ev.saved_song.take() {
+            self.sessions_saved_as(&saved_path);
             self.saved_path = Some(saved_path.clone());
             self.saved_digest = ev.saved_digest.take();
             let title = ev.title.take();
@@ -331,6 +333,9 @@ impl Studio {
                 }
                 s.saved_path = Some(saved_path);
             }
+        }
+        if let Some(id) = ev.session {
+            self.agent_event(id, &mut ev);
         }
         if ev.direct && !self.page_reply(&mut ev) {
             return;
@@ -381,6 +386,7 @@ impl Studio {
                 };
             }
             if ev.opened {
+                self.flush_sessions();
                 self.tempo = Default::default();
                 self.stop();
                 self.cancel_preview();
@@ -441,9 +447,13 @@ impl Studio {
             }
             self.order
                 .retain(|n| s.regions.iter().any(|r| &r.name == n));
+            let first = self.song.is_none();
             self.song = Some(Arc::new(s));
             if let (Some(previous), Some(current)) = (prev_song.as_deref(), self.song.clone()) {
                 self.follow_agent_views(previous, &current);
+            }
+            if ev.opened {
+                self.restore_sessions(first || ev.reverted || self.saved_path.is_some());
             }
             if stop_order {
                 self.stop();
@@ -461,36 +471,6 @@ impl Studio {
         if ev.setup_finished || ev.setup_message.is_some() {
             self.agent
                 .install_result(ev.setup_finished, ev.setup_failed, ev.setup_message);
-        }
-        if ev.started {
-            self.agent.started();
-        }
-        if ev.finished {
-            self.agent.finished(assistant::Finished {
-                reply: ev.reply.take(),
-                log: ev.log.take(),
-                listening: ev.listening.take(),
-                status: ev.status.clone(),
-                success: ev.success,
-                error: ev.error.clone(),
-            });
-        } else {
-            if let Some(message) = ev.listening.take() {
-                self.agent.progress(message);
-            }
-            if ev.reply.is_some() || ev.log.is_some() || ev.step.is_some() {
-                self.agent
-                    .streamed(ev.reply.take(), ev.log.take(), ev.step.take());
-            }
-        }
-        if ev.reviewed && self.agent.sending {
-            match ev.review {
-                Some(review) => {
-                    self.agent.sending = false;
-                    self.send_checked(&review);
-                }
-                None => self.agent.unsend(),
-            }
         }
         if ev.opened {
             self.status = "Opening song…".into();
@@ -635,7 +615,7 @@ impl Studio {
             || self.pending()
             || self.saving
             || self.bridge.unsettled()
-            || self.agent.running
+            || self.agent.busy()
             || self.exporting
     }
 
@@ -651,8 +631,8 @@ impl Studio {
         if !self.closing || !self.close_pending() {
             return &self.status;
         }
-        if self.agent.running {
-            "Listening revoked. Waiting for the harness to exit."
+        if self.agent.busy() {
+            "Listening revoked. Waiting for all harnesses to exit."
         } else if self.saving {
             "Waiting for the song to save. Close again when it finishes."
         } else if self.exporting {
@@ -760,6 +740,7 @@ impl Studio {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
         self.end_input(ctx);
+        self.autosave_sessions(ctx);
         if ctx.input(|i| i.viewport().close_requested()) {
             self.stop_for_close();
             self.abort();

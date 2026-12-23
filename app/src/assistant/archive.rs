@@ -1,0 +1,398 @@
+use super::*;
+use anyhow::{ensure, Context as _, Result};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{fs, io::Write, time::Duration};
+
+const VERSION: u32 = 1;
+const MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+#[derive(Serialize, Deserialize)]
+struct History<T> {
+    version: u32,
+    shown: usize,
+    visible: bool,
+    sessions: Vec<Record<T>>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Record<T> {
+    name: String,
+    request: String,
+    unread: bool,
+    provider: Option<picker::Choice>,
+    turns: T,
+}
+
+pub(super) struct Store {
+    path: PathBuf,
+    revision: Option<[u8; 32]>,
+    due: Option<Instant>,
+}
+
+impl Store {
+    fn new(home: &Path, song: Option<&Path>) -> Self {
+        let name = match song {
+            Some(path) => format!(
+                "{:x}.json",
+                Sha256::digest(path.as_os_str().as_encoded_bytes())
+            ),
+            None => "untitled.json".into(),
+        };
+        Self {
+            path: home.join("Agent sessions").join(name),
+            revision: None,
+            due: None,
+        }
+    }
+
+    fn read(&self) -> Result<Option<Vec<u8>>> {
+        let meta = match self.path.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            other => other?,
+        };
+        ensure!(meta.is_file(), "Expected a regular session history file.");
+        ensure!(meta.len() <= MAX_BYTES, "Session history exceeds 64 MiB.");
+        Ok(Some(fs::read(&self.path)?))
+    }
+
+    fn load(&mut self) -> Result<Option<History<Vec<Turn>>>> {
+        let Some(bytes) = self.read()? else {
+            return Ok(None);
+        };
+        let history: History<Vec<Turn>> = serde_json::from_slice(&bytes)?;
+        ensure!(
+            history.version == VERSION,
+            "Unsupported session history version."
+        );
+        ensure!(
+            history.shown < history.sessions.len(),
+            "Missing selected session."
+        );
+        self.revision = Some(Sha256::digest(bytes).into());
+        Ok(Some(history))
+    }
+
+    fn write_lock(&self) -> Result<fs::File> {
+        fs::create_dir_all(self.path.parent().unwrap())?;
+        let lock = fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.path.with_extension("lock"))?;
+        lock.try_lock()?;
+        Ok(lock)
+    }
+
+    fn replace(&mut self, bytes: Option<&[u8]>) -> Result<()> {
+        let next = bytes.map(|b| <[u8; 32]>::from(Sha256::digest(b)));
+        if next == self.revision {
+            return Ok(());
+        }
+        let _lock = self.write_lock()?;
+        let current = self.read()?.map(|b| <[u8; 32]>::from(Sha256::digest(b)));
+        ensure!(current == self.revision, "Another window changed this song's session history. Reopen the song to read the latest conversations.");
+        if let Some(bytes) = bytes {
+            ensure!(
+                bytes.len() as u64 <= MAX_BYTES,
+                "Session history exceeds 64 MiB."
+            );
+            let mut temp = tempfile::NamedTempFile::new_in(self.path.parent().unwrap())?;
+            temp.write_all(bytes)?;
+            temp.persist(&self.path)?;
+        } else {
+            fs::remove_file(&self.path)?;
+        }
+        self.revision = next;
+        Ok(())
+    }
+}
+
+impl Agent {
+    pub(super) fn changed(&mut self) {
+        if let Some(store) = &mut self.archive {
+            store
+                .due
+                .get_or_insert_with(|| Instant::now() + Duration::from_millis(750));
+        }
+    }
+
+    fn restore(&mut self, mut store: Store, resume: bool) -> Result<bool> {
+        let mut visible = false;
+        if let Some(history) = store.load()?.filter(|_| resume) {
+            let mut sessions = Vec::with_capacity(history.sessions.len());
+            for record in history.sessions {
+                let id = self.made + sessions.len() as u64 + 1;
+                let mut s = Session::new(id, record.name, None);
+                s.request = record.request;
+                s.unread = record.unread;
+                s.pending_provider = record.provider;
+                s.restore_turns(record.turns)?;
+                sessions.push(s);
+            }
+            self.made += sessions.len() as u64;
+            self.shown = Some(sessions[history.shown].id);
+            self.sessions = sessions;
+            visible = history.visible;
+        }
+        self.archive = Some(store);
+        Ok(visible)
+    }
+
+    fn save(&mut self, visible: bool) -> Result<()> {
+        let Some(store) = &mut self.archive else {
+            return Ok(());
+        };
+        if self.sessions.is_empty() {
+            if store.due.is_some() {
+                store.replace(None)?;
+                store.due = None;
+            }
+            return Ok(());
+        }
+        let shown = self
+            .sessions
+            .iter()
+            .position(|s| Some(s.id) == self.shown)
+            .context("Missing selected session.")?;
+        let sessions = self
+            .sessions
+            .iter()
+            .map(|s| Record {
+                name: s.name.clone(),
+                request: s.request.clone(),
+                unread: s.unread,
+                provider: s
+                    .provider
+                    .as_ref()
+                    .map(picker::Choice::from)
+                    .or_else(|| s.pending_provider.clone()),
+                turns: &s.turns,
+            })
+            .collect();
+        let bytes = serde_json::to_vec(&History {
+            version: VERSION,
+            shown,
+            visible,
+            sessions,
+        })?;
+        store.replace(Some(&bytes))?;
+        store.due = None;
+        Ok(())
+    }
+}
+
+impl Studio {
+    pub(crate) fn restore_sessions(&mut self, resume: bool) {
+        let Some(home) = &self.home else { return };
+        let store = Store::new(home, self.saved_path.as_deref());
+        match self.agent.restore(store, resume) {
+            Ok(visible) => {
+                if visible {
+                    if let Some(id) = self.agent.shown {
+                        self.show_session(id);
+                    }
+                }
+                if self
+                    .agent
+                    .sessions
+                    .iter()
+                    .any(|s| s.pending_provider.is_some())
+                {
+                    self.scan_harnesses();
+                }
+            }
+            Err(e) => {
+                self.agent.history_error = Some(format!("Could not load local conversations. {e}"))
+            }
+        }
+    }
+
+    pub(crate) fn autosave_sessions(&mut self, ctx: &Context) {
+        if let Some(due) = self.agent.archive.as_ref().and_then(|s| s.due) {
+            let now = Instant::now();
+            if due <= now {
+                self.flush_sessions();
+            } else {
+                ctx.request_repaint_after(due - now);
+            }
+        }
+    }
+
+    pub(crate) fn flush_sessions(&mut self) {
+        if self.agent.archive.is_none() {
+            return;
+        }
+        self.agent.history_error = self
+            .agent
+            .save(self.editor.browser.shows_session())
+            .err()
+            .map(|e| {
+                if let Some(store) = &mut self.agent.archive {
+                    store.due = Some(Instant::now() + Duration::from_secs(5));
+                    self.ctx.request_repaint_after(Duration::from_secs(5));
+                }
+                format!("Could not save local conversations. {e}")
+            });
+    }
+
+    pub(crate) fn sessions_saved_as(&mut self, path: &Path) {
+        self.flush_sessions();
+        if self.saved_path.as_deref() == Some(path) {
+            return;
+        }
+        let Some(home) = &self.home else { return };
+        let previous = self.agent.archive.replace(Store::new(home, Some(path)));
+        self.flush_sessions();
+        if self.saved_path.is_none()
+            && self.agent.history_error.is_none()
+            && !self.agent.sessions.is_empty()
+        {
+            if let Some(mut untitled) = previous {
+                if let Err(e) = untitled.replace(None) {
+                    self.agent.history_error =
+                        Some(format!("Could not clear untitled conversations. {e}"));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restoring_a_draft_never_grants_access_or_loads_personal_settings() {
+        let home = tempfile::tempdir().unwrap();
+        let store = || Store::new(home.path(), None);
+        let mut original = Agent::new();
+        original.restore(store(), true).unwrap();
+        original.write("Revise the chorus");
+        original.shown_mut().unwrap().permissions = Permissions {
+            full_access: true,
+            personal_config: true,
+        };
+        original.save(true).unwrap();
+        let bytes = store().read().unwrap().unwrap();
+        let mut history: Value = serde_json::from_slice(&bytes).unwrap();
+        let session = &mut history["sessions"][0];
+        assert!(session.get("permissions").is_none());
+        session["permissions"] = json!({"full_access":true,"personal_config":true});
+        fs::write(store().path, serde_json::to_vec(&history).unwrap()).unwrap();
+        let mut restored = Agent::new();
+        restored.restore(store(), true).unwrap();
+        assert_eq!(restored.draft(), ("Revise the chorus", 0));
+        assert!(!restored.permissions().full_access);
+        assert!(!restored.permissions().personal_config);
+    }
+
+    #[test]
+    fn autosave_keeps_a_partial_reply_without_restarting_the_request() {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut app = Studio::start(&ctx, Value::Null, philoop_music::Output::Manual).unwrap();
+        app.home = Some(home.path().to_owned());
+        app.restore_sessions(true);
+        let id = app.agent.new_session();
+        let session = app.agent.shown_mut().unwrap();
+        session.post(&json!({"stdin":json!({"request":"Hear the bass?"}).to_string()}));
+        session.started();
+        session.streamed(Some("I hear".into()), None, None);
+        app.agent.write("Check the bridge too");
+        let store = app.agent.archive.as_mut().unwrap();
+        assert!(store.due.is_some() && !store.path.exists());
+        store.due = Some(Instant::now());
+        app.autosave_sessions(&ctx);
+        assert!(app.agent.busy());
+        assert!(app.agent.history_error.is_none());
+
+        let mut recovered = Agent::new();
+        recovered
+            .restore(Store::new(home.path(), None), true)
+            .unwrap();
+        assert!(!recovered.busy());
+        assert_eq!(recovered.draft(), ("Check the bridge too", 2));
+        let earlier = recovered.conversation().unwrap();
+        assert_eq!(earlier[1]["text"], "I hear");
+        assert_eq!(earlier[1]["status"], "Interrupted before finishing.");
+        app.agent.switch();
+        app.restore_sessions(true);
+        assert!(app.agent.session_mut(id).is_none());
+    }
+
+    #[test]
+    fn a_late_reply_after_new_cannot_clear_the_last_untitled_chat() {
+        let home = tempfile::tempdir().unwrap();
+        let mut app = Studio::start(
+            &Context::default(),
+            Value::Null,
+            philoop_music::Output::Manual,
+        )
+        .unwrap();
+        app.home = Some(home.path().to_owned());
+        app.restore_sessions(true);
+        let old = app.agent.new_session();
+        app.agent.write("Keep the brushes");
+        app.flush_sessions();
+        app.agent.switch();
+        app.restore_sessions(false);
+        let mut event = authoring_bridge::Event::default();
+        event.reply = Some("Too late".into());
+        app.agent_event(old, &mut event);
+        app.flush_sessions();
+        assert!(app.agent.sessions().is_empty());
+        app.agent.switch();
+        app.restore_sessions(true);
+        assert_eq!(app.agent.draft(), ("Keep the brushes", 0));
+    }
+
+    #[test]
+    fn a_busy_writer_does_not_block_saving_another_song() {
+        let home = tempfile::tempdir().unwrap();
+        let mut first = Store::new(home.path(), None);
+        let mut second = Store::new(home.path(), Some(Path::new("Song.phlp")));
+        let _held = first.write_lock().unwrap();
+        assert!(first.replace(Some(b"busy")).is_err());
+        second.replace(Some(b"ready")).unwrap();
+        assert_eq!(second.read().unwrap().unwrap(), b"ready");
+    }
+
+    #[test]
+    fn a_stale_window_cannot_restore_a_deleted_chat() {
+        let home = tempfile::tempdir().unwrap();
+        let store = || Store::new(home.path(), None);
+        let mut first = Agent::new();
+        first.restore(store(), true).unwrap();
+        let id = first.new_session();
+        first.write("Keep only the hats");
+        first.save(true).unwrap();
+        let mut second = Agent::new();
+        assert!(second.restore(store(), true).unwrap());
+        assert!(first.delete_session(id));
+        first.save(false).unwrap();
+        second.write("Double the hats");
+        assert!(second.save(true).is_err());
+        assert!(!store().path.exists());
+    }
+
+    #[test]
+    fn unreadable_or_newer_history_stays_intact() {
+        let home = tempfile::tempdir().unwrap();
+        let store = || Store::new(home.path(), None);
+        let path = store().path;
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for bytes in [
+            "{",
+            r#"{"version":2,"shown":0,"visible":true,"sessions":[]}"#,
+            r#"{"version":1,"shown":4,"visible":true,"sessions":[]}"#,
+        ] {
+            fs::write(&path, bytes).unwrap();
+            let mut agent = Agent::new();
+            assert!(agent.restore(store(), true).is_err());
+            agent.write("Still usable");
+            agent.save(true).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), bytes);
+        }
+    }
+}

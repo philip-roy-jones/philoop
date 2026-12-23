@@ -2,8 +2,9 @@ use super::*;
 use authoring_bridge::{Catalog, Provider};
 #[cfg(not(test))]
 use rfd::FileDialog;
-use std::path::Path;
+use std::{path::Path, time::Instant};
 
+mod archive;
 pub(crate) mod brand;
 mod context;
 mod markdown;
@@ -56,14 +57,26 @@ fn bars(p: &Painter, wave: Rect, peaks: &[f32], recording: bool, played: Option<
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct Permissions {
+    personal_config: bool,
+    full_access: bool,
+}
+
 pub(crate) struct Session {
     pub(crate) id: u64,
     name: String,
     pub(crate) provider: Option<Provider>,
+    pending_provider: Option<picker::Choice>,
+    permissions: Permissions,
     request: String,
+    composing: bool,
     notes: Vec<AudioNote>,
     turns: Vec<Turn>,
     context: Option<String>,
+    whole_for: Option<Scope>,
+    pub(crate) sending: bool,
+    pub(crate) unread: bool,
 }
 
 impl Session {
@@ -72,11 +85,53 @@ impl Session {
             id,
             name,
             provider,
+            pending_provider: None,
+            permissions: Permissions::default(),
             request: String::new(),
+            composing: false,
             notes: vec![],
             turns: vec![],
             context: None,
+            whole_for: None,
+            sending: false,
+            unread: false,
         }
+    }
+
+    pub(crate) fn busy(&self) -> bool {
+        self.sending || self.running()
+    }
+
+    fn send_key(&mut self, field: &Response) -> bool {
+        use eframe::egui::Event;
+
+        if !field.enabled() || !field.has_focus() {
+            self.composing = false;
+            return false;
+        }
+        let mut composing = self.composing;
+        let mut enter = false;
+        field.ctx.input_mut(|input| {
+            input.events.retain(|event| match event {
+                Event::Ime(ime) => {
+                    composing = true;
+                    self.composing = matches!(ime, ImeEvent::Preedit(text) if !text.is_empty());
+                    true
+                }
+                Event::Key {
+                    key: Key::Enter,
+                    pressed: true,
+                    repeat,
+                    modifiers,
+                    ..
+                } if modifiers.is_none() => {
+                    enter |= !repeat;
+                    false
+                }
+                _ => true,
+            });
+        });
+        enter && !composing && !self.busy() && !field.ctx.memory(|m| m.any_popup_open())
     }
 
     fn finish_recording(&mut self) -> Option<String> {
@@ -114,8 +169,9 @@ impl Session {
 
 #[derive(Default)]
 pub(crate) struct NewSession {
-    pub(crate) provider: Option<String>,
     pub(crate) offline: bool,
+    permissions: Permissions,
+    pub(crate) provider: Option<String>,
     pub(crate) name: String,
     pub(crate) search: String,
     pub(crate) installing: bool,
@@ -123,12 +179,11 @@ pub(crate) struct NewSession {
 
 #[derive(Default)]
 pub struct Agent {
-    pub running: bool,
-    pub sending: bool,
     history: Vec<String>,
     sessions: Vec<Session>,
+    archive: Option<archive::Store>,
+    pub(crate) history_error: Option<String>,
     shown: Option<u64>,
-    busy: Option<u64>,
     made: u64,
     pub(crate) draft_session: NewSession,
     pub input: Input,
@@ -141,7 +196,6 @@ pub struct Agent {
     scanning: bool,
     installing: Option<String>,
     notice: Option<(bool, String)>,
-    whole_for: Option<Scope>,
 }
 
 impl Agent {
@@ -154,6 +208,7 @@ impl Agent {
         self.sessions
             .push(Session::new(self.made, name.trim().to_owned(), provider));
         self.shown = Some(self.made);
+        self.changed();
         self.made
     }
 
@@ -172,8 +227,11 @@ impl Agent {
         self.sessions.iter().find(|s| s.id == id)
     }
 
-    fn shown_mut(&mut self) -> Option<&mut Session> {
-        let id = self.shown?;
+    pub(crate) fn shown_mut(&mut self) -> Option<&mut Session> {
+        self.session_mut(self.shown?)
+    }
+
+    pub(crate) fn session_mut(&mut self, id: u64) -> Option<&mut Session> {
         self.sessions.iter_mut().find(|s| s.id == id)
     }
 
@@ -183,18 +241,33 @@ impl Agent {
         }
         let error = self.finish_recording();
         self.shown = Some(id);
+        self.changed();
         error
     }
 
-    pub(crate) fn busy(&self) -> Option<u64> {
-        self.busy.filter(|_| self.running || self.sending)
+    pub(crate) fn busy(&self) -> bool {
+        self.sessions.iter().any(Session::busy)
+    }
+
+    pub(crate) fn stop_all(&mut self) {
+        for session in &mut self.sessions {
+            session.sending = false;
+            session.stopping();
+        }
+    }
+
+    pub(crate) fn unsent(&mut self, id: u64, error: &str) {
+        if let Some(session) = self.session_mut(id) {
+            session.sending = false;
+            session.finished(Finished {
+                error: Some(error.into()),
+                ..Default::default()
+            });
+        }
     }
 
     pub(crate) fn delete_session(&mut self, id: u64) -> bool {
-        if self.busy() == Some(id) {
-            return false;
-        }
-        let Some(i) = self.sessions.iter().position(|s| s.id == id) else {
+        let Some(i) = self.sessions.iter().position(|s| s.id == id && !s.busy()) else {
             return false;
         };
         self.sessions.remove(i);
@@ -203,19 +276,8 @@ impl Agent {
         } else if self.shown == Some(id) {
             self.shown = Some(self.sessions[i.min(self.sessions.len() - 1)].id);
         }
+        self.changed();
         true
-    }
-
-    fn sender(&mut self) -> Option<&mut Session> {
-        let id = self.busy.or(self.shown)?;
-        self.sessions.iter_mut().find(|s| s.id == id)
-    }
-
-    pub(crate) fn unsend(&mut self) {
-        self.sending = false;
-        if !self.running {
-            self.busy = None;
-        }
     }
 
     pub fn notes(&self) -> &[AudioNote] {
@@ -238,12 +300,12 @@ impl Agent {
 
     pub fn switch(&mut self) -> Option<String> {
         let error = self.finish_recording();
-        self.whole_for = None;
-        self.busy = None;
+        let unsaved = self.history_error.take();
         self.sessions.clear();
+        self.archive = None;
         self.shown = None;
         self.history.clear();
-        error
+        error.or(unsaved)
     }
 
     pub(crate) fn history(&self) -> &[String] {
@@ -264,6 +326,7 @@ impl Agent {
             self.new_session();
         }
         self.shown_mut().unwrap().request = text.into();
+        self.changed();
     }
 
     #[cfg(test)]
@@ -281,6 +344,10 @@ impl Agent {
         }
     }
 
+    fn permissions(&self) -> Permissions {
+        self.shown().map(|s| s.permissions).unwrap_or_default()
+    }
+
     fn attachments(&self) -> Vec<&Path> {
         self.shown().map_or_else(Vec::new, Session::attachments)
     }
@@ -296,9 +363,19 @@ impl Agent {
         let item = self.active_provider()?;
         let mut cmd = self.compose(scope);
         cmd["op"] = json!("review");
+        if let Some(id) = self.shown {
+            cmd["session"] = json!(id);
+        }
         cmd["provider"] = json!(item.id);
         cmd["entry"] = json!(item.entry);
         cmd["model"] = json!(item.model);
+        let permissions = self.permissions();
+        if permissions.personal_config {
+            cmd["personal_config"] = json!(true);
+        }
+        if permissions.full_access {
+            cmd["full_access"] = json!(true);
+        }
         if item.custom_model {
             cmd["custom_model"] = json!(true);
         }
@@ -456,14 +533,7 @@ impl Studio {
             cmd["path"] = json!(path);
             self.send(cmd);
         } else if let Some(cmd) = self.agent.review_request(scope) {
-            if self.agent.sending {
-                return;
-            }
-            if self.agent.running {
-                self.dialog = Dialog::Error(
-                    "Another agent session is running. Wait for it to finish or stop it first."
-                        .into(),
-                );
+            if shown.busy() {
                 return;
             }
             if self.exporting {
@@ -471,16 +541,14 @@ impl Studio {
                 return;
             }
             let (detail, span) = scope.detail(s);
-            let shown_id = self.agent.shown;
             if let Some(shown) = self.agent.shown_mut() {
+                shown.sending = true;
                 shown.context = Some(if *scope == Scope::Song {
                     format!("Whole song   ·   {span}")
                 } else {
                     format!("{detail}   ·   {span}")
                 });
             }
-            self.agent.sending = true;
-            self.agent.busy = shown_id;
             self.send(cmd);
         } else {
             self.scan_harnesses();
@@ -492,6 +560,10 @@ impl Studio {
         let Some(session) = self.agent.shown else {
             return;
         };
+        if let Some(shown) = self.agent.shown_mut().filter(|s| s.unread) {
+            shown.unread = false;
+            self.agent.changed();
+        }
         self.agent_drop(ui, r);
         let p = ui.painter().clone();
         p.block(r, 0, PANEL);
@@ -603,7 +675,10 @@ impl Studio {
             LINE,
         );
         if show_controls {
-            let selected = self.agent.active_provider().unwrap().clone();
+            let mut selected = self.agent.active_provider().unwrap().clone();
+            if self.agent.permissions().personal_config {
+                selected.name.push_str("   ·   Personal settings");
+            }
             let header = rect(x, composer, w, 26.);
             let settings = target(ui, header, "harness_config")
                 .on_hover_text("Find, install or choose a local agent harness");
@@ -633,7 +708,7 @@ impl Studio {
                 self.dialog = Dialog::Harness;
             }
             let row_y = composer + 30.;
-            let locked = self.agent.running || self.agent.sending;
+            let locked = self.agent.shown().is_some_and(Session::busy);
             let efforts = selected.available_efforts();
             let (model_w, effort_rect) = if !efforts.is_empty() {
                 let effort_w = (w * 0.36).clamp(84., 112.);
@@ -739,6 +814,7 @@ impl Studio {
             }
         }
         let edit = rect(x, edit_top, w, input_h);
+        let mut send_key = false;
         ui.scope_builder(UiBuilder::new().max_rect(edit), |ui| {
             ui.set_clip_rect(edit);
             ScrollArea::vertical()
@@ -746,10 +822,11 @@ impl Studio {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     if let Some(shown) = self.agent.shown_mut() {
-                        ui.add_sized(
+                        let field = ui.add_sized(
                             [w, input_h],
                             TextEdit::multiline(&mut shown.request)
                                 .id_salt(("request", session))
+                                .return_key(KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter))
                                 .desired_width(w)
                                 .margin(Margin {
                                     left: 12,
@@ -763,6 +840,10 @@ impl Studio {
                                     "Describe a change to this selection…"
                                 }),
                         );
+                        send_key = shown.send_key(&field);
+                        if field.changed() {
+                            self.agent.changed();
+                        }
                     }
                 });
         });
@@ -817,33 +898,29 @@ impl Studio {
         if !self.agent.notes().is_empty() {
             self.note_rows(ui, rect(x, edit.bottom() + 6., w, strip - 6.));
         }
-        let mine = self.agent.busy() == Some(session);
-        if self.agent.running && mine {
-            if button(ui, rect(x, bottom, w, 36.), ph::X, "Stop harness", false) {
-                self.agent.stopping();
-                self.send(json!({"op":"cancel_harness"}));
+        let action = rect(x, bottom, w, 36.);
+        if self.agent.shown().is_some_and(Session::running) {
+            if button(ui, action, ph::X, "Stop harness", false) {
+                if let Some(shown) = self.agent.shown_mut() {
+                    shown.stopping();
+                }
+                self.send(json!({"op":"cancel_harness","session":session}));
             }
         } else {
-            if button(
-                ui,
-                rect(x, bottom, w * 0.5 - 4., 36.),
-                ph::FILE_TEXT,
-                "Save file",
-                false,
-            ) {
+            let label = if self.agent.shown().is_some_and(|s| s.sending) {
+                "Sending…"
+            } else if self.agent.permissions().full_access && self.agent.active_provider().is_some()
+            {
+                "Send with full access"
+            } else {
+                "Send"
+            };
+            let save = pos2(action.left() + 18., action.center().y);
+            self.pages.probe("save-agent-request", save);
+            let send = rect(x + 42., bottom, w - 42., 36.);
+            if tool(ui, save, ph::FILE_TEXT, "Save request to file", false) {
                 self.request(s, &scope, true);
-            }
-            if button(
-                ui,
-                rect(x + w * 0.5 + 4., bottom, w * 0.5 - 4., 36.),
-                ph::PAPER_PLANE_RIGHT,
-                if self.agent.sending && mine {
-                    "Sending…"
-                } else {
-                    "Send"
-                },
-                false,
-            ) {
+            } else if button(ui, send, ph::PAPER_PLANE_RIGHT, label, false) || send_key {
                 self.request(s, &scope, false);
             }
         }
@@ -1129,9 +1206,63 @@ impl Studio {
         action
     }
 
-    pub fn send_checked(&mut self, review: &Value) {
-        self.stop_audio_note();
-        self.agent.post(review);
-        self.send(json!({"op":"run_harness","id":review["id"],"listen":true}));
+    pub(super) fn agent_event(&mut self, id: u64, ev: &mut authoring_bridge::Event) {
+        let hidden = self.agent.shown != Some(id) || !self.editor.browser.shows_session();
+        let Some(session) = self.agent.session_mut(id) else {
+            self.bridge.revoke_session(id);
+            return;
+        };
+        if ev.reviewed && !std::mem::take(&mut session.sending) {
+            self.bridge.revoke_session(id);
+            ev.error = None;
+            ev.status = None;
+            return;
+        }
+        let changed = ev.reviewed || ev.finished || ev.reply.is_some() || ev.listening.is_some();
+        if ev.started {
+            session.started();
+        }
+        if ev.finished {
+            session.finished(Finished {
+                reply: ev.reply.take(),
+                log: ev.log.take(),
+                listening: ev.listening.take(),
+                status: ev.status.clone(),
+                success: ev.success,
+                error: ev.error.clone(),
+            });
+            session.unread = hidden && ev.error.is_none();
+        } else {
+            if let Some(message) = ev.listening.take() {
+                session.progress(message);
+            }
+            session.streamed(ev.reply.take(), ev.log.take(), ev.step.take());
+        }
+        if hidden {
+            if let Some(error) = &mut ev.error {
+                *error = format!("{}\n{error}", session.title());
+            }
+            if let Some(status) = &mut ev.status {
+                *status = format!("{}   ·   {status}", session.title());
+            }
+        }
+        if changed {
+            self.agent.changed();
+        }
+        if ev.reviewed {
+            if let Some(review) = ev.review.take() {
+                self.send_checked(id, &review);
+            }
+        }
+    }
+
+    fn send_checked(&mut self, id: u64, review: &Value) {
+        if self.agent.shown == Some(id) {
+            self.stop_audio_note();
+        }
+        if let Some(session) = self.agent.session_mut(id) {
+            session.post(review);
+            self.send(json!({"op":"run_harness","session":id,"id":review["id"],"listen":true}));
+        }
     }
 }

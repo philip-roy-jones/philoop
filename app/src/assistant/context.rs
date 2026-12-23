@@ -153,17 +153,20 @@ impl Scope {
 
 impl Agent {
     pub(super) fn scope(&mut self, selected: Scope, toggle: bool) -> Scope {
-        if self.whole_for.as_ref() != Some(&selected) {
-            self.whole_for = None;
+        let Some(session) = self.shown_mut() else {
+            return selected;
+        };
+        if session.whole_for.as_ref() != Some(&selected) {
+            session.whole_for = None;
         }
         if toggle && selected != Scope::Song {
-            self.whole_for = if self.whole_for.is_some() {
+            session.whole_for = if session.whole_for.is_some() {
                 None
             } else {
                 Some(selected.clone())
             };
         }
-        if self.whole_for.is_some() {
+        if session.whole_for.is_some() {
             Scope::Song
         } else {
             selected
@@ -271,10 +274,14 @@ mod tests {
     #[test]
     fn whole_song_override_only_lasts_for_the_current_selection() {
         let mut agent = Agent::new();
+        let first = agent.new_session();
         let one = Scope::Passage([4, 8]);
         let two = Scope::Passage([8, 12]);
         assert!(agent.scope(one.clone(), false) == one);
         assert!(agent.scope(one.clone(), true) == Scope::Song);
+        agent.new_session();
+        assert!(agent.scope(one.clone(), false) == one);
+        agent.show(first);
         assert!(agent.scope(one.clone(), false) == Scope::Song);
         assert!(agent.scope(two.clone(), false) == two);
         assert!(agent.scope(two.clone(), true) == Scope::Song);

@@ -885,13 +885,6 @@ impl Studio {
         let searching = !self.editor.browser.search.trim().is_empty();
         let label = self.editor.browser.label.clone();
         let shown = self.agent.shown().map(|s| s.id);
-        let busy = self.agent.busy();
-        let sessions: Vec<(u64, String, Option<String>)> = self
-            .agent
-            .sessions()
-            .iter()
-            .map(|s| (s.id, s.title(), s.provider.as_ref().map(|p| p.id.clone())))
-            .collect();
         let folders = self.editor.browser.folders.clone();
         ScrollArea::vertical()
             .id_salt("browser-sidebar")
@@ -900,31 +893,43 @@ impl Studio {
                 ui.spacing_mut().item_spacing.y = 0.;
                 let w = r.width();
                 heading(ui, w, "Agents");
-                for (id, title, provider_id) in &sessions {
-                    let on = !searching && label == Label::Session && shown == Some(*id);
+                if let Some(error) = &self.agent.history_error {
+                    ui.label(RichText::new("History unavailable").small().color(ACCENT))
+                        .on_hover_text(error);
+                }
+                for session in self.agent.sessions() {
+                    let id = session.id;
+                    let title = session.title();
+                    let provider_id = session.provider.as_ref().map(|p| p.id.as_str());
+                    let on = !searching && label == Label::Session && shown == Some(id);
                     let key = format!("browser-session-{id}");
-                    let row = session_side_row(ui, w, provider_id.as_deref(), title, on);
+                    let row = session_side_row(ui, w, provider_id, &title, on);
                     self.pages.probe(&key, row.rect.center());
-                    if busy == Some(*id) {
+                    if session.busy() {
                         let at = Rect::from_center_size(
                             pos2(row.rect.right() - 12., row.rect.center().y),
                             vec2(12., 12.),
                         );
                         Spinner::new().size(12.).color(ACCENT).paint_at(ui, at);
+                    } else if session.unread {
+                        ui.painter().circle_filled(
+                            pos2(row.rect.right() - 12., row.rect.center().y),
+                            3.,
+                            ACCENT,
+                        );
                     }
                     let row = row.on_hover_text(title);
                     if row.clicked() {
-                        act = Some(Act::Session(*id));
+                        act = Some(Act::Session(id));
                     }
                     row.context_menu(|ui| {
-                        let delete =
-                            ui.add_enabled(busy != Some(*id), Button::new("Delete session"));
+                        let delete = ui.add_enabled(!session.busy(), Button::new("Delete session"));
                         self.pages.probe(
                             &format!("browser-delete-session-{id}"),
                             delete.rect.center(),
                         );
                         if delete.clicked() {
-                            act = Some(Act::Delete(*id));
+                            act = Some(Act::Delete(id));
                             ui.close_menu();
                         }
                     });
@@ -998,11 +1003,14 @@ impl Studio {
             Some(Act::Session(id)) => self.show_session(id),
             Some(Act::NewSession) => self.open_new_session(),
             Some(Act::Delete(id)) => {
-                if self.agent.delete_session(id) && self.editor.browser.label == Label::Session {
-                    self.editor.browser.search.clear();
-                    if self.agent.shown().is_none() {
-                        self.browse(Label::Instruments);
+                if self.agent.delete_session(id) {
+                    if self.editor.browser.label == Label::Session {
+                        self.editor.browser.search.clear();
+                        if self.agent.shown().is_none() {
+                            self.browse(Label::Instruments);
+                        }
                     }
+                    self.flush_sessions();
                 }
             }
             Some(Act::Label(label)) => {
