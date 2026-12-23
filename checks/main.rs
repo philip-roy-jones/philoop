@@ -120,25 +120,29 @@ fn main() -> Result<()> {
             "warnings",
         ])?;
     }
-    let integration = selected.contains(&Check::Integration);
-    if selected.contains(&Check::Unit) {
+    let unit = selected.contains(&Check::Unit);
+    if selected.contains(&Check::Integration) {
         cargo(&["build", "--workspace", "--locked", "--release", "--bins"])?;
-        if integration {
+        if unit {
             workspace_tests(&[])?;
         } else {
-            cargo(&[
-                "build",
-                "--workspace",
-                "--locked",
-                "--release",
-                "--examples",
-            ])?;
-            let units = workspace_tests(&["--lib", "--bins", "--examples"]);
-            let docs = workspace_tests(&["--doc"]);
-            units.and(docs)?;
+            workspace_tests(&["--test", "*"])?;
         }
-    } else if integration {
-        workspace_tests(&["--test", "*"])?;
+    } else if unit {
+        cargo(&[
+            "build",
+            "--workspace",
+            "--locked",
+            "--release",
+            "--bin",
+            "philoop-agent",
+            "--bin",
+            "philoop-output",
+            "--examples",
+        ])?;
+        let units = workspace_tests(&["--lib", "--bins", "--examples"]);
+        let docs = workspace_tests(&["--doc"]);
+        units.and(docs)?;
     }
     if selected.contains(&Check::PreserveOrder) {
         cargo(&[

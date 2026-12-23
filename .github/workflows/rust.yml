@@ -50,10 +50,10 @@ jobs:
       - name: Audit, format-check and lint the locked workspace
         if: (matrix.suite == 'packages' && runner.os == 'Windows') || (matrix.suite == 'workspace' && github.job == 'intel')
         run: cargo xtask check lint
-      - name: Run workspace integration tests
+      - name: Build workspace binaries and run integration tests
         if: matrix.suite == 'workspace' && github.job == 'intel'
         run: cargo xtask check integration
-      - name: Build workspace binaries and examples and run unit tests and doctests
+      - name: Build helpers and examples and run unit tests and doctests
         if: matrix.suite == 'unit'
         run: cargo xtask check unit
       - name: Check the agent tools for parallel worktrees
