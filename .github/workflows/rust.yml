@@ -58,11 +58,12 @@ jobs:
         run: cargo xtask check unit
       - name: Check the agent tools for parallel worktrees
         if: matrix.suite == 'packages'
+        timeout-minutes: 5
         shell: bash
         run: bash tests/agent-tools.sh
-      - name: Verify limited GitHub App access with offline fixtures
+      - name: Verify limited GitHub App access and runner recovery with offline fixtures
         if: runner.os == 'Linux' && matrix.suite == 'packages'
-        run: tools/run.sh "node --test tests/agent-access.cjs"
+        run: tools/run.sh "node --test tests/agent-access.cjs tests/recover-intel.cjs"
       - name: Check the standalone engine with both map orderings
         if: matrix.suite == 'packages'
         shell: bash
@@ -114,6 +115,8 @@ jobs:
 
   intel:
     runs-on: macos-26-intel
+    # A disconnected VM cannot enforce a step timeout. Allow for cold Cargo builds.
+    timeout-minutes: 40
     env: *fast-build
     strategy:
       fail-fast: false
