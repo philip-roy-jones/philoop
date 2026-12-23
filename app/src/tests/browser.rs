@@ -277,6 +277,12 @@ fn agent_sessions_live_under_agents_with_their_own_drafts() {
         .ctx
         .memory(|m| m.is_popup_open(Id::new("new-session-harness-popup"))));
     assert!(shows(&mut d, "·  Gemini Helium  ·  High"));
+    assert!(!d
+        .app
+        .pages
+        .probes
+        .contains_key("new-session-harness-offline"));
+    assert!(!shows(&mut d, "Save file only (offline)"));
     d.motion(outside);
     d.button(outside, true);
     d.button(outside, false);
@@ -320,7 +326,9 @@ fn agent_sessions_live_under_agents_with_their_own_drafts() {
     assert_eq!(first_provider.effort, "xhigh");
     assert!(shows(&mut d, ph::SHIELD_WARNING));
     assert!(shows(&mut d, "Send"));
-    assert!(d.app.pages.probes.contains_key("save-agent-request"));
+    assert!(!shows(&mut d, "Save file"));
+    assert!(!lists(&mut d, ph::FILE_TEXT));
+    assert!(!d.app.pages.probes.contains_key("save-agent-request"));
     assert!(shows(&mut d, "Antigravity · Gemini Neon"));
     answered(
         &mut d,
@@ -388,8 +396,13 @@ fn agent_sessions_live_under_agents_with_their_own_drafts() {
     click(&mut d, "new-session-harness");
     d.frame(vec![]);
     click(&mut d, "new-session-search");
-    d.frame(vec![Input::Text("unknown model".into())]);
+    d.frame(vec![Input::Text("save file".into())]);
     assert!(shows(&mut d, "No matching models"));
+    assert!(!d
+        .app
+        .pages
+        .probes
+        .contains_key("new-session-search-offline"));
     d.key(Key::Escape, Modifiers::NONE);
     d.frame(vec![]);
     d.key(Key::Enter, Modifiers::COMMAND);
@@ -402,31 +415,16 @@ fn agent_sessions_live_under_agents_with_their_own_drafts() {
         "codex"
     );
     assert!(shows(&mut d, ph::SHIELD_WARNING));
-    save_request(&mut d, "Keep the drums dry");
+    d.app.agent.write("Keep the drums dry");
     click(&mut d, &format!("browser-session-{second}"));
     assert!(shows(&mut d, "Send"));
     assert!(shows(&mut d, ph::SHIELD_CHECK));
     click(&mut d, &format!("browser-session-{third}"));
     assert!(shows(&mut d, ph::SHIELD_WARNING));
+    assert_eq!(d.app.agent.draft(), ("Keep the drums dry", 0));
+    assert!(!d.app.agent.busy());
 
-    click(&mut d, "browser-new-session");
-    d.frame(vec![]);
-    click(&mut d, "new-session-harness");
-    d.frame(vec![]);
-    click(&mut d, "new-session-harness-offline");
-    d.frame(vec![]);
-    d.key(Key::Enter, Modifiers::COMMAND);
-    d.frame(vec![]);
-    assert!(d.app.dialog == Dialog::None);
-    assert!(d.app.range.is_none());
-    let offline = d.app.agent.shown().unwrap().id;
-    assert!(d.app.agent.shown().unwrap().provider.is_none());
-    assert!(shows(&mut d, "Offline session"));
-    assert!(!shows(&mut d, ph::SHIELD_WARNING));
-    assert!(!shows(&mut d, ph::SHIELD_CHECK));
-    assert!(d.app.pages.probes.contains_key("save-agent-request"));
-
-    for id in [offline, third, second] {
+    for id in [third, second] {
         right_click(&mut d, &format!("browser-session-{id}"));
         click(&mut d, &format!("browser-delete-session-{id}"));
     }
@@ -451,44 +449,21 @@ fn agent_sessions_live_under_agents_with_their_own_drafts() {
     assert_eq!(d.app.agent.draft(), ("", 0));
 }
 
-fn save_request(d: &mut Desktop, draft: &str) {
-    d.app.agent.write(draft);
-    click(d, "save-agent-request");
-    saved(d);
-    let request = d.workspace().with_file_name("request.json");
-    let data: Value = serde_json::from_slice(&std::fs::read(request).unwrap()).unwrap();
-    assert_eq!(data["request"], draft);
-    assert!(data.get("permission_mode").is_none());
-    assert!(data.get("full_access").is_none());
-    assert!(data.get("personal_config").is_none());
-    assert!(data.get("session").is_none());
-    assert!(!d.app.agent.busy());
-    assert_eq!(d.app.agent.draft(), (draft, 0));
-    philoop::harness::verify_request(&d.workspace(), &data).unwrap();
-}
-
 #[test]
-fn offline_sessions_save_requests_without_sending_or_granting_access() {
+fn a_draft_autosaves_without_sending_or_writing_a_handoff() {
     let mut d = super::untitled::launch();
-    d.app.agent.detected(sample_catalog());
-    click(&mut d, "browser-new-session");
-    d.frame(vec![]);
-    click(&mut d, "new-session-harness");
-    d.frame(vec![]);
-    click(&mut d, "new-session-search");
-    d.frame(vec![Input::Text("save file".into())]);
-    click(&mut d, "new-session-search-offline");
-    d.frame(vec![]);
-    if d.app
-        .ctx
-        .memory(|m| m.is_popup_open(Id::new("new-session-harness-popup")))
-    {
-        d.key(Key::Escape, Modifiers::NONE);
-    }
-    d.frame(vec![]);
-    click(&mut d, "new-session-create");
-    assert!(d.app.agent.shown().unwrap().provider.is_none());
-    save_request(&mut d, "Check the tempo");
+    d.app.create_session("Tempo".into(), None);
+    let draft = "Check the tempo";
+    d.app.agent.write(draft);
+    let archive = d.dir.path().join("Agent sessions/untitled.json");
+    d.wait(|_| archive.is_file());
+    assert!(!d.app.agent.busy());
+    assert!(!d.workspace().with_file_name("request.json").exists());
+    assert_eq!(d.app.agent.draft(), (draft, 0));
+    let restored = start(d.dir.path(), None);
+    assert_eq!(restored.app.agent.shown().unwrap().title(), "Tempo");
+    assert_eq!(restored.app.agent.draft(), (draft, 0));
+    assert!(!restored.app.agent.busy());
 }
 
 fn front(d: &mut Desktop, pane: crate::editor::Pane) {

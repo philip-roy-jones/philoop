@@ -644,17 +644,11 @@ impl Studio {
         let mut rows = self.agent.catalog.items.clone();
         rows.sort_by_key(|p| p.entry.is_none());
 
-        let selected_item = if self.agent.draft_session.offline {
-            None
-        } else {
-            self.agent
-                .draft_session
-                .provider
-                .as_deref()
-                .and_then(|id| rows.iter().find(|p| p.id == id))
+        let resolve = |id: Option<&str>| {
+            id.and_then(|id| rows.iter().find(|p| p.id == id))
                 .or_else(|| rows.first())
-                .cloned()
         };
+        let selected_item = resolve(self.agent.draft_session.provider.as_deref());
 
         let full_w = ui.available_width();
         ui.horizontal(|ui| {
@@ -688,8 +682,8 @@ impl Studio {
                 {
                     self.scan_harnesses();
                 }
-                if let Some(entry) = selected_item.as_ref().and_then(|i| i.entry.as_ref()) {
-                    let item_name = selected_item.as_ref().unwrap().name.clone();
+                if let Some(entry) = selected_item.and_then(|i| i.entry.as_ref()) {
+                    let item_name = selected_item.unwrap().name.clone();
                     let copy = ui
                         .add(
                             Button::new(RichText::new(ph::FILES).size(13.).color(QUIET))
@@ -705,7 +699,7 @@ impl Studio {
             });
         });
 
-        let selected_config = selected_item.as_ref().map(|item| {
+        let selected_config = selected_item.map(|item| {
             let custom_open = self
                 .agent
                 .custom_open
@@ -717,11 +711,11 @@ impl Studio {
         });
         let primary_label = match &selected_item {
             Some(item) => item.name.clone(),
-            None => "Save file only (offline)".into(),
+            None => "Choose harness".into(),
         };
         let popup_id = Id::new("new-session-harness-popup");
         let popup_open = ui.memory(|m| m.is_popup_open(popup_id));
-        let secondary_label = match (&selected_item, &selected_config) {
+        let secondary_label = match (selected_item, &selected_config) {
             (Some(item), _) if self.agent.installing.as_ref() == Some(&item.name) => {
                 Some("·  Installing…".into())
             }
@@ -767,8 +761,8 @@ impl Studio {
                 p,
                 pos2(btn_rect.left() + 18., btn_rect.center().y),
                 16.,
-                selected_item.as_ref().map(|i| i.id.as_str()),
-                selected_item.as_ref().is_some_and(|i| i.entry.is_none()),
+                selected_item.map(|i| i.id.as_str()),
+                selected_item.is_some_and(|i| i.entry.is_none()),
             );
             let name_galley = p.layout_no_wrap(primary_label, strong(14.), WHITE);
             let name_x = btn_rect.left() + 34.;
@@ -809,7 +803,7 @@ impl Studio {
             ui.memory_mut(|m| m.toggle_popup(popup_id));
         }
 
-        let mut picked_harness: Option<Option<String>> = None;
+        let mut picked_harness = None;
         let mut picked_model: Option<(String, String)> = None;
         let mut picked_effort: Option<(String, String)> = None;
         let mut open_custom_for: Option<String> = None;
@@ -902,7 +896,6 @@ impl Studio {
                                     }
                                 }
                             }
-                            let offline_hit = "save file only offline".contains(&query);
                             ScrollArea::vertical()
                                 .id_salt("new-session-search-results")
                                 .auto_shrink([false, false])
@@ -910,7 +903,7 @@ impl Studio {
                                 .show(ui, |ui| {
                                     ui.vertical(|ui| {
                                         ui.spacing_mut().item_spacing.y = 2.;
-                                        if matches.is_empty() && !offline_hit {
+                                        if matches.is_empty() {
                                             ui.add_space(6.);
                                             ui.label(
                                                 RichText::new("No matching models")
@@ -921,7 +914,6 @@ impl Studio {
                                         }
                                         for (item, opt) in matches {
                                             let is_cur = selected_item
-                                                .as_ref()
                                                 .is_some_and(|s| s.id == item.id)
                                                 && selected_config.as_ref().is_some_and(
                                                     |(custom, cfg, _)| {
@@ -983,44 +975,9 @@ impl Studio {
                                                 );
                                             }
                                             if resp.clicked() {
-                                                picked_harness = Some(Some(item.id.clone()));
+                                                picked_harness = Some(item.id.clone());
                                                 picked_model =
                                                     Some((item.id.clone(), opt.id.clone()));
-                                                clear_search = true;
-                                            }
-                                        }
-                                        if offline_hit {
-                                            let is_cur = selected_item.is_none();
-                                            let (r, resp) = ui.allocate_exact_size(
-                                                vec2(inner_w, 28.),
-                                                Sense::click(),
-                                            );
-                                            let resp =
-                                                resp.on_hover_cursor(CursorIcon::PointingHand);
-                                            self.pages
-                                                .probe("new-session-search-offline", r.center());
-                                            let p = ui.painter();
-                                            if is_cur {
-                                                p.block(r, 5, blend(PANEL, ACCENT, 0.24));
-                                            } else if resp.hovered() {
-                                                p.block(r, 5, rgb(0x2b2d33));
-                                            }
-                                            brand::paint(
-                                                p,
-                                                pos2(r.left() + 15., r.center().y),
-                                                15.,
-                                                None,
-                                                false,
-                                            );
-                                            p.label(
-                                                pos2(r.left() + 30., r.center().y),
-                                                Align2::LEFT_CENTER,
-                                                "Save file only (offline)",
-                                                13.,
-                                                WHITE,
-                                            );
-                                            if resp.clicked() {
-                                                picked_harness = Some(None);
                                                 clear_search = true;
                                             }
                                         }
@@ -1042,14 +999,12 @@ impl Studio {
                         ui.set_width(rail_w);
                         ui.spacing_mut().item_spacing.y = 4.;
                         for item in &rows {
-                            let selected = selected_item.as_ref().is_some_and(|s| s.id == item.id);
+                            let selected = selected_item.is_some_and(|s| s.id == item.id);
                             let (r, resp) =
                                 ui.allocate_exact_size(vec2(rail_w, 34.), Sense::click());
                             let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-                            self.pages.probe(
-                                &format!("new-session-harness-{}", item.id),
-                                r.center(),
-                            );
+                            self.pages
+                                .probe(&format!("new-session-harness-{}", item.id), r.center());
                             let p = ui.painter();
                             if selected {
                                 p.block(r, 6, blend(PANEL, ACCENT, 0.24));
@@ -1066,35 +1021,8 @@ impl Studio {
                                 format!("{} (Not installed)", item.name)
                             };
                             if resp.on_hover_text(tip).clicked() {
-                                picked_harness = Some(Some(item.id.clone()));
+                                picked_harness = Some(item.id.clone());
                             }
-                        }
-                        if !rows.is_empty() {
-                            let (sep, _) =
-                                ui.allocate_exact_size(vec2(rail_w, 6.), Sense::hover());
-                            ui.painter().rule(
-                                pos2(sep.left() + 6., sep.center().y),
-                                pos2(sep.right() - 6., sep.center().y),
-                                LINE,
-                            );
-                        }
-                        let off_sel = selected_item.is_none();
-                        let (r, resp) = ui.allocate_exact_size(vec2(rail_w, 34.), Sense::click());
-                        let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-                        self.pages.probe("new-session-harness-offline", r.center());
-                        let p = ui.painter();
-                        if off_sel {
-                            p.block(r, 6, blend(PANEL, ACCENT, 0.24));
-                            p.outline(r, 6, blend(PANEL, ACCENT, 0.55));
-                        } else if resp.hovered() {
-                            p.block(r, 6, LINE);
-                        }
-                        brand::paint(p, r.center(), 16., None, false);
-                        if resp
-                            .on_hover_text("Save file only (offline)")
-                            .clicked()
-                        {
-                            picked_harness = Some(None);
                         }
                     });
 
@@ -1110,7 +1038,7 @@ impl Studio {
                                 ui.set_max_width(inner_w);
                                 ui.set_min_height(body_h);
                                 if let (Some(item), Some((custom_open, configured, _))) =
-                                    (&selected_item, &selected_config)
+                                    (selected_item, &selected_config)
                                 {
                                     let chosen_id = configured.model.as_str();
                                     ScrollArea::vertical()
@@ -1241,7 +1169,9 @@ impl Studio {
                                                         Some((item.id.clone(), draft.clone()));
                                                 }
                                                 if !draft.trim().is_empty()
-                                                    && !authoring_bridge::valid_model_id(draft.trim())
+                                                    && !authoring_bridge::valid_model_id(
+                                                        draft.trim(),
+                                                    )
                                                 {
                                                     ui.label(
                                                         RichText::new("Invalid model ID")
@@ -1254,18 +1184,9 @@ impl Studio {
                                 } else {
                                     ui.add_space(4.);
                                     ui.label(
-                                        RichText::new("Save file only (offline)")
-                                            .size(13.5)
-                                            .strong()
-                                            .color(WHITE),
-                                    );
-                                    ui.add_space(4.);
-                                    ui.label(
-                                        RichText::new(
-                                            "Write requests and record audio notes, then save a handoff file without running a local harness.",
-                                        )
-                                        .size(12.)
-                                        .color(QUIET),
+                                        RichText::new("Choose a harness to see its models.")
+                                            .size(12.)
+                                            .color(QUIET),
                                     );
                                 }
                             });
@@ -1285,7 +1206,7 @@ impl Studio {
                                 ui.label(RichText::new("Effort").size(12.).color(QUIET));
                                 ui.add_space(2.);
                                 if let (Some(item), Some((_, configured, _))) =
-                                    (&selected_item, &selected_config)
+                                    (selected_item, &selected_config)
                                 {
                                     let efforts = configured.available_efforts();
                                     if efforts.is_empty() {
@@ -1306,9 +1227,8 @@ impl Studio {
                                                         vec2(row_w, 28.),
                                                         Sense::click(),
                                                     );
-                                                    let resp = resp.on_hover_cursor(
-                                                        CursorIcon::PointingHand,
-                                                    );
+                                                    let resp = resp
+                                                        .on_hover_cursor(CursorIcon::PointingHand);
                                                     let key = if level.is_empty() {
                                                         "default"
                                                     } else {
@@ -1320,11 +1240,7 @@ impl Studio {
                                                     );
                                                     let p = ui.painter();
                                                     if on {
-                                                        p.block(
-                                                            r,
-                                                            5,
-                                                            blend(PANEL, ACCENT, 0.24),
-                                                        );
+                                                        p.block(r, 5, blend(PANEL, ACCENT, 0.24));
                                                     } else if resp.hovered() {
                                                         p.block(r, 5, rgb(0x2b2d33));
                                                     }
@@ -1345,10 +1261,8 @@ impl Studio {
                                                         );
                                                     }
                                                     if resp.clicked() {
-                                                        picked_effort = Some((
-                                                            item.id.clone(),
-                                                            level.clone(),
-                                                        ));
+                                                        picked_effort =
+                                                            Some((item.id.clone(), level.clone()));
                                                     }
                                                 }
                                             });
@@ -1366,16 +1280,8 @@ impl Studio {
         if clear_search {
             self.agent.draft_session.search.clear();
         }
-        if let Some(choice) = picked_harness {
-            match choice {
-                Some(id) => {
-                    self.agent.draft_session.offline = false;
-                    self.agent.draft_session.provider = Some(id);
-                }
-                None => {
-                    self.agent.draft_session.offline = true;
-                }
-            }
+        if let Some(id) = picked_harness {
+            self.agent.draft_session.provider = Some(id);
         }
         if let Some((provider_id, model_id)) = picked_model {
             self.agent.set_draft_model(&provider_id, &model_id);
@@ -1387,21 +1293,8 @@ impl Studio {
             self.agent.set_draft_custom_model(&provider_id, draft);
         }
 
-        let active_item = if self.agent.draft_session.offline {
-            None
-        } else {
-            self.agent
-                .draft_session
-                .provider
-                .as_deref()
-                .and_then(|id| rows.iter().find(|p| p.id == id))
-                .or_else(|| rows.first())
-                .cloned()
-        };
-        let mut ready_provider: Option<Provider> = None;
-        let mut can_create = false;
-        let showing_harness = active_item.is_some();
-        if let Some(item) = active_item {
+        let mut ready_provider = None;
+        if let Some(item) = resolve(self.agent.draft_session.provider.as_deref()) {
             let installed = item.entry.is_some();
             let pending = self.agent.installing.as_ref() == Some(&item.name);
             if !installed {
@@ -1441,14 +1334,12 @@ impl Studio {
                     return false;
                 }
             }
-            let (configured, model_valid) = self.agent.configured(&item);
+            let (configured, model_valid) = self.agent.configured(item);
             if installed && model_valid {
                 ready_provider = Some(configured);
-                can_create = true;
             }
-        } else {
-            can_create = true;
         }
+        let can_create = ready_provider.is_some();
 
         ui.add_space(4.);
         ui.horizontal(|ui| {
@@ -1474,11 +1365,7 @@ impl Studio {
         }
 
         ui.add_space(2.);
-        let note = if showing_harness {
-            "Detection checks local files only. Each message you send runs the harness in the song folder and can share the mix and audio notes with its provider."
-        } else {
-            "File-only sessions let you write requests and record audio notes, then save a handoff file without running a local harness."
-        };
+        let note = "Detection checks local files only. Each message you send runs the harness in the song folder and can share the mix and audio notes with its provider.";
         ui.label(RichText::new(note).size(12.).color(QUIET));
 
         ui.add_space(4.);
@@ -1523,14 +1410,12 @@ impl Studio {
             self.agent.draft_session.installing = false;
             return false;
         }
-        if create {
+        if let Some(provider) = ready_provider.filter(|_| create) {
             ui.memory_mut(|m| m.close_popup());
             let name = std::mem::take(&mut self.agent.draft_session.name);
             self.agent.draft_session.installing = false;
-            if let Some(provider) = &ready_provider {
-                self.agent.selected = Some(provider.clone());
-            }
-            self.create_session(name, ready_provider);
+            self.agent.selected = Some(provider.clone());
+            self.create_session(name, Some(provider));
             return false;
         }
         true

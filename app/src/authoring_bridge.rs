@@ -479,7 +479,6 @@ impl Bridge {
                 | "refresh"
                 | "save_plugin"
                 | "export"
-                | "handoff"
                 | "review"
                 | "run_harness"
                 | "answer_harness"

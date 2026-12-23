@@ -163,7 +163,7 @@ impl Session {
                 .to_owned(),
             None => match &self.provider {
                 Some(p) => format!("{} · {}", p.name, p.model_name),
-                None => "Offline session".into(),
+                None => "Untitled session".into(),
             },
         }
     }
@@ -751,7 +751,7 @@ mod tests {
         assert_eq!(agent.sessions().len(), 2);
         assert_eq!(agent.sessions()[0].id, first_session);
         assert_eq!(agent.sessions()[0].title(), "Make the bass rounder");
-        assert_eq!(agent.shown().unwrap().title(), "Offline session");
+        assert_eq!(agent.shown().unwrap().title(), "Untitled session");
     }
 
     #[test]

@@ -184,7 +184,6 @@ impl Session {
 
 #[derive(Default)]
 pub(crate) struct NewSession {
-    pub(crate) offline: bool,
     pub(crate) provider: Option<String>,
     pub(crate) name: String,
     pub(crate) search: String,
@@ -503,7 +502,7 @@ impl Agent {
 }
 
 impl Studio {
-    fn request(&mut self, s: &Song, scope: &Scope, offline: bool) {
+    fn request(&mut self, s: &Song, scope: &Scope) {
         if self.agent.recording() {
             self.dialog = Dialog::Error("Stop recording the audio note first.".into());
             return;
@@ -515,28 +514,7 @@ impl Studio {
             self.dialog = Dialog::Error("Write a request or record an audio note first.".into());
             return;
         }
-        if offline {
-            #[cfg(test)]
-            let path = s.workspace.with_file_name("request.json");
-            #[cfg(not(test))]
-            let Some(path) = ({
-                let mut dialog = match self.saved_path.as_deref().and_then(Path::parent) {
-                    Some(dir) => FileDialog::new().set_directory(dir),
-                    None => FileDialog::new(),
-                };
-                dialog = dialog
-                    .set_file_name("Idea.philoop.json")
-                    .set_title("Save request")
-                    .add_filter("JSON", &["json"]);
-                dialog.save_file()
-            }) else {
-                return;
-            };
-            let mut cmd = self.agent.compose(scope);
-            cmd["op"] = json!("handoff");
-            cmd["path"] = json!(path);
-            self.send(cmd);
-        } else if let Some(cmd) = self.agent.review_request(scope) {
+        if let Some(cmd) = self.agent.review_request(scope) {
             if shown.busy() {
                 return;
             }
@@ -912,19 +890,14 @@ impl Studio {
             let shown = self.agent.shown();
             let sending = shown.is_some_and(|s| s.sending);
             let label = if sending { "Sending…" } else { "Send" };
-            let save = pos2(action.left() + 18., action.center().y);
-            self.pages.probe("save-agent-request", save);
             let mut send = action;
-            send.min.x += 42.;
             if shown.is_some_and(|s| s.provider.is_some()) {
                 let shield = rect(send.left(), bottom, 36., 36.);
                 self.access_menu(ui, shield);
                 send.min.x += 42.;
             }
-            if tool(ui, save, ph::FILE_TEXT, "Save request to file", false) {
-                self.request(s, &scope, true);
-            } else if button(ui, send, ph::PAPER_PLANE_RIGHT, label, false) || send_key {
-                self.request(s, &scope, false);
+            if button(ui, send, ph::PAPER_PLANE_RIGHT, label, false) || send_key {
+                self.request(s, &scope);
             }
         }
     }

@@ -208,7 +208,9 @@ fn send_audio_only(d: &mut Desktop, expected: &[&Note]) {
     let before = philoop::snapshot(&ws, None).unwrap();
     choose_missing_harness(d);
     assert_eq!(d.app.agent.draft(), ("", 0));
-    let at = text_at(d, "Send");
+    assert!(!shows(&d.frame_output(vec![], false), "Save file"));
+    assert!(!d.app.pages.probes.contains_key("save-agent-request"));
+    let at = text_at(d, "Send") - vec2(60., 0.);
     d.motion(at);
     d.button(at, true);
     d.button(at, false);
@@ -226,32 +228,10 @@ fn send_audio_only(d: &mut Desktop, expected: &[&Note]) {
             expected[i].wav().unwrap()
         );
     }
-    assert_eq!(
-        philoop::snapshot(&ws, None).unwrap()["digest"],
-        before["digest"]
-    );
-    let root = ws.parent().unwrap();
-    let path = root.join("request.json");
-    click(d, "save-agent-request");
-    saved(d);
-    let request: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    assert_eq!(request["request"], "");
-    assert_eq!(
-        request["audio_notes"].as_array().unwrap().len(),
-        expected.len()
-    );
-    for (i, note) in expected.iter().enumerate() {
-        let name = format!("request.note-{}.wav", i + 1);
-        let bytes = std::fs::read(root.join(&name)).unwrap();
-        assert_eq!(bytes, note.wav().unwrap());
-        assert_eq!(
-            request["audio_notes"][i],
-            json!({"file":name,"sha256":philoop::hash(&root.join(&name)).unwrap(),
-                "seconds":(note.samples.len() as u64 * 1000 / 48000) as f64 / 1000.})
-        );
-    }
-    philoop::harness::verify_request(&ws, &request).unwrap();
+    assert!(!ws.with_file_name("request.json").exists());
+    assert!(!ws.with_file_name("request.note-1.wav").exists());
     let song = philoop::snapshot(&ws, None).unwrap();
+    assert_eq!(song["digest"], before["digest"]);
     assert!(song["files"]
         .as_object()
         .unwrap()
