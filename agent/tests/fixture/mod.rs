@@ -5,7 +5,7 @@ use philoop_music::playlist::{
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, f64::consts::TAU, fs, path::Path};
+use std::{collections::BTreeMap, f64::consts::TAU, fs, path::Path, sync::LazyLock};
 
 pub const RATE: u32 = 48_000;
 pub const BPM: u64 = 120;
@@ -80,13 +80,35 @@ pub fn wav(samples: &[[f32; 2]]) -> Result<Vec<u8>> {
     Ok(bytes.into_inner())
 }
 
-pub fn write_sound(path: &Path, name: &str) -> Result<u64> {
-    let (_, samples) = sounds()
+struct Recording {
+    name: &'static str,
+    frames: u64,
+    bytes: Vec<u8>,
+    sha: String,
+}
+
+static RECORDINGS: LazyLock<Vec<Recording>> = LazyLock::new(|| {
+    sounds()
         .into_iter()
-        .find(|(sound, _)| *sound == name)
+        .map(|(name, samples)| {
+            let bytes = wav(&samples).expect("encode fixture WAV");
+            Recording {
+                name,
+                frames: samples.len() as u64,
+                sha: format!("{:x}", Sha256::digest(&bytes)),
+                bytes,
+            }
+        })
+        .collect()
+});
+
+pub fn write_sound(path: &Path, name: &str) -> Result<u64> {
+    let sound = RECORDINGS
+        .iter()
+        .find(|sound| sound.name == name)
         .ok_or_else(|| anyhow::anyhow!("No sound named {name}"))?;
-    fs::write(path, wav(&samples)?)?;
-    Ok(samples.len() as u64)
+    fs::write(path, &sound.bytes)?;
+    Ok(sound.frames)
 }
 
 pub fn fader(gain: f64) -> f64 {
@@ -123,11 +145,11 @@ pub fn score(root: &Path, media: &str) -> Result<(Value, Value)> {
         "regions":{},"instruments":{},"effects":{},"notes":{}});
     let mut files = json!({});
     let mut list = Playlist::default();
-    for (i, (name, samples)) in sounds().into_iter().enumerate() {
+    for (i, sound) in RECORDINGS.iter().enumerate() {
+        let name = sound.name;
         let file = format!("{name}.wav");
-        let bytes = wav(&samples)?;
-        fs::write(dir.join(&file), &bytes)?;
-        files[format!("{media}/{file}")] = json!(format!("{:x}", Sha256::digest(&bytes)));
+        fs::write(dir.join(&file), &sound.bytes)?;
+        files[format!("{media}/{file}")] = json!(sound.sha);
         let id = name.to_lowercase();
         score["takes"][name] = json!(format!("{media}/{file}"));
         let (gain, pan) = match name {
@@ -145,7 +167,7 @@ pub fn score(root: &Path, media: &str) -> Result<(Value, Value)> {
             id.clone(),
             Sampler {
                 take: Some(name.into()),
-                frames: samples.len() as u64,
+                frames: sound.frames,
                 ..Sampler::empty()
             },
         );

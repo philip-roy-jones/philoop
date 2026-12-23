@@ -23,6 +23,11 @@ jobs:
           # The proposed merge and both parents include the base used by xtask.
           fetch-depth: 2
           persist-credentials: false
+      - name: Restore file-only dependencies for the audio comparisons
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: native-packages
+          save-if: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: native-workspace
