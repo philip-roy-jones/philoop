@@ -88,6 +88,7 @@ pub struct Update {
     pub confirmed: Vec<String>,
     pub drafts: Value,
     pub levels: Option<philoop_music::Levels>,
+    pub feedback: philoop_music::PluginFeedback,
 }
 
 impl Control {
@@ -307,6 +308,7 @@ impl Worker {
             let active = self.route.is_some();
             if active {
                 update.levels = Some(self.session.levels());
+                update.feedback = self.session.plugin_feedback();
             }
             let pending = update.status["pending"] != 0;
             if !emit(update) {

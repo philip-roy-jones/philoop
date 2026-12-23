@@ -3,52 +3,103 @@ use anyhow::{bail, ensure, Context, Result};
 use philoop_engine::{
     pact::{
         self,
-        spec::{FaceplateSpec, PluginBundle, PluginCategory, ThemeSpec},
+        spec::{
+            AgentView, PluginBundle, PluginCategory, WebEditor, MAX_EDITOR_BYTES, MAX_EDITOR_FILES,
+            MAX_EDITOR_PATH,
+        },
     },
-    plugin_ui::{auto_view, manifest_from_plugin, FocusedView},
+    plugin_ui::manifest_from_plugin,
 };
 use serde_json::{json, Value};
 use std::{
+    collections::BTreeMap,
+    fs,
     io::{Read, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
-fn attach_presentation(
-    bundle: &mut PluginBundle,
-    raw_ui: Option<&Value>,
-    raw_theme: Option<&Value>,
-) -> Result<()> {
-    if let Some(raw) = raw_theme.filter(|v| !v.is_null()) {
-        let mut theme: ThemeSpec =
-            serde_json::from_value(raw.clone()).context("Invalid PACT theme (pact_theme)")?;
-        let defaults = ThemeSpec::default();
-        if theme.id == defaults.id {
-            theme.id = format!("{}.theme", bundle.manifest.id);
-        }
-        if theme.name == defaults.name {
-            theme.name = bundle.manifest.name.clone();
-        }
-        theme
-            .validate()
-            .map_err(|e| anyhow::anyhow!("Invalid PACT theme (pact_theme): {e}"))?;
-        bundle.theme = theme;
+fn editor_metadata(path: &Path) -> Result<fs::Metadata> {
+    let meta = fs::symlink_metadata(path)?;
+    ensure!(!meta.is_symlink(), "Links are not allowed in a PACT editor");
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // EXTERNAL: Windows directory junctions are reparse points, but need not be symlinks.
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        ensure!(
+            meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+            "Reparse points are not allowed in a PACT editor"
+        );
     }
-    if let Some(raw) = raw_ui.filter(|v| !v.is_null()) {
-        let fp: FaceplateSpec =
-            serde_json::from_value(raw.clone()).context("Invalid PACT faceplate (pact_ui)")?;
-        fp.validate(&bundle.manifest)
-            .map_err(|e| anyhow::anyhow!("Invalid PACT faceplate: {e}"))?;
-        fp.merge_control_skins(&mut bundle.theme);
-        bundle.ui = Some(fp);
-    }
-    bundle
-        .theme
-        .validate()
-        .map_err(|e| anyhow::anyhow!("Invalid bundle theme: {e}"))?;
-    Ok(())
+    Ok(meta)
 }
 
-pub(crate) const PACK_FIELDS: &[&str] = &["wasm_file", "out", "pact_ui", "pact_theme"];
+fn pack_editor(root: &Path) -> Result<WebEditor> {
+    ensure!(
+        root.is_absolute() && !root.components().any(|c| c == Component::ParentDir),
+        "Expected an absolute editor_dir path without '..'"
+    );
+    ensure!(
+        editor_metadata(root)?.is_dir(),
+        "Expected editor_dir to be a directory"
+    );
+    let root = root.canonicalize()?;
+    let mut dirs = vec![(root.clone(), String::new())];
+    let mut files = BTreeMap::new();
+    let mut remaining = MAX_EDITOR_BYTES;
+    let mut directory_count = 0;
+    while let Some((dir, prefix)) = dirs.pop() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_str().context("Expected a UTF-8 editor filename")?;
+            let key = format!("{prefix}{name}");
+            ensure!(key.len() <= MAX_EDITOR_PATH, "Editor path is too long");
+            let path = entry.path();
+            let meta = editor_metadata(&path)?;
+            ensure!(
+                path.canonicalize()?.starts_with(&root),
+                "Editor path escapes editor_dir"
+            );
+            if meta.is_dir() {
+                directory_count += 1;
+                ensure!(
+                    directory_count <= MAX_EDITOR_FILES,
+                    "Too many editor directories"
+                );
+                dirs.push((path, format!("{key}/")));
+                continue;
+            }
+            ensure!(meta.is_file(), "Expected regular editor file {key}");
+            ensure!(files.len() < MAX_EDITOR_FILES, "Too many editor files");
+            ensure!(
+                meta.len() <= remaining as u64,
+                "Editor exceeds {MAX_EDITOR_BYTES} bytes"
+            );
+            let mut bytes = Vec::new();
+            fs::File::open(path)?
+                .take(remaining as u64 + 1)
+                .read_to_end(&mut bytes)?;
+            remaining = remaining
+                .checked_sub(bytes.len())
+                .context("Editor exceeds size limit")?;
+            files.insert(key, bytes);
+        }
+    }
+    WebEditor::from_files(files).map_err(anyhow::Error::msg)
+}
+
+pub(crate) const PACK_FIELDS: &[&str] = &["wasm_file", "out", "editor_dir"];
+
+fn bundle_bytes(bundle: &PluginBundle) -> Result<Vec<u8>> {
+    let bytes = serde_json::to_vec(bundle)?;
+    ensure!(
+        bytes.len() <= pact::MAX_BUNDLE_BYTES,
+        "PACT bundle exceeds {} byte limit",
+        pact::MAX_BUNDLE_BYTES
+    );
+    Ok(bytes)
+}
 
 /// Package a precompiled core using its own ABI-validated manifest.
 pub fn pack_op(cmd: &Value) -> Result<Value> {
@@ -85,14 +136,13 @@ pub fn pack_op(cmd: &Value) -> Result<Value> {
     let inst = core.instantiate(48_000.0, 128, None, None)?;
     let mut bundle =
         PluginBundle::from_wasm(inst.manifest().clone(), &wasm).map_err(anyhow::Error::msg)?;
-    attach_presentation(&mut bundle, cmd.get("pact_ui"), cmd.get("pact_theme"))?;
+    if cmd.get("editor_dir").is_some() {
+        bundle.editor = Some(
+            pack_editor(Path::new(field(cmd, "editor_dir")?)).context("Invalid PACT editor_dir")?,
+        );
+    }
 
-    let bytes = serde_json::to_vec(&bundle)?;
-    ensure!(
-        bytes.len() <= pact::MAX_BUNDLE_BYTES,
-        "PACT bundle exceeds {} byte limit",
-        pact::MAX_BUNDLE_BYTES
-    );
+    let bytes = bundle_bytes(&bundle)?;
     if let Some(dest) = out {
         crate::fresh(dest, &bytes)
             .with_context(|| format!("Could not create a new bundle at {}", dest.display()))?;
@@ -101,8 +151,7 @@ pub fn pack_op(cmd: &Value) -> Result<Value> {
         "ok": true,
         "path": out,
         "manifest": bundle.manifest,
-        "theme": bundle.theme,
-        "has_monolithic_ui": bundle.ui.is_some(),
+        "has_editor": bundle.editor.is_some(),
         "wasm_bytes": wasm.len(),
         "wasm_sha256": bundle.wasm_sha256,
         "bundle": bundle,
@@ -122,15 +171,12 @@ pub fn stage_bundle(
     files: &Value,
     folders: &[&Path],
     file: &Path,
-    pact_ui: Option<&Value>,
-    pact_theme: Option<&Value>,
 ) -> Result<StagedBundle> {
-    let mut bundle = pact::load_bundle(file)?;
-    attach_presentation(&mut bundle, pact_ui, pact_theme)?;
+    let bundle = pact::load_bundle(file)?;
 
     pact::shared_engine()?.compile_bundle(&bundle)?;
 
-    let bytes = serde_json::to_vec(&bundle)?;
+    let bytes = bundle_bytes(&bundle)?;
     let mut temp = song_file(root)?;
     temp.write_all(&bytes)?;
     temp.as_file().sync_all()?;
@@ -201,8 +247,11 @@ pub fn node_spec(
 }
 
 fn resolve_target<'a>(score: &'a Value, cmd: &Value) -> Result<(&'static str, String, &'a Value)> {
-    let track = cmd.get("track").and_then(Value::as_str);
-    let effect = cmd.get("effect").and_then(Value::as_str);
+    let track = cmd.get("track").map(|_| field(cmd, "track")).transpose()?;
+    let effect = cmd
+        .get("effect")
+        .map(|_| field(cmd, "effect"))
+        .transpose()?;
     match (track, effect) {
         (Some(id), None) => {
             let spec = score["instruments"]
@@ -242,14 +291,10 @@ pub fn inspect_op(root: Option<&Path>, view: Option<&Value>, cmd: &Value) -> Res
         let index = cmd.get("index").and_then(Value::as_u64).unwrap_or(0) as u32;
         let desc = philoop_engine::plugin::catalog::inspect_isolated(Path::new(raw_path), index)?;
         let manifest = manifest_from_plugin(&desc);
-        let auto_view = auto_view(&manifest);
         return Ok(json!({
             "format": desc.format.as_str(),
             "redistributable": false,
             "manifest": manifest,
-            "active_view": Value::Null,
-            "stock_ui": true,
-            "auto_view": auto_view,
             "native": desc.to_probe_json(),
         }));
     }
@@ -259,22 +304,37 @@ pub fn inspect_op(root: Option<&Path>, view: Option<&Value>, cmd: &Value) -> Res
     let (collection, id, spec) = resolve_target(&view["score"], cmd)?;
     let bundle = load_verified_bundle(root, view, spec)?;
     let mut report = pact::inspect_bundle(&bundle, spec.get("state"), spec.get("params"))?;
-    let active_view = FocusedView::from_saved(spec, &bundle.manifest, &bundle.theme);
-    let ui_mode = if active_view.is_some() {
-        "focused"
-    } else if bundle.ui.is_some() {
-        "monolithic"
-    } else {
-        "stock"
-    };
     report["collection"] = json!(collection);
     report["id"] = json!(id);
-    report["has_monolithic_ui"] = json!(bundle.ui.is_some());
-    report["ui_mode"] = json!(ui_mode);
-    report["active_view"] = serde_json::to_value(active_view)?;
-    report["stock_ui"] = json!(ui_mode == "stock");
-    report["auto_view"] = serde_json::to_value(auto_view(&bundle.manifest))?;
+    report["active_view"] = json!(spec
+        .get("view")
+        .and_then(|raw| agent_view(&bundle, raw).ok()));
     Ok(report)
+}
+
+fn agent_view(bundle: &PluginBundle, raw: &Value) -> Result<AgentView> {
+    ensure!(bundle.editor.is_some(), "This plugin has no editor.");
+    AgentView::parse(raw, &bundle.manifest)
+        .map_err(anyhow::Error::msg)
+        .context("Invalid agent view")
+}
+
+/// Change only this instrument or effect instance's presentation.
+pub fn view_edits(root: &Path, view: &Value, cmd: &Value) -> Result<Vec<Value>> {
+    let (collection, id, spec) = resolve_target(&view["score"], cmd)?;
+    let bundle = load_verified_bundle(root, view, spec)?;
+    let mut edit = json!({"path":[collection, id, "view"]});
+    match (cmd.get("view"), cmd.get("clear")) {
+        (Some(raw), None) => edit["value"] = json!(agent_view(&bundle, raw)?),
+        (None, Some(Value::Bool(true))) => {
+            ensure!(bundle.editor.is_some(), "This plugin has no editor.");
+        }
+        _ => bail!("Specify either view or clear:true"),
+    }
+    if spec.get("view") == edit.get("value") {
+        return Ok(vec![]);
+    }
+    Ok(vec![edit])
 }
 
 /// Plan atomic score edits for `plugin_set` (validated parameter & state updates).
@@ -334,27 +394,6 @@ pub fn tool_edits(root: &Path, view: &Value, cmd: &Value) -> Result<(Value, Valu
     Ok((reply, next_state, edits))
 }
 
-/// Pin or dismiss a focused view without changing the plugin bundle.
-pub fn view_edits(root: &Path, view: &Value, cmd: &Value) -> Result<Vec<Value>> {
-    let (collection, id, spec) = resolve_target(&view["score"], cmd)?;
-    let bundle = load_verified_bundle(root, view, spec)?;
-    if cmd["clear"] == true {
-        if spec.get("view").is_some() {
-            return Ok(vec![json!({"path": [collection, id, "view"]})]);
-        }
-        return Ok(vec![]);
-    }
-    if let Some(raw_view) = cmd.get("view") {
-        let parsed = FocusedView::parse(raw_view.clone(), Some(&bundle.theme))
-            .context("Invalid focused view")?;
-        parsed.validate(&bundle.manifest)?;
-        return Ok(vec![
-            json!({"path": [collection, id, "view"], "value": parsed}),
-        ]);
-    }
-    bail!("Specify clear: true or view with id, title and body")
-}
-
 pub fn ensure_instrument(bundle: &PluginBundle) -> Result<()> {
     ensure!(
         bundle.manifest.category == PluginCategory::Instrument,
@@ -402,22 +441,10 @@ pub fn save_op(root: &Path, view: &Value, cmd: &Value, songs: &[&Path]) -> Resul
     let (collection, id, spec) = resolve_target(&view["score"], cmd)?;
     let mut bundle = load_verified_bundle(root, view, spec)?;
 
-    let old_name = bundle.manifest.name.clone();
     if let Some(raw_name) = cmd.get("name").and_then(Value::as_str) {
         let trimmed = raw_name.trim();
         ensure!(!trimmed.is_empty(), "Plugin name cannot be empty");
         bundle.manifest.name = trimmed.to_owned();
-        if let Some(hdr) = bundle.ui.as_mut().and_then(|ui| ui.header.as_mut()) {
-            if hdr.title.eq_ignore_ascii_case(&old_name) {
-                let all_upper = hdr.title.chars().any(|c| c.is_ascii_alphabetic())
-                    && hdr.title.chars().all(|c| !c.is_ascii_lowercase());
-                hdr.title = if all_upper {
-                    trimmed.to_uppercase()
-                } else {
-                    trimmed.to_owned()
-                };
-            }
-        }
     }
 
     let bake_state = cmd
@@ -500,9 +527,10 @@ pub fn save_op(root: &Path, view: &Value, cmd: &Value, songs: &[&Path]) -> Resul
             }
         }
     }
+    let bytes = bundle_bytes(&bundle)?;
     std::fs::create_dir_all(parent)?;
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    tmp.write_all(&serde_json::to_vec(&bundle)?)?;
+    tmp.write_all(&bytes)?;
     tmp.as_file().sync_all()?;
     let mut candidate = dest.clone();
     let mut number = 1u64;

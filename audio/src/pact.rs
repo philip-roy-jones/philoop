@@ -15,6 +15,8 @@ use serde_json::{json, Value};
 use std::{collections::BTreeMap, fs, path::Path, sync::OnceLock};
 
 pub use pact_spec as spec;
+mod feedback;
+pub use feedback::EditorFeedback;
 
 /// Maximum serialized size also used for desktop library discovery.
 pub const MAX_BUNDLE_BYTES: usize = 32 * 1024 * 1024;
@@ -175,7 +177,7 @@ pub fn inspect_bundle(
         "redistributable": bundle.redistributable,
         "wasm_sha256": bundle.wasm_sha256,
         "manifest": &bundle.manifest,
-        "theme": &bundle.theme,
+        "has_editor": bundle.editor.is_some(),
         "params": Value::Object(param_values),
         "state": current_state,
         "has_source": bundle.source.is_some(),
@@ -645,6 +647,7 @@ fn with_event_frame(ev: Event, frame: u32) -> Event {
 /// Real-time safe stereo PACT effect plugged directly into `session::Session`.
 pub struct PactEffect {
     inst: PactInstance,
+    feedback: Option<feedback::Publisher>,
     #[cfg(test)]
     process_calls: usize,
     steps: Vec<TimelineEvent>,
@@ -659,6 +662,10 @@ pub struct PactEffect {
 }
 
 impl PactEffect {
+    pub fn connect_editor(&mut self) -> EditorFeedback {
+        feedback::connect(self.inst.manifest(), &mut self.feedback)
+    }
+
     pub fn with_automation(mut self, automation: &Value) -> Result<Self> {
         self.steps = step_events(self.inst.manifest(), automation)?;
         ensure!(
@@ -693,6 +700,7 @@ impl PactEffect {
         let (control_names, control_ids) = param_table(inst.manifest());
         Ok(Self {
             inst,
+            feedback: None,
             #[cfg(test)]
             process_calls: 0,
             bypassed,
@@ -735,6 +743,9 @@ impl PactEffect {
         if self.bypassed || self.inst.fault().is_some() {
             return;
         }
+        if let Some(port) = &mut self.feedback {
+            port.apply(&mut self.inst);
+        }
         let mut in_l = [0.; MIX_FRAMES];
         let mut in_r = [0.; MIX_FRAMES];
         let mut out_l = [0.; MIX_FRAMES];
@@ -774,6 +785,9 @@ impl PactEffect {
                 &self.pending,
                 &transport,
             );
+            if let (Ok(()), Some(port)) = (&result, &mut self.feedback) {
+                port.publish(&mut self.inst, &self.pending);
+            }
             self.pending.clear();
             if result.is_err() {
                 chunk.fill([0.; 2]);
@@ -797,7 +811,12 @@ impl Controls for PactEffect {
 
     fn set(&mut self, index: usize, value: f32, _ramp: u32) {
         if let Some(&id) = self.control_ids.get(index) {
-            let _ = self.inst.set_param(id, f64::from(value));
+            if let (Ok(()), Some(port)) = (
+                self.inst.set_param(id, f64::from(value)),
+                &mut self.feedback,
+            ) {
+                port.set(id, f64::from(value));
+            }
         }
     }
 }
@@ -838,6 +857,9 @@ impl Effect for PactEffect {
     fn reset(&mut self) {
         self.next_step = 0;
         self.pending.clear();
+        if let Some(port) = &mut self.feedback {
+            port.reset(&mut self.inst);
+        }
         let _ = self.inst.reset();
     }
 
@@ -859,6 +881,7 @@ impl Effect for PactEffect {
 /// playback while staying bit-identical to Batch.
 pub struct PactInstrument {
     inst: PactInstance,
+    feedback: Option<feedback::Publisher>,
     events: Vec<TimelineEvent>,
     cursor: usize,
     superseded: Vec<usize>,
@@ -879,6 +902,10 @@ pub struct PactInstrument {
 }
 
 impl PactInstrument {
+    pub fn connect_editor(&mut self) -> EditorFeedback {
+        feedback::connect(self.inst.manifest(), &mut self.feedback)
+    }
+
     pub fn open(
         bundle: &PluginBundle,
         sample_rate: u32,
@@ -913,6 +940,7 @@ impl PactInstrument {
         let (control_names, control_ids) = param_table(inst.manifest());
         Ok(Self {
             inst,
+            feedback: None,
             events,
             cursor: 0,
             superseded,
@@ -934,6 +962,9 @@ impl PactInstrument {
     }
 
     fn render_chunk(&mut self, position: u64, remaining: usize) -> bool {
+        if let Some(port) = &mut self.feedback {
+            port.apply(&mut self.inst);
+        }
         let (_, len) = self
             .host
             .time
@@ -995,6 +1026,9 @@ impl PactInstrument {
                 &transport,
             )
             .is_ok();
+        if let (true, Some(port)) = (ok, &mut self.feedback) {
+            port.publish(&mut self.inst, &self.frame_events);
+        }
         self.frame_events.clear();
         if ok {
             self.buf_start = position;
@@ -1015,7 +1049,12 @@ impl Controls for PactInstrument {
 
     fn set(&mut self, index: usize, value: f32, _ramp: u32) {
         if let Some(&id) = self.control_ids.get(index) {
-            let _ = self.inst.set_param(id, f64::from(value));
+            if let (Ok(()), Some(port)) = (
+                self.inst.set_param(id, f64::from(value)),
+                &mut self.feedback,
+            ) {
+                port.set(id, f64::from(value));
+            }
         }
     }
 }
@@ -1041,6 +1080,9 @@ impl Effect for PactInstrument {
     }
 
     fn reset(&mut self) {
+        if let Some(port) = &mut self.feedback {
+            port.reset(&mut self.inst);
+        }
         let _ = self.inst.reset();
         self.cursor = 0;
         self.ringing = false;

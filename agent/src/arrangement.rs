@@ -632,8 +632,6 @@ pub(crate) fn fields(op: &str) -> Option<&'static [&'static str]> {
             "kind",
             "file",
             "pact_file",
-            "pact_ui",
-            "pact_theme",
             "params",
             "state",
             "name",
@@ -669,15 +667,7 @@ pub(crate) fn fields(op: &str) -> Option<&'static [&'static str]> {
         "group_tracks" => &["tracks", "name", "id"],
         "send" => &["track", "to", "gain", "pre", "remove"],
         "track_eq" => &["track", "band", "db", "hz", "width", "eq", "reset"],
-        "instrument" => &[
-            "track",
-            "file",
-            "pact_file",
-            "pact_ui",
-            "pact_theme",
-            "params",
-            "state",
-        ],
+        "instrument" => &["track", "file", "pact_file", "params", "state"],
         "load_sample" => &["track", "file"],
         "sampler" => &[
             "track",
@@ -703,29 +693,11 @@ pub(crate) fn fields(op: &str) -> Option<&'static [&'static str]> {
         "slip_clip" => &["clip", "delta"],
         "group_clips" => &["clips", "audio", "group"],
         "merge_clips" => &["clips", "id"],
-        "add_effect" => &[
-            "track",
-            "kind",
-            "pact_file",
-            "pact_ui",
-            "pact_theme",
-            "params",
-            "state",
-            "slot",
-        ],
-        "replace_effect" => &[
-            "track",
-            "slot",
-            "kind",
-            "pact_file",
-            "pact_ui",
-            "pact_theme",
-            "params",
-            "state",
-        ],
+        "add_effect" => &["track", "kind", "pact_file", "params", "state", "slot"],
+        "replace_effect" => &["track", "slot", "kind", "pact_file", "params", "state"],
         "plugin_set" => &["track", "effect", "params", "state"],
         "plugin_tool" => &["track", "effect", "tool", "arguments"],
-        "plugin_view" => &["track", "effect", "clear", "view"],
+        "plugin_view" => &["track", "effect", "view", "clear"],
         "move_effect" => &["track", "from", "to"],
         "effect_mix" => &["effect", "mix"],
         "remove_effect" => &["track", "slot"],
@@ -1051,14 +1023,7 @@ fn take_name(score: &Value, title: &str) -> String {
         .unwrap()
 }
 
-const INSTRUMENT_FIELDS: [&str; 6] = [
-    "file",
-    "pact_file",
-    "pact_ui",
-    "pact_theme",
-    "params",
-    "state",
-];
+const INSTRUMENT_FIELDS: [&str; 4] = ["file", "pact_file", "params", "state"];
 
 struct Sound {
     instrument: Instrument,
@@ -1115,14 +1080,8 @@ impl Desk {
         let file = opt::<PathBuf>(cmd, "file")?;
         if let Some(pact_file) = opt::<PathBuf>(cmd, "pact_file")? {
             ensure!(file.is_none(), "Provide either file (Sampler) or pact_file");
-            let staged = crate::pact::stage_bundle(
-                root,
-                &view["files"],
-                &self.folders(root),
-                &pact_file,
-                cmd.get("pact_ui"),
-                cmd.get("pact_theme"),
-            )?;
+            let staged =
+                crate::pact::stage_bundle(root, &view["files"], &self.folders(root), &pact_file)?;
             crate::pact::ensure_instrument(&staged.bundle)?;
             let spec = crate::pact::node_spec(
                 &staged.rel_path,
@@ -1181,14 +1140,7 @@ impl Desk {
         let Some(file) = opt::<PathBuf>(cmd, "pact_file")? else {
             return Ok(None);
         };
-        let staged = crate::pact::stage_bundle(
-            root,
-            &view["files"],
-            &self.folders(root),
-            &file,
-            cmd.get("pact_ui"),
-            cmd.get("pact_theme"),
-        )?;
+        let staged = crate::pact::stage_bundle(root, &view["files"], &self.folders(root), &file)?;
         crate::pact::ensure_effect(&staged.bundle)?;
         let spec = crate::pact::node_spec(
             &staged.rel_path,

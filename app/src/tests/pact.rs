@@ -1,50 +1,9 @@
 use super::pages::{at, click, menu, settle, token};
 use super::*;
 use crate::windows::Win;
-use philoop_engine::pact::spec::{FaceplateSpec, PluginBundle};
 
 pub(super) const SYNTH: &[u8] = include_bytes!("../../../tests/fixtures/pact/acid-sub.pact");
 pub(super) const FX: &[u8] = include_bytes!("../../../tests/fixtures/pact/gain-drive.pact");
-
-#[path = "../../../tests/fixtures/readonly.rs"]
-mod readonly;
-
-#[test]
-fn readonly_views_leave_no_unconfirmed_edits() {
-    let mut d = super::untitled::launch();
-    let bundle = readonly::bundle(serde_json::from_slice(SYNTH).unwrap(), "tone/drive");
-    let file = d.dir.path().join("readonly.pact");
-    std::fs::write(&file, serde_json::to_vec(&bundle).unwrap()).unwrap();
-    let t = token(&d);
-    d.app
-        .edit(json!({"op":"add_track","kind":"instrument","id":"acid","pact_file":file}));
-    settle(&mut d, &t);
-    for kind in ["toggle", "select"] {
-        let t = token(&d);
-        d.app.edit(json!({"op":"plugin_view","track":"acid","view":{
-            "id":kind,"title":"Drive","root":{"node":"control","kind":kind,"param":"tone/drive"}
-        }}));
-        settle(&mut d, &t);
-        for _ in 0..4 {
-            d.frame(vec![]);
-        }
-        let t = token(&d);
-        let pos = at(&d, "pact-acid-param-tone/drive");
-        d.motion(pos);
-        d.button(pos, true);
-        d.button(pos, false);
-        if kind == "select" {
-            let option = pos + vec2(0., 42.);
-            d.motion(option);
-            d.button(option, true);
-            d.button(option, false);
-        }
-        d.saved();
-        assert!(d.app.unconfirmed.is_empty() && d.app.pages.failed.is_empty());
-        assert!(d.app.gesture.is_none());
-        assert_eq!(token(&d), t);
-    }
-}
 
 fn write_pact(dir: &std::path::Path, file_name: &str, bytes: &[u8]) -> PathBuf {
     let path = dir.join(file_name);
@@ -76,111 +35,123 @@ fn rms(frames: &[[f32; 2]]) -> f32 {
 }
 
 #[test]
-fn focused_xy_pad_edits_both_parameters_in_one_undo() {
+fn pact_parameter_changes_in_one_edit_undo_together() {
     let mut d = super::untitled::launch();
     let file = write_pact(d.dir.path(), "acid-sub.pact", SYNTH);
     let t = token(&d);
     d.app
         .edit(json!({"op":"add_track","kind":"instrument","id":"acid","pact_file":file}));
     settle(&mut d, &t);
-    let t = token(&d);
-    d.app.edit(json!({"op":"plugin_view","track":"acid","view":{
-        "id":"tone","title":"Tone","body":{
-            "type":"xy_pad","x_param":"filter/cutoff","y_param":"tone/drive"
-        }
-    }}));
-    settle(&mut d, &t);
-    for _ in 0..4 {
-        d.frame(vec![]);
-    }
     let before = score(&d).clone();
     let t = token(&d);
-    drag(
-        &mut d,
-        "pact-acid-xy-filter/cutoff-tone/drive",
-        vec2(32., -32.),
-    );
+    d.app
+        .edit(json!({"op":"plugin_set","track":"acid","params":{
+            "filter/cutoff":2500.0,"tone/drive":8.0
+        }}));
     settle(&mut d, &t);
     let params = &score(&d)["instruments"]["acid"]["params"];
-    assert!(params["filter/cutoff"].as_f64().unwrap() > 500.);
-    assert!(params["tone/drive"].as_f64().unwrap() > 2.);
+    assert_eq!(params["filter/cutoff"], 2500.0);
+    assert_eq!(params["tone/drive"], 8.0);
     super::mixer::undo(&mut d);
     assert_eq!(score(&d), &before);
 }
 
 #[test]
-fn generated_and_focused_knobs_apply_the_same_gesture_after_dismissal() {
+fn pact_window_offers_the_bundled_web_editor_and_undoes_a_whole_drag() {
     let mut d = super::untitled::launch();
-    let file = write_pact(d.dir.path(), "acid-sub.pact", SYNTH);
+    let file = write_pact(
+        d.dir.path(),
+        "gain.pact",
+        include_bytes!("../../../tests/fixtures/pact/gain.pact"),
+    );
     let t = token(&d);
     d.app
-        .edit(json!({"op":"add_track","kind":"instrument","id":"acid","pact_file":file}));
+        .edit(json!({"op":"add_effect","track":"master","pact_file":file}));
     settle(&mut d, &t);
-    let original = score(&d).clone();
+    let effects = score(&d)["effects"].as_object().unwrap();
+    let id = effects.keys().next().unwrap().clone();
+    let win = Win::Effect(id.clone());
+    d.app.open_window(win.clone());
+    for _ in 0..4 {
+        d.frame(vec![]);
+    }
+    let shown = texts(&mut d);
+    assert!(shown.iter().any(|s| s == "Open editor"), "{shown:?}");
+    assert!(!shown.iter().any(|s| s == "This plugin has no editor."));
+
+    let before = score(&d).clone();
+    let pin = before["effects"][&id]["bundle_pin"].as_str().unwrap();
+    let (send, _receive) = d.app.editor.plugins.test_editor(pin);
+    click(&mut d, &format!("pact-editor-{id}"));
     let t = token(&d);
-    d.app.edit(json!({"op":"plugin_view","track":"acid","view":{
-        "id":"filter","title":"Cutoff only","body":{"type":"knob","param":"filter/cutoff"}
-    }}));
+    send(r#"{"type":"ready"}"#);
+    send(r#"{"type":"begin","key":"gain"}"#);
+    for value in [0.35, 0.625] {
+        send(&format!(r#"{{"type":"set","key":"gain","value":{value}}}"#));
+        d.frame(vec![]);
+        assert!(!d.app.pending());
+        assert_eq!(score(&d), &before);
+    }
+    send(r#"{"type":"end","key":"gain"}"#);
     settle(&mut d, &t);
-    let turn = |d: &mut Desktop| {
-        for _ in 0..4 {
-            d.frame(vec![]);
-        }
-        let t = token(d);
-        drag(d, "pact-acid-param-filter/cutoff", vec2(0., -32.));
-        settle(d, &t);
-        score(d)["instruments"]["acid"]["params"]["filter/cutoff"]
-            .as_f64()
-            .unwrap()
-    };
-    let focused = turn(&mut d);
-    assert!(focused > 500.);
+    assert_eq!(score(&d)["effects"][&id]["params"]["gain"], 0.625);
     super::mixer::undo(&mut d);
-    let t = token(&d);
-    click(&mut d, "pact-view-acid-back");
-    settle(&mut d, &t);
-    assert_eq!(score(&d), &original);
-    assert_eq!(turn(&mut d), focused);
-    assert!(score(&d)["instruments"]["acid"].get("view").is_none());
-    super::mixer::undo(&mut d);
-    assert_eq!(score(&d), &original);
+    assert_eq!(score(&d), &before);
 }
 
 #[test]
-fn pact_synth_and_effect_windows_render_focused_and_generated_views_and_audio() {
+fn agent_view_opens_in_the_plugin_and_back_and_undo_reuse_the_editor() {
     let mut d = super::untitled::launch();
-    let synth_ui = json!({
-        "width": 520,
-        "header": {"title": "ACID SUB", "subtitle": "SUB-BASS SYNTH", "badge": "6-VOICE", "meter": "peak"},
-        "body": {
-            "type": "column",
-            "gap": 10,
-            "children": [
-                {"type": "display", "kind": "waveshaper", "title": "SATURATION", "params": ["tone/drive"], "height": 72},
-                {"type": "row", "gap": 12, "children": [
-                    {"type": "section", "title": "FILTER", "children": [
-                        {"type": "knob", "param": "filter/cutoff", "radius": 24, "style": "hardware", "ticks": true}
-                    ]},
-                    {"type": "section", "title": "TONE", "children": [
-                        {"type": "row", "gap": 10, "children": [
-                            {"type": "knob", "param": "tone/drive", "radius": 24, "style": "neon_ring"},
-                            {"type": "button", "tool": "brighten", "label": "Brighten"}
-                        ]}
-                    ]}
-                ]}
-            ]
-        }
-    });
-    let mut bundle: PluginBundle = serde_json::from_slice(SYNTH).unwrap();
-    let ui: FaceplateSpec = serde_json::from_value(synth_ui).unwrap();
-    ui.validate(&bundle.manifest).unwrap();
-    ui.merge_control_skins(&mut bundle.theme);
-    bundle.ui = Some(ui);
-    let synth_pact = write_pact(
+    let file = write_pact(
         d.dir.path(),
-        "acid-sub.pact",
-        &serde_json::to_vec(&bundle).unwrap(),
+        "gain.pact",
+        include_bytes!("../../../tests/fixtures/pact/gain.pact"),
     );
+    let t = token(&d);
+    d.app
+        .edit(json!({"op":"add_effect","track":"master","pact_file":file}));
+    settle(&mut d, &t);
+    let before = score(&d).clone();
+    let id = before["effects"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .next()
+        .unwrap();
+    let pin = before["effects"][id]["bundle_pin"].as_str().unwrap();
+    let win = Win::Effect(id.clone());
+    d.app.close_window(win.clone());
+    let (send, receive) = d.app.editor.plugins.test_editor(pin);
+    let view = json!({"title":"Dial in the bass", "controls":[{"param":"gain","label":"Level","group":"Output"}]});
+    let t = token(&d);
+    assert!(d
+        .app
+        .edit(json!({"op":"plugin_view","effect":id,"view":view})));
+    settle(&mut d, &t);
+    send(r#"{"type":"ready"}"#);
+    d.frame(vec![]);
+    assert_eq!(d.app.editor.windows.focused(), Some(&win));
+    assert_eq!(receive()["presentation"]["view"], view);
+    assert!(texts(&mut d).iter().any(|s| s.contains("Dial in the bass")));
+
+    let t = token(&d);
+    send(r#"{"type":"closeview"}"#);
+    settle(&mut d, &t);
+    assert_eq!(receive()["presentation"], json!({"view":null}));
+    assert_eq!(score(&d), &before);
+    super::mixer::undo(&mut d);
+    assert_eq!(receive()["presentation"]["view"], view);
+    let t = token(&d);
+    click(&mut d, &format!("pact-view-{id}-back"));
+    settle(&mut d, &t);
+    assert_eq!(receive()["presentation"], json!({"view":null}));
+    assert_eq!(score(&d), &before);
+}
+
+#[test]
+fn headless_pact_windows_keep_wrapper_settings_and_audio_edits() {
+    let mut d = super::untitled::launch();
+    let synth_pact = write_pact(d.dir.path(), "acid-sub.pact", SYNTH);
     let fx_pact = write_pact(d.dir.path(), "gain-drive.pact", FX);
 
     d.app.editor.bottom.height = Some(525.);
@@ -215,28 +186,13 @@ fn pact_synth_and_effect_windows_render_focused_and_generated_views_and_audio() 
         d.frame(vec![]);
     }
     let shown = texts(&mut d);
-    for expected in [
-        "ACID SUB",
-        "SUB-BASS SYNTH",
-        "SATURATION",
-        "FILTER",
-        "TONE",
-        "Brighten",
-    ] {
-        assert!(
-            shown.iter().any(|s| s == expected),
-            "missing {expected:?} in {shown:?}"
-        );
-    }
     assert!(
-        !shown.iter().any(|s| s == "Stock UI"
-            || s == "All controls"
-            || s == "TRACK"
-            || s == "Cut itself"
-            || s == "Save to Library…"),
-        "flush monolithic faceplate should hide wrapper controls until gear is toggled: {shown:?}"
+        shown.iter().any(|s| s == "This plugin has no editor."),
+        "{shown:?}"
     );
-
+    assert!(!shown
+        .iter()
+        .any(|s| s == "Open editor" || s == "Cut itself"));
     click(&mut d, "instrument-gear-acid-sub");
     for _ in 0..3 {
         d.frame(vec![]);
@@ -266,27 +222,22 @@ fn pact_synth_and_effect_windows_render_focused_and_generated_views_and_audio() 
         "gear OFF should collapse wrapper controls back to flush mode: {collapsed:?}"
     );
 
-    let old_cutoff = score(&d)["instruments"]["acid-sub"]["params"]["filter/cutoff"]
-        .as_f64()
-        .unwrap();
     let t = token(&d);
-    drag(&mut d, "pact-acid-sub-param-filter/cutoff", vec2(0., -50.));
+    d.app
+        .edit(json!({"op":"plugin_set","track":"acid-sub","params":{"filter/cutoff":2500.0}}));
     settle(&mut d, &t);
-    let new_cutoff = score(&d)["instruments"]["acid-sub"]["params"]["filter/cutoff"]
-        .as_f64()
-        .unwrap();
-    assert!(
-        new_cutoff > old_cutoff * 1.3,
-        "expected cutoff knob drag to raise frequency: {old_cutoff} -> {new_cutoff}"
+    assert_eq!(
+        score(&d)["instruments"]["acid-sub"]["params"]["filter/cutoff"],
+        2500.0
     );
-    let after_knob_audio = d.render(16_000);
-    assert_ne!(before_audio, after_knob_audio);
+    assert_ne!(before_audio, d.render(16_000));
 
     let old_drive = score(&d)["instruments"]["acid-sub"]["params"]["tone/drive"]
         .as_f64()
         .unwrap();
     let t = token(&d);
-    click(&mut d, "pact-acid-sub-tool-brighten");
+    d.app
+        .edit(json!({"op":"plugin_tool","track":"acid-sub","tool":"brighten","arguments":{}}));
     settle(&mut d, &t);
     let new_drive = score(&d)["instruments"]["acid-sub"]["params"]["tone/drive"]
         .as_f64()
@@ -295,74 +246,6 @@ fn pact_synth_and_effect_windows_render_focused_and_generated_views_and_audio() 
         (new_drive - (old_drive + 6.0)).abs() < 1e-3,
         "expected brighten tool to add 6 dB drive: {old_drive} -> {new_drive}"
     );
-
-    d.app.select_track("backing");
-    d.app.close_window(Win::Instrument("acid-sub".into()));
-    d.frame(vec![]);
-    assert!(!d
-        .app
-        .editor
-        .windows
-        .is_visible(&Win::Instrument("acid-sub".into())));
-    let t = token(&d);
-    d.app.edit(json!({
-        "op": "plugin_view",
-        "track": "acid-sub",
-        "view": {
-            "id": "agent-punch",
-            "title": "Bass Punch",
-            "body": {
-                "type": "row",
-                "children": [
-                    {"type": "knob", "param": "tone/drive"}
-                ]
-            }
-        }
-    }));
-    settle(&mut d, &t);
-    for _ in 0..4 {
-        d.frame(vec![]);
-    }
-    assert!(
-        d.app
-            .editor
-            .windows
-            .is_visible(&Win::Instrument("acid-sub".into())),
-        "pushing plugin_view should automatically open the Instrument window"
-    );
-    assert_eq!(
-        d.app.editor.windows.focused(),
-        Some(&Win::Instrument("acid-sub".into())),
-        "pushing plugin_view should bring the Instrument window to the foreground"
-    );
-    assert_eq!(d.app.editor.track, "acid-sub");
-    let jit_texts = texts(&mut d);
-    assert!(
-        jit_texts.iter().any(|s| s == "Bass Punch")
-            && jit_texts.iter().any(|s| s == "AGENT VIEW")
-            && jit_texts.iter().any(|s| s == "Plugin UI")
-            && !jit_texts.iter().any(|s| s == "All controls" || s == "Save to Library…"),
-        "expected polished Agent View bar with title, AGENT VIEW badge, and Plugin UI dismiss button in {jit_texts:?}"
-    );
-
-    let before_focused_drive = score(&d)["instruments"]["acid-sub"]["params"]["tone/drive"]
-        .as_f64()
-        .unwrap();
-    let t = token(&d);
-    drag(&mut d, "pact-acid-sub-param-tone/drive", vec2(0., -40.));
-    settle(&mut d, &t);
-    let after_focused_drive = score(&d)["instruments"]["acid-sub"]["params"]["tone/drive"]
-        .as_f64()
-        .unwrap();
-    assert!(
-        after_focused_drive > before_focused_drive + 1.0,
-        "expected focused knob drag to raise drive: {before_focused_drive} -> {after_focused_drive}"
-    );
-
-    let t = token(&d);
-    click(&mut d, "pact-view-acid-sub-back");
-    settle(&mut d, &t);
-    assert!(score(&d)["instruments"]["acid-sub"].get("view").is_none());
 
     let before = score(&d).clone();
     let file = d.dir.path().join("Kick.wav");
@@ -416,15 +299,10 @@ fn pact_synth_and_effect_windows_render_focused_and_generated_views_and_audio() 
     );
     let fx_texts = texts(&mut d);
     assert!(
-        fx_texts.iter().any(|s| s == "Drive") && fx_texts.iter().any(|s| s == "Boost"),
-        "expected generated Gain Drive controls in floating FX window: {fx_texts:?}"
+        fx_texts.iter().any(|s| s == "This plugin has no editor."),
+        "{fx_texts:?}"
     );
-    assert!(
-        !fx_texts
-            .iter()
-            .any(|s| s == "Stock UI" || s == "Save to Library…"),
-        "generated controls should hide redundant headers and wrapper actions: {fx_texts:?}"
-    );
+    assert!(!fx_texts.iter().any(|s| s == "Open editor" || s == "Boost"));
     click(&mut d, "effect-gear-gain-drive");
     for _ in 0..3 {
         d.frame(vec![]);
@@ -440,66 +318,18 @@ fn pact_synth_and_effect_windows_render_focused_and_generated_views_and_audio() 
     for _ in 0..3 {
         d.frame(vec![]);
     }
-    let old_boost = score(&d)["effects"]["gain-drive"]["params"]["drive/boost"]
-        .as_f64()
-        .unwrap();
+    let audio = d.render(8192);
     let t = token(&d);
-    drag(&mut d, "pact-gain-drive-param-drive/boost", vec2(0., -45.));
+    d.app
+        .edit(json!({"op":"plugin_set","effect":"gain-drive","params":{"drive/boost":12.0}}));
     settle(&mut d, &t);
-    let new_boost = score(&d)["effects"]["gain-drive"]["params"]["drive/boost"]
-        .as_f64()
-        .unwrap();
-    assert!(
-        new_boost > old_boost + 1.0,
-        "expected generated boost knob drag in Win::Effect to raise gain: {old_boost} -> {new_boost}"
-    );
-
-    d.app.close_window(Win::Effect("gain-drive".into()));
-    d.frame(vec![]);
-    assert!(!d
-        .app
-        .editor
-        .windows
-        .is_visible(&Win::Effect("gain-drive".into())));
-    let t = token(&d);
-    d.app.edit(json!({
-        "op": "plugin_view",
-        "effect": "gain-drive",
-        "view": {
-            "id": "fx-boost",
-            "title": "Boost Trim",
-            "root": {
-                "node": "layout",
-                "kind": "row",
-                "children": [
-                    {"node": "control", "kind": "knob", "param": "drive/boost"}
-                ]
-            }
-        }
-    }));
-    settle(&mut d, &t);
-    for _ in 0..4 {
-        d.frame(vec![]);
-    }
-    assert!(
-        d.app
-            .editor
-            .windows
-            .is_visible(&Win::Effect("gain-drive".into())),
-        "pushing plugin_view on an effect should automatically open Win::Effect"
-    );
     assert_eq!(
-        d.app.editor.windows.focused(),
-        Some(&Win::Effect("gain-drive".into())),
-        "pushing plugin_view on an effect should foreground Win::Effect"
+        score(&d)["effects"]["gain-drive"]["params"]["drive/boost"],
+        12.0
     );
-    let view = texts(&mut d);
-    for expected in ["Boost Trim", "AGENT VIEW", "Back"] {
-        assert!(view.iter().any(|s| s == expected), "{expected} in {view:?}");
-    }
-    super::mixer::hear(&mut d);
+    assert_ne!(super::mixer::hear(&mut d), audio);
     d.app.close_window(Win::Effect("gain-drive".into()));
-    for _ in 0..8 {
+    for _ in 0..4 {
         super::mixer::undo(&mut d);
     }
     compare(&d.render(16_000), &before_audio);
@@ -716,7 +546,8 @@ fn save_to_library_dialog_auto_populates_browser_preserves_baked_state_and_delet
         .as_f64()
         .unwrap();
     let t = token(&d);
-    drag(&mut d, "pact-acid-sub-param-filter/cutoff", vec2(0., -60.));
+    d.app
+        .edit(json!({"op":"plugin_set","track":"acid-sub","params":{"filter/cutoff":3000.0}}));
     settle(&mut d, &t);
     let tweaked_cutoff = score(&d)["instruments"]["acid-sub"]["params"]["filter/cutoff"]
         .as_f64()

@@ -77,6 +77,55 @@ impl Drop for Caller {
 }
 
 #[test]
+fn cli_and_mcp_select_and_clear_only_the_requested_plugin_view() -> Result<()> {
+    let gain = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../tests/fixtures/pact/gain.pact"
+    );
+    for mcp in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let mut client = Caller::start(mcp)?;
+        let new = client.call(json!({"op":"new","path":dir.path().join("gain.phlp")}))?;
+        let add = |token: &Value| json!({"op":"add_effect","track":"master","token":token,"pact_file":gain});
+        let first = client.call(add(&new["token"]))?;
+        let second = client.call(add(&first["token"]))?;
+        let inspect = json!({"op":"plugin_inspect","effect":first["id"]});
+        let help = client.call(json!({"op":"describe","operation":"plugin_view"}))?;
+        let mut command = help["example"].clone();
+        command["token"] = second["token"].clone();
+        command["effect"] = first["id"].clone();
+        for bad in [
+            json!({"title":"Legacy","body":{"type":"knob","param":"gain"}}),
+            json!({"title":"Invalid","controls":[{"param":"gain","type":"knob"}]}),
+            json!({"title":"Missing","controls":[{"param":"missing"}]}),
+            json!({"title":"Twice","controls":[{"param":"gain"},{"param":"gain"}]}),
+            json!({"title":"Invalid","controls":[{"param":"gain","label":"\n"}]}),
+        ] {
+            let mut invalid = command.clone();
+            invalid["view"] = bad;
+            assert!(client.call(invalid).is_err());
+        }
+        let mut both = command.clone();
+        both["clear"] = json!(true);
+        assert!(client.call(both).is_err());
+        let focused = client.call(command.clone())?;
+        let selected = client.call(inspect.clone())?;
+        assert_eq!(selected["active_view"], command["view"]);
+        let other = client.call(json!({"op":"plugin_inspect","effect":second["id"]}))?;
+        assert_eq!(other["active_view"], Value::Null);
+        let mut expected = second["score"].clone();
+        let id = first["id"].as_str().unwrap();
+        expected["effects"][id]["view"] = command["view"].clone();
+        assert_eq!(focused["score"], expected);
+        let cleared = client
+            .call(json!({"op":"plugin_view","effect":id,"token":focused["token"],"clear":true}))?;
+        assert_eq!(cleared["score"], second["score"]);
+        assert_eq!(client.call(inspect)?["active_view"], Value::Null);
+    }
+    Ok(())
+}
+
+#[test]
 fn describe_guides_a_listen_edit_and_checked_undo_without_a_manual() -> Result<()> {
     for mcp in [false, true] {
         let dir = tempfile::tempdir()?;

@@ -390,7 +390,7 @@ fn a_jump_ends_held_notes_and_strikes_the_ones_sounding_where_it_lands() -> Resu
 }
 
 #[test]
-fn bridge_converts_native_clap_and_vst3_descriptors_into_validated_views() -> Result<()> {
+fn bridge_converts_native_descriptors_into_validated_manifests() {
     let desc = PluginDescriptor {
         format: PluginFormat::Vst3,
         id: "com.xfer.serum".into(),
@@ -490,110 +490,21 @@ fn bridge_converts_native_clap_and_vst3_descriptors_into_validated_views() -> Re
     assert!(manifest.param_by_key("filter/cutoff").is_some());
     assert!(manifest.param_by_key("filter/res").is_some());
     assert!(manifest.param_by_key("bypass").is_some());
-
-    let view = plugin_ui::auto_view(&manifest);
-    view.validate(&manifest)?;
-    Ok(())
 }
 
 #[test]
-fn generated_faceplates_follow_manifest_order_and_explain_empty_plugins() -> Result<()> {
-    let mut manifest = parity_synth().manifest;
-    let view = plugin_ui::auto_view(&manifest);
-    view.validate(&manifest)?;
-    let body = serde_json::to_value(&view.ui.body)?;
-    assert_eq!(body["children"][0]["title"], "Filter");
-    assert_eq!(body["children"][1]["title"], "Env");
-    manifest.params.clear();
-    let empty = plugin_ui::auto_view(&manifest);
-    empty.validate(&manifest)?;
-    let body = serde_json::to_value(&empty.ui.body)?;
-    assert_eq!(body["children"][0]["type"], "text");
-    assert!(body["children"][0]["text"]
-        .as_str()
-        .unwrap()
-        .contains("no adjustable parameters"));
+fn inspect_web_editor_without_launching_a_browser() -> Result<()> {
+    let gain = pact::load_bundle(Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../tests/fixtures/pact/gain.pact"
+    )))?;
+    let report = pact::inspect_bundle(&gain, None, None)?;
+    assert_eq!(report["has_editor"], true);
+    assert!(report.get("editor").is_none());
+    assert_eq!(report["params"]["gain"]["value"], 0.5);
+    let headless = pact::inspect_bundle(&parity_synth(), None, None)?;
+    assert_eq!(headless["has_editor"], false);
     Ok(())
-}
-
-#[test]
-fn saved_controls_keep_bindings_and_serialize_as_a_faceplate() -> Result<()> {
-    let manifest = parity_synth().manifest;
-    let old = json!({"view":{
-        "id":"tone","title":"Tone","preferred_width":345.5,
-        "root":{"node":"layout","kind":"tabs","children":[
-            {"node":"layout","kind":"group","title":"Filter","children":[
-                {"node":"control","kind":"xy_pad","skin":"pad","params":["filter/cutoff","env/rel"]},
-                {"node":"control","kind":"knob","param":"filter/cutoff","skin":"dial"}
-            ]},
-            {"node":"control","kind":"eq_curve","param":"filter/cutoff","params":["env/rel"]},
-            {"node":"control","kind":"envelope","params":["env/rel"]},
-            {"node":"label","text":"Warning","emphasis":"warn"}
-        ]}
-    }});
-    let mut theme = pact_spec::ThemeSpec::default();
-    theme.palette.warn = "#cc1122".into();
-    let focused = plugin_ui::FocusedView::from_saved(&old, &manifest, &theme).unwrap();
-    assert_eq!(focused.ui.width, Some(345.5));
-    let mut canonical = serde_json::to_value(&focused)?;
-    assert!(canonical.get("root").is_none());
-    let pages = &canonical["body"]["children"];
-    let controls = &pages[0]["children"][0]["children"];
-    assert_eq!(controls[0]["skin"], "pad");
-    assert_eq!(pages[2]["children"][0]["kind"], "adsr");
-    assert_eq!(pages[3]["color"], "#cc1122");
-    assert_eq!(controls[0]["x_param"], "filter/cutoff");
-    assert_eq!(controls[0]["y_param"], "env/rel");
-    assert_eq!(controls[1]["skin"], "dial");
-    assert_eq!(pages[1]["children"][0]["kind"], "filter");
-    assert_eq!(pages[1]["children"][1]["children"][1]["param"], "env/rel");
-    assert_eq!(
-        plugin_ui::FocusedView::try_from(canonical.clone())?,
-        focused
-    );
-    let fields = canonical.as_object_mut().unwrap();
-    fields.remove("id");
-    fields.remove("title");
-    assert_eq!(
-        serde_json::from_value::<pact_spec::FaceplateSpec>(canonical)?,
-        focused.ui
-    );
-    Ok(())
-}
-
-#[test]
-fn nested_saved_groups_allow_room_for_converted_controls() -> Result<()> {
-    let manifest = parity_synth().manifest;
-    let mut root = json!({"node":"control","kind":"envelope","params":["env/rel"]});
-    for _ in 0..32 {
-        root = json!({"node":"layout","kind":"group","children":[root,{"node":"spacer"}]});
-    }
-    let view = json!({"id":"deep","title":"Deep","root":root});
-    let focused = plugin_ui::FocusedView::try_from(view)?;
-    focused.validate(&manifest)?;
-    let too_deep = json!({"id":"deep","title":"Deep","root":{
-        "node":"layout","kind":"row","children":[root]
-    }});
-    assert!(plugin_ui::FocusedView::try_from(too_deep).is_err());
-    Ok(())
-}
-
-#[test]
-fn invalid_saved_views_fall_back_to_plugin_controls() {
-    let manifest = parity_synth().manifest;
-    for view in [
-        json!({"id":"x","title":"X","root":{"node":"control","kind":"button"}}),
-        json!({"id":"x","title":"X","body":{"type":"knob","param":"missing"}}),
-        json!({"id":"x","title":"X","body":{"type":"text","text":"hi"},"root":{"node":"spacer"}}),
-        json!({"id":"x","title":"X","body":{"type":"spacer"},"header":{"title":"X","meter":"missing"}}),
-    ] {
-        assert!(plugin_ui::FocusedView::from_saved(
-            &json!({"view":view}),
-            &manifest,
-            &Default::default()
-        )
-        .is_none());
-    }
 }
 
 fn visit_synth(events: serde_json::Value) -> Result<(Session, u64)> {

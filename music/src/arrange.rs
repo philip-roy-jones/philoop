@@ -496,6 +496,7 @@ fn compile_tracks(
                 spec["meter"] = json!(crate::audio::song_meter(raw));
             }
             if op == "pact" {
+                spec.as_object_mut().unwrap().remove("view");
                 let bundle = node["files"]["bundle"]
                     .as_str()
                     .context("pact bundle file")?;

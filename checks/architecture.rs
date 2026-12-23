@@ -28,7 +28,7 @@ fn local_edge(owner: &str, name: &str) -> bool {
 }
 
 fn gui(name: &str) -> bool {
-    matches!(name, "iced" | "slint")
+    matches!(name, "iced" | "slint" | "tao" | "wry")
         || [
             "eframe", "egui", "rfd", "winit", "glutin", "wayland", "x11", "gtk",
         ]
@@ -199,7 +199,15 @@ mod tests {
     #[test]
     fn headless_checks_package_names_only() {
         check_tree("philoop-agent v1 (/work/egui)\nserde v1\niced-x86 v1").unwrap();
-        for name in ["cpal", "egui-winit", "alsa-sys", "wayland-client", "x11rb"] {
+        for name in [
+            "cpal",
+            "egui-winit",
+            "alsa-sys",
+            "wayland-client",
+            "x11rb",
+            "tao",
+            "wry",
+        ] {
             assert!(check_tree(&format!("{name} v1")).is_err());
         }
     }

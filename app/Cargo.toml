@@ -17,6 +17,8 @@ philoop-music.workspace = true
 uuid = { version = "1", features = ["v4"] }
 eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
 egui-phosphor = "0.9"
+wry = { version = "0.58", default-features = false, features = ["os-webview"] }
+tao = "0.38"
 rfd = "0.15"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

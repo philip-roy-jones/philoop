@@ -155,6 +155,7 @@ impl Studio {
                 }));
             }
         }
+        self.editor.plugins.feedback = update.feedback;
         if let Some(levels) = update.levels {
             let now = self.ctx.input(|i| i.time);
             self.editor.meters.hear(levels, now);

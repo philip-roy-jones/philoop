@@ -1,11 +1,10 @@
-use super::faceplate::{ResolvedTheme, SurfaceAction};
+use super::webview;
 use super::*;
 use crate::controls::{Knob, Light, ORANGE};
 use philoop_engine::pact::{
     self,
-    spec::{FaceplateNode, FaceplateSpec, Manifest, PluginBundle, TelemetryKind},
+    spec::{AgentView, Manifest, PluginBundle, WebEditor},
 };
-use philoop_engine::plugin_ui::{auto_view, FocusedView};
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -15,81 +14,6 @@ const HEAD: Color32 = rgb(0x21272b);
 const CAPTION: Color32 = rgb(0x99a3a9);
 const INK: Color32 = rgb(0xdde3e6);
 const LIT: Color32 = rgb(0x8dff7d);
-
-fn rgba(c: Color32, a: u8) -> Color32 {
-    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
-}
-
-fn push_quad(
-    mesh: &mut Mesh,
-    a: (Pos2, Color32),
-    b: (Pos2, Color32),
-    c: (Pos2, Color32),
-    d: (Pos2, Color32),
-) {
-    let base = mesh.vertices.len() as u32;
-    mesh.colored_vertex(a.0, a.1);
-    mesh.colored_vertex(b.0, b.1);
-    mesh.colored_vertex(c.0, c.1);
-    mesh.colored_vertex(d.0, d.1);
-    mesh.add_triangle(base, base + 1, base + 2);
-    mesh.add_triangle(base, base + 2, base + 3);
-}
-
-fn paint_plugin_backdrop(p: &Painter, rect: Rect, theme: &ResolvedTheme, is_agent_view: bool) {
-    let top = theme.background_top.unwrap_or(theme.background);
-    let bottom = theme.background;
-    if top == bottom {
-        p.rect_filled(rect, CornerRadius::ZERO, top);
-    } else {
-        let mut mesh = Mesh::default();
-        push_quad(
-            &mut mesh,
-            (rect.left_top(), top),
-            (rect.right_top(), top),
-            (rect.right_bottom(), bottom),
-            (rect.left_bottom(), bottom),
-        );
-        p.add(Shape::mesh(mesh));
-    }
-    if is_agent_view {
-        let wash_h = rect.height().min(96.0);
-        if wash_h > 2.0 {
-            let wash_top = rgba(theme.accent, 22);
-            let wash_bot = rgba(theme.accent, 0);
-            let mut wash = Mesh::default();
-            push_quad(
-                &mut wash,
-                (rect.left_top(), wash_top),
-                (rect.right_top(), wash_top),
-                (pos2(rect.right(), rect.top() + wash_h), wash_bot),
-                (pos2(rect.left(), rect.top() + wash_h), wash_bot),
-            );
-            p.add(Shape::mesh(wash));
-        }
-    }
-    p.line_segment(
-        [
-            pos2(rect.left(), rect.top() + 0.5),
-            pos2(rect.right(), rect.top() + 0.5),
-        ],
-        Stroke::new(1.0_f32, rgba(Color32::WHITE, 18)),
-    );
-}
-
-fn view_has_card_structure(node: &FaceplateNode) -> bool {
-    use FaceplateNode::*;
-    match node {
-        Section { .. } | Tabs { .. } => true,
-        Row { children, .. } | Column { children, .. } | Grid { children, .. } => {
-            !children.is_empty()
-                && children
-                    .iter()
-                    .all(|c| matches!(c, Section { .. } | Tabs { .. }))
-        }
-        _ => false,
-    }
-}
 
 fn effect_slot<'a>(
     d: &'a Pages,
@@ -109,47 +33,88 @@ fn effect_slot<'a>(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Target<'a> {
     Track(&'a str),
-    Effect { id: &'a str, owner: Option<&'a str> },
+    Effect(&'a str),
 }
 
 impl<'a> Target<'a> {
     fn id(self) -> &'a str {
         match self {
-            Target::Track(id) | Target::Effect { id, .. } => id,
+            Target::Track(id) | Target::Effect(id) => id,
         }
     }
 
     fn cmd_field(self) -> &'static str {
         match self {
             Target::Track(_) => "track",
-            Target::Effect { .. } => "effect",
+            Target::Effect(_) => "effect",
         }
     }
 
     fn spec(self, d: &'a Pages) -> &'a Value {
         match self {
             Target::Track(id) => &d.score["instruments"][id],
-            Target::Effect { id, .. } => &d.score["effects"][id],
+            Target::Effect(id) => &d.score["effects"][id],
         }
     }
 }
 
 struct CachedBundle {
     manifest: Manifest,
-    theme: ResolvedTheme,
-    ui: FaceplateSpec,
-    has_faceplate: bool,
+    editor: Option<WebEditor>,
+}
+
+impl CachedBundle {
+    fn view(&self, spec: &Value) -> Option<AgentView> {
+        self.editor.as_ref()?;
+        AgentView::parse(spec.get("view")?, &self.manifest).ok()
+    }
+}
+
+/// Cancel any live preview still active after the project edit settles.
+/// A replaced graph has its own ports and is unaffected.
+struct Released {
+    feedback: philoop_music::PluginFeedback,
+    win: Win,
+    pin: String,
+    params: webview::Params,
+}
+
+impl Released {
+    fn settle(self) {
+        let (effect, id) = match &self.win {
+            Win::Instrument(id) => (false, id),
+            Win::Effect(id) => (true, id),
+        };
+        for key in self.params.keys() {
+            self.feedback.cancel_preview(effect, id, &self.pin, key);
+        }
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct State {
+    pub(crate) feedback: philoop_music::PluginFeedback,
+    released: Vec<Released>,
+    editors: HashMap<Win, (Arc<CachedBundle>, webview::Connection)>,
+    #[cfg(test)]
+    next_editor: Option<webview::Connection>,
     bundles: HashMap<(PathBuf, String, String), Arc<CachedBundle>>,
     graph_search: HashMap<String, String>,
     settings_open: HashSet<Win>,
 }
 
 impl State {
+    #[cfg(test)]
+    pub(crate) fn test_editor(&mut self, pin: &str) -> (impl Fn(&str), impl Fn() -> Value) {
+        let (connection, send, receive) = webview::Connection::test_channel(pin);
+        self.next_editor = Some(connection);
+        (send, receive)
+    }
+
     pub(crate) fn forget_song(&mut self) {
+        self.editors.clear();
+        self.released.clear();
+        self.feedback = Default::default();
         self.bundles.clear();
         self.graph_search.clear();
         self.settings_open.clear();
@@ -171,10 +136,8 @@ impl State {
             self.bundles.insert(
                 key.clone(),
                 Arc::new(CachedBundle {
-                    has_faceplate: bundle.ui.is_some(),
-                    ui: bundle.ui.unwrap_or_else(|| auto_view(&bundle.manifest).ui),
                     manifest: bundle.manifest,
-                    theme: ResolvedTheme::from_spec(bundle.theme),
+                    editor: bundle.editor,
                 }),
             );
         }
@@ -315,7 +278,7 @@ impl Studio {
                 ph::SLIDERS_HORIZONTAL,
                 "Wrapper settings (Cut, Swing, Save to Library)",
             ),
-            Target::Effect { .. } => (
+            Target::Effect(_) => (
                 Win::Effect(id.into()),
                 "effect",
                 ph::WAVEFORM,
@@ -376,11 +339,89 @@ impl Studio {
         if save {
             let save_target = match target {
                 Target::Track(_) => SavePluginTarget::Track(id.into()),
-                Target::Effect { .. } => SavePluginTarget::Effect(id.into()),
+                Target::Effect(_) => SavePluginTarget::Effect(id.into()),
             };
             self.open_save_plugin_prompt(save_target, name.to_owned());
         }
         head
+    }
+
+    fn pact_bundle(&mut self, song: &Song, spec: &Value) -> Result<Arc<CachedBundle>, String> {
+        let pin = spec["bundle_pin"].as_str().unwrap_or_default();
+        match (song.workspace.parent(), spec["files"]["bundle"].as_str()) {
+            (Some(root), Some(rel)) => self.editor.plugins.load(root, rel, pin),
+            _ => Err("Missing PACT bundle path.".to_owned()),
+        }
+    }
+
+    fn open_pact_editor(&mut self, win: Win, spec: &Value, bundle: Arc<CachedBundle>) {
+        let Some(editor) = &bundle.editor else { return };
+        let pin = spec["bundle_pin"].as_str().unwrap_or_default();
+        let view = bundle.view(spec);
+        let plugins = &mut self.editor.plugins;
+        let id = match &win {
+            Win::Effect(id) | Win::Instrument(id) => id,
+        };
+        let params = current_params(&bundle.manifest, spec);
+        #[cfg(test)]
+        if let Some(mut connection) = plugins.next_editor.take() {
+            assert_eq!(pin, connection.pin);
+            connection.last = params;
+            connection.present(view);
+            plugins.editors.insert(win, (bundle, connection));
+            return;
+        }
+        let title = format!("{} ({id})", bundle.manifest.name);
+        match webview::Connection::open(pin, title, editor, params, view, self.ctx.clone()) {
+            Ok(connection) => {
+                plugins.editors.insert(win, (bundle, connection));
+                self.ctx.request_repaint();
+            }
+            Err(err) => self.dialog = Dialog::Error(format!("{err:#}")),
+        }
+    }
+
+    pub(crate) fn follow_agent_views(&mut self, previous: &Song, next: &Song) {
+        let (Some(prev), Some(curr)) = (&previous.pages, &next.pages) else {
+            return;
+        };
+        for collection in ["instruments", "effects"] {
+            let Some(nodes) = curr.score[collection].as_object() else {
+                continue;
+            };
+            for (id, spec) in nodes {
+                if spec["op"] != "pact" || spec["view"] == prev.score[collection][id]["view"] {
+                    continue;
+                }
+                let win = if collection == "instruments" {
+                    Win::Instrument(id.clone())
+                } else {
+                    Win::Effect(id.clone())
+                };
+                let Ok(bundle) = self.pact_bundle(next, spec) else {
+                    continue;
+                };
+                let view = bundle.view(spec);
+                let focused = view.is_some();
+                if focused {
+                    if collection == "instruments" {
+                        self.select_track(id);
+                    }
+                    self.open_window(win.clone());
+                }
+                if let Some((_, connection)) = self
+                    .editor
+                    .plugins
+                    .editors
+                    .get_mut(&win)
+                    .filter(|(_, connection)| spec["bundle_pin"] == connection.pin)
+                {
+                    connection.present(view);
+                } else if focused {
+                    self.open_pact_editor(win, spec, bundle);
+                }
+            }
+        }
     }
 
     pub(super) fn pact_surface(
@@ -389,267 +430,194 @@ impl Studio {
         s: &Song,
         d: &Pages,
         target: Target<'_>,
-        canvas_rect: Rect,
+        canvas: Rect,
     ) {
         let spec = target.spec(d);
-        let Some(rel) = spec["files"]["bundle"].as_str() else {
-            ui.painter().block(canvas_rect, 0, BACK);
-            let mut inner = ui.new_child(
-                UiBuilder::new()
-                    .id_salt(("pact-missing", target.id()))
-                    .max_rect(canvas_rect.shrink2(vec2(12., 10.))),
-            );
-            inner.label(RichText::new("Missing PACT bundle path.").color(CAPTION));
-            return;
-        };
-        let Some(root) = s.workspace.parent() else {
-            ui.painter().block(canvas_rect, 0, BACK);
-            return;
-        };
-
-        let bundle = match self.editor.plugins.load(
-            root,
-            rel,
-            spec["bundle_pin"].as_str().unwrap_or_default(),
-        ) {
-            Ok(b) => b,
+        let bundle = self.pact_bundle(s, spec);
+        ui.painter().block(canvas, 0, BACK);
+        let mut body = ui.new_child(
+            UiBuilder::new()
+                .max_rect(canvas)
+                .layout(Layout::top_down(Align::Center)),
+        );
+        body.set_clip_rect(canvas.intersect(ui.clip_rect()));
+        body.add_space(
+            (canvas.height() * 0.5 - if spec.get("view").is_some() { 79. } else { 52. }).max(6.),
+        );
+        let bundle = match bundle {
+            Ok(bundle) => bundle,
             Err(err) => {
-                ui.painter().block(canvas_rect, 0, BACK);
-                let mut inner = ui.new_child(
-                    UiBuilder::new()
-                        .id_salt(("pact-err", target.id()))
-                        .max_rect(canvas_rect.shrink2(vec2(12., 10.))),
-                );
-                inner.label(RichText::new(err).color(ORANGE));
+                body.label(RichText::new(err).color(ORANGE));
                 return;
             }
         };
-        let manifest = &bundle.manifest;
-        let plugin_theme = &bundle.theme;
-        let params = current_params(manifest, spec);
-        let focused = FocusedView::from_saved(spec, manifest, &plugin_theme.spec);
-        let fp = focused.as_ref().map_or(&bundle.ui, |view| &view.ui);
-        let has_faceplate = bundle.has_faceplate;
-        let id = target.id();
-        let field = target.cmd_field();
-
-        let mut telemetry: BTreeMap<String, Vec<f32>> = BTreeMap::new();
-        let levels = match target {
-            Target::Track(id) => self.fl_level_track(id),
-            Target::Effect { owner, .. } => owner.map_or([0.; 2], |id| self.fl_level_track(id)),
-        };
-        for t in &manifest.telemetry {
-            if t.kind == TelemetryKind::Meter {
-                telemetry.insert(t.key.clone(), levels.to_vec());
-            }
+        body.label(
+            RichText::new(&bundle.manifest.name)
+                .size(20.)
+                .strong()
+                .color(INK),
+        );
+        body.label(RichText::new(&bundle.manifest.vendor).color(CAPTION));
+        body.add_space(12.);
+        if bundle.editor.is_none() {
+            body.label(RichText::new("This plugin has no editor.").color(CAPTION));
+            return;
         }
-
-        let mut switch_cmd: Option<Value> = None;
-        let prefix = format!("pact-{id}");
-        let clip = canvas_rect.intersect(ui.clip_rect());
-
-        let actions = {
-            let p = ui.painter().with_clip_rect(clip);
-            paint_plugin_backdrop(&p, canvas_rect, plugin_theme, focused.is_some());
-            let mut body_rect = canvas_rect;
-            if let Some(av) = &focused {
-                const AGENT_BAR_H: f32 = 36.0;
-                let bar_rect = Rect::from_min_size(
-                    canvas_rect.min,
-                    vec2(canvas_rect.width(), AGENT_BAR_H.min(canvas_rect.height())),
-                );
-                let bar_fill = faceplate::blend(plugin_theme.panel, plugin_theme.accent, 0.14);
-                p.rect_filled(bar_rect, CornerRadius::ZERO, bar_fill);
-                p.line_segment(
-                    [bar_rect.left_bottom(), bar_rect.right_bottom()],
-                    Stroke::new(1.0_f32, rgba(plugin_theme.accent, 95)),
-                );
-                let mut bar_ui = ui.new_child(
-                    UiBuilder::new()
-                        .id_salt(("pact-agent-bar", id))
-                        .max_rect(bar_rect.shrink2(vec2(14.0, 4.0)))
-                        .layout(Layout::left_to_right(Align::Center)),
-                );
-                bar_ui.set_clip_rect(bar_rect.intersect(clip));
-                bar_ui.spacing_mut().item_spacing.x = 8.0;
-
-                let (spark_r, _) = bar_ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
-                if plugin_theme.glow {
-                    bar_ui.painter().circle_filled(
-                        spark_r.center(),
-                        9.0,
-                        rgba(plugin_theme.accent, 38),
-                    );
-                }
-                bar_ui.painter().text(
-                    spark_r.center(),
-                    Align2::CENTER_CENTER,
-                    ph::SPARKLE,
-                    FontId::proportional(14.5),
-                    plugin_theme.accent,
-                );
-                let lbl = bar_ui.label(
-                    RichText::new(&av.title)
-                        .strong()
-                        .size(13.5)
-                        .color(plugin_theme.text),
-                );
-                self.pages
-                    .probe(&format!("pact-view-{id}-jit"), lbl.rect.center());
-                Frame::NONE
-                    .fill(rgba(plugin_theme.accent, 28))
-                    .stroke(Stroke::new(1.0_f32, rgba(plugin_theme.accent, 105)))
-                    .corner_radius(CornerRadius::same(3))
-                    .inner_margin(Margin::symmetric(5, 1))
-                    .show(&mut bar_ui, |ui| {
-                        ui.label(
-                            RichText::new("AGENT VIEW")
-                                .size(9.0)
-                                .strong()
-                                .color(plugin_theme.accent),
-                        );
-                    });
-
-                bar_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let back_label = if has_faceplate { "Plugin UI" } else { "Back" };
-                    let back = ui.add(
-                        Button::new(
-                            RichText::new(back_label)
-                                .size(11.0)
-                                .strong()
-                                .color(plugin_theme.text),
-                        )
-                        .fill(plugin_theme.background)
-                        .stroke(Stroke::new(1.0_f32, plugin_theme.border))
-                        .corner_radius(CornerRadius::same(4))
-                        .min_size(vec2(72.0, 22.0)),
-                    );
-                    self.pages
-                        .probe(&format!("pact-view-{id}-back"), back.rect.center());
-                    if back.hovered() {
-                        self.hint(if has_faceplate {
-                            "Return to the full plugin faceplate"
-                        } else {
-                            "Return to all plugin controls"
-                        });
-                    }
-                    if back.clicked() {
-                        switch_cmd = Some(json!({
-                            "op": "plugin_view",
-                            field: id,
-                            "clear": true
-                        }));
-                    }
-                });
-
-                body_rect.min.y = bar_rect.bottom();
-            }
-            let view_id = focused.as_ref().map(|v| &v.id);
-            let mut body_ui = ui.new_child(
-                UiBuilder::new()
-                    .id_salt(("pact-body", id, view_id))
-                    .max_rect(body_rect)
-                    .layout(Layout::top_down(Align::Min)),
+        if let Some(view) = bundle.view(spec) {
+            body.label(RichText::new(format!("Agent View · {}", view.title)).color(LIT));
+            let back = body.button("Back to full editor");
+            self.pages.probe(
+                &format!("pact-view-{}-back", target.id()),
+                back.rect.center(),
             );
-            body_ui.set_clip_rect(body_rect.intersect(clip));
-            let mut render = |ui: &mut Ui| {
-                faceplate::render_faceplate(
-                    ui,
-                    fp,
-                    plugin_theme,
-                    manifest,
-                    &params,
-                    &telemetry,
-                    &prefix,
-                    |name, at| self.pages.probe(name, at),
-                )
-            };
-            ScrollArea::both()
-                .id_salt(("pact-scroll", id, view_id))
-                .auto_shrink([false, false])
-                .show(&mut body_ui, |ui| {
-                    let Some(view_id) = view_id else {
-                        return render(ui);
-                    };
-                    let size_key = Id::new(("focused-size", id, view_id));
-                    let prev_size = ui.ctx().data(|m| m.get_temp::<Vec2>(size_key));
-                    let avail = body_rect.size();
-                    let pad_x = prev_size.map_or(16.0, |sz| ((avail.x - sz.x) * 0.5).max(16.0));
-                    let pad_y =
-                        prev_size.map_or(18.0, |sz| ((avail.y - sz.y) * 0.36).clamp(16.0, 72.0));
-                    ui.add_space(pad_y);
-                    let response = ui
-                        .horizontal(|ui| {
-                            ui.add_space(pad_x);
-                            if view_has_card_structure(&fp.body) {
-                                return ui.scope(render);
-                            }
-                            let radius = plugin_theme
-                                .spec
-                                .default_control
-                                .corner_radius
-                                .round()
-                                .clamp(4.0, 10.0) as u8;
-                            let panel = Frame::NONE
-                                .fill(plugin_theme.panel)
-                                .stroke(Stroke::new(1.0_f32, plugin_theme.border))
-                                .corner_radius(CornerRadius::same(radius))
-                                .inner_margin(Margin::symmetric(6, 3))
-                                .show(ui, render);
-                            let r = panel.response.rect;
-                            let top_bar = Rect::from_min_max(
-                                pos2(r.left() + radius as f32, r.top() + 0.5),
-                                pos2(r.right() - radius as f32, r.top() + 2.5),
-                            );
-                            ui.painter().rect_filled(
-                                top_bar,
-                                CornerRadius::same(1),
-                                rgba(plugin_theme.accent, 215),
-                            );
-                            panel
-                        })
-                        .inner;
-                    let measured = response.response.rect.size();
-                    if measured.x > 0.0
-                        && prev_size.is_none_or(|prev| (prev - measured).length() > 1.0)
-                    {
-                        ui.ctx().data_mut(|m| m.insert_temp(size_key, measured));
-                        ui.ctx().request_repaint();
-                    }
-                    ui.add_space(16.0);
-                    response.inner
-                })
-                .inner
-        };
-
-        if let Some(cmd) = switch_cmd {
-            self.edit(cmd);
-        }
-
-        let mut changes = BTreeMap::new();
-        for act in actions {
-            match act {
-                SurfaceAction::SetParam {
-                    key,
-                    value,
-                    commit: true,
-                } => {
-                    changes.insert(key, value);
-                }
-                SurfaceAction::SetParam { commit: false, .. } => {}
-                SurfaceAction::InvokeTool { tool, args } => {
-                    self.edit(json!({
-                        "op": "plugin_tool",
-                        field: id,
-                        "tool": tool,
-                        "arguments": args
-                    }));
-                }
+            if back.clicked() {
+                let field = target.cmd_field();
+                self.edit(json!({"op":"plugin_view",field:target.id(),"clear":true}));
             }
         }
-        if !changes.is_empty() {
-            self.edit(json!({"op":"plugin_set",field:id,"params":changes}));
+        let win = match target {
+            Target::Track(id) => Win::Instrument(id.to_owned()),
+            Target::Effect(id) => Win::Effect(id.to_owned()),
+        };
+        let editors = &mut self.editor.plugins.editors;
+        if let Some((_, connection)) = editors.get(&win) {
+            if body.button("Show editor").clicked() {
+                connection.focus();
+            }
+        } else {
+            let open = body.button("Open editor");
+            self.pages
+                .probe(&format!("pact-editor-{}", target.id()), open.rect.center());
+            if open.clicked() {
+                self.open_pact_editor(win, spec, bundle);
+            }
         }
+    }
+
+    pub(crate) fn poll_plugin_editors(&mut self, ctx: &Context) {
+        if !self.pending() {
+            for released in self.editor.plugins.released.drain(..) {
+                released.settle();
+            }
+        }
+        if self.editor.plugins.editors.is_empty() {
+            return;
+        }
+        let Some(song) = self.song.clone() else {
+            self.editor.plugins.editors.clear();
+            return;
+        };
+        let Some(d) = song.pages.as_ref() else { return };
+        let mut editors = std::mem::take(&mut self.editor.plugins.editors);
+        let feedback = self.editor.plugins.feedback.clone();
+        editors.retain(|win, (bundle, connection)| {
+            let target = match win {
+                Win::Instrument(id) => Target::Track(id),
+                Win::Effect(id) => Target::Effect(id),
+            };
+            let id = target.id();
+            let field = target.cmd_field();
+            let effect = matches!(target, Target::Effect(_));
+            let spec = target.spec(d);
+            if spec["op"] != "pact" || spec["bundle_pin"] != connection.pin {
+                return false;
+            }
+            let visible = self.editor.windows.is_visible(win);
+            let open = visible && connection.drain(&bundle.manifest) && !connection.bridge.invalid;
+            let bridge = &mut connection.bridge;
+            let pin = &connection.pin;
+            let mut params = current_params(&bundle.manifest, spec);
+            let cancel = self.editing_paused() || !visible || bridge.invalid;
+            if !cancel && bridge.ready && !self.pending() {
+                let mut changes = std::mem::take(&mut bridge.changes);
+                changes.retain(|key, value| {
+                    connection.last.remove(key);
+                    if params.get(key) == Some(value) {
+                        feedback.cancel_preview(effect, id, pin, key);
+                        return false;
+                    }
+                    true
+                });
+                if !changes.is_empty() {
+                    if self.edit(json!({"op":"plugin_set",field:id,"params":changes})) {
+                        self.editor.plugins.released.push(Released {
+                            feedback: feedback.clone(),
+                            win: win.clone(),
+                            pin: pin.clone(),
+                            params: changes,
+                        });
+                    } else {
+                        for key in changes.keys() {
+                            feedback.cancel_preview(effect, id, pin, key);
+                        }
+                    }
+                } else if std::mem::take(&mut bridge.close_view) {
+                    if spec.get("view").is_some() {
+                        self.edit(json!({"op":"plugin_view",field:id,"clear":true}));
+                    }
+                } else if !bridge.tools.is_empty() {
+                    let (name, args) = bridge.tools.remove(0);
+                    self.edit(json!({"op":"plugin_tool",field:id,"tool":name,"arguments":args}));
+                }
+            }
+            if cancel || !open {
+                for key in bridge.preview.keys().chain(bridge.changes.keys()) {
+                    feedback.cancel_preview(effect, id, pin, key);
+                    connection.last.remove(key);
+                }
+                bridge.preview.clear();
+                bridge.held.clear();
+                bridge.changes.clear();
+                bridge.tools.clear();
+                bridge.close_view = false;
+            }
+            if !open {
+                if bridge.invalid && visible {
+                    self.dialog = Dialog::Error("The plugin editor failed to render Agent View. Register a working pact.onAgentView handler in agent-view.js.".into());
+                } else if !bridge.ready && visible {
+                    self.dialog = Dialog::Error(
+                        "Could not load the plugin editor. Check the system WebView installation."
+                            .into(),
+                    );
+                }
+                return false;
+            }
+            if !bridge.ready {
+                return true;
+            }
+            if self.playing() {
+                for (key, &preview) in &bridge.preview {
+                    feedback.preview(effect, id, pin, key, preview);
+                }
+                for key in spec["automated_params"].as_array().into_iter().flatten()
+                    .filter_map(|key| pact::parameter(&bundle.manifest, key.as_str()?))
+                    .map(|p| &p.key) {
+                    if let Some(automated) = feedback.parameter(effect, id, pin, key) {
+                        params.insert(key.clone(), automated);
+                    }
+                }
+            }
+            for key in &bridge.held {
+                if let Some(last) = connection.last.get(key) {
+                    params.insert(key.clone(), *last);
+                }
+            }
+            if !bridge.tools.is_empty() || !bridge.changes.is_empty() || bridge.close_view {
+                ctx.request_repaint();
+            }
+            if !self.pending() {
+                let telemetry = bridge
+                    .subscriptions
+                    .iter()
+                    .filter_map(|key| Some((key.clone(), feedback.poll(effect, id, pin, key)?)))
+                    .collect();
+                if !connection.update(params, telemetry) {
+                    ctx.request_repaint();
+                }
+            }
+            true
+        });
+        self.editor.plugins.editors = editors;
     }
 
     pub(super) fn effect_window(
@@ -680,7 +648,7 @@ impl Studio {
                     })
                 })
                 .unwrap_or_else(|| id.to_owned());
-            let target = Target::Effect { id, owner };
+            let target = Target::Effect(id);
             let canvas = if let Some(head) = self.wrapper_header(ui, bar, target, &default_name) {
                 let p = ui.painter().clone();
                 if let Some((track_key, slot_num, fx)) = slot_info {
@@ -919,8 +887,7 @@ fn pact_display_uses_saved_then_song_then_explicit_values() {
     let pin = pact::spec::bundle::sha256_hex(&serde_json::to_vec(&bundle).unwrap());
     assert!(cache.load(dir.path(), "gain.pact", "wrong").is_err());
     let cached = cache.load(dir.path(), "gain.pact", &pin).unwrap();
-    assert!(!cached.has_faceplate);
-    assert_eq!(cached.ui, auto_view(&bundle.manifest).ui);
+    assert!(cached.editor.is_none());
     let manifest = &cached.manifest;
     assert_eq!(current_params(manifest, &json!({}))["gain"], 0.25);
     assert_eq!(

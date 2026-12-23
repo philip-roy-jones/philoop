@@ -2350,17 +2350,120 @@ fn a_track_rename_or_colour_reaches_a_playing_plugin() -> Result<()> {
 }
 
 #[test]
-fn steps_on_instruments_and_effects_reach_every_render_path() -> Result<()> {
+fn replacing_a_playing_graph_detaches_old_plugin_editors() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let db = dir.path().join("steps.phlp");
-    let (tone, pin) = pact(dir.path(), "tone", "step-tone")?;
-    let (fx, fxpin) = pact(dir.path(), "g", "gain")?;
+    let mut song = plugin_song(
+        dir.path(),
+        &[("amp", "gain"), ("headless", "level")],
+        8,
+        json!({}),
+    )?;
+    song["score"]["effects"]["amp"]["params"] = json!({"gain":0.5});
+    let pin = song["files"]["Plugins/amp.pact"].as_str().unwrap();
+    let other = song["files"]["Plugins/headless.pact"].as_str().unwrap();
+    let db = dir.path().join("song.phlp");
+    let v = create(&db, &song)?;
+    let mut s = Session::open_native(&db, "musician", Stop::default())?;
+    s.prepare(128, Output::Manual, Registry::default())?;
+    assert!(!s.plugin_feedback().preview(true, "amp", pin, "gain", 0.75));
+    s.command(json!({"op":"play","epoch":0}))?;
+    s.pull(128)?;
+    let previous = s.plugin_feedback();
+    assert!(previous.preview(true, "amp", pin, "gain", 0.75));
+    assert!(!previous.preview(true, "headless", other, "gain", 0.75));
+    s.pull(128)?;
+    assert_eq!(previous.parameter(true, "amp", pin, "gain"), Some(0.75));
+    let edited = edit(
+        &db,
+        &v,
+        json!([{"path":["effects","amp","params","gain"],"value":0.25}]),
+    )?;
+    follow(&mut s, &edited)?;
+    previous.cancel_preview(true, "amp", pin, "gain");
+    s.pull(128)?;
+    let current = s.plugin_feedback();
+    assert_eq!(current.parameter(true, "amp", pin, "gain"), None);
+    assert!(current.preview(true, "amp", pin, "gain", 0.125));
+    s.pull(128)?;
+    current.cancel_preview(true, "amp", pin, "gain");
+    s.pull(128)?;
+    assert_eq!(current.parameter(true, "amp", pin, "gain"), Some(0.25));
+    Ok(())
+}
+
+fn step_song(dir: &Path) -> Result<(Value, String, String)> {
+    use philoop_engine::pact::spec::WebEditor;
+    let (tone, _) = pact(dir, "tone", "step-tone")?;
+    let file = dir.join(&tone);
+    let mut bundle = philoop_engine::pact::load_bundle(&file)?;
+    bundle.editor = Some(
+        WebEditor::from_files(
+            [
+                ("index.html".into(), b"<title>Steps</title>".to_vec()),
+                (
+                    "agent-view.js".into(),
+                    b"window.pact.onAgentView(view => {})".to_vec(),
+                ),
+            ]
+            .into(),
+        )
+        .map_err(anyhow::Error::msg)?,
+    );
+    std::fs::write(&file, serde_json::to_vec(&bundle)?)?;
+    let pin = philoop_engine::batch::sha(&file)?;
+    let (fx, fxpin) = pact(dir, "g", "gain")?;
     let song = json!({"files":{tone.clone():pin,fx.clone():fxpin},"score":{
         "tempo":[[0,120]],"tracks":{"keys":{"kind":"instrument","position":0,"name":"keys","effects":["amp"]}},
         "instruments":{"keys":{"op":"pact","files":{"bundle":tone},"automation":{"gain":{"mode":"step","points":[[0,0.25],[129,0.75]]}}}},
         "effects":{"amp":{"op":"pact","files":{"bundle":fx},"automation":{"gain":{"mode":"step","points":[[23,0.5],[256,0.25]]}}}},
         "playlist":{"patterns":{"part":{"name":"Part","events":{"x":note(0,960,69,100)}}},"placements":{"part":{"pattern":"part","tick":0,"track":"keys"}}}
     }});
+    Ok((song, pin, fxpin))
+}
+
+#[test]
+fn pact_editor_focus_and_undo_preserve_the_playing_graph() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("focus.phlp");
+    let (song, pin, fxpin) = step_song(dir.path())?;
+    let full = create(&db, &song)?;
+    let audio = render_batch(dir.path(), &full, 384)?;
+    let mut s = Session::open_native(&db, "musician", Stop::default())?;
+    s.prepare(128, Output::Manual, Registry::default())?;
+    s.command(json!({"op":"play","epoch":0}))?;
+    assert_eq!(s.pull(128)?, audio[..128]);
+    let running = s.plugin_feedback();
+    let view = json!({"title":"Levels","controls":[{"param":"gain"}]});
+    let focus = edit(
+        &db,
+        &full,
+        json!([
+            {"path":["instruments","keys","view"],"value":view},
+            {"path":["effects","amp","view"],"value":view}
+        ]),
+    )?;
+    follow(&mut s, &focus)?;
+    assert_eq!(s.object("instruments", "keys")["value"]["view"], view);
+    assert_eq!(s.object("effects", "amp")["value"]["view"], view);
+    assert_eq!(focus["project"]["nodes"], full["project"]["nodes"]);
+    assert_eq!(s.pull(128)?, audio[128..256]);
+    assert_eq!(running.parameter(false, "keys", &pin, "gain"), Some(0.75));
+    let undone = project(
+        &db,
+        json!({"op":"undo","expected":focus["token"],"actor":"agent","checked":full["digest"]}),
+    )?;
+    follow(&mut s, &undone)?;
+    assert_eq!(s.snapshot()["score"], full["score"]);
+    assert_eq!(s.pull(128)?, audio[256..]);
+    assert_eq!(running.parameter(true, "amp", &fxpin, "gain"), Some(0.25));
+    Ok(())
+}
+
+#[test]
+fn steps_on_instruments_and_effects_reach_every_render_path() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("steps.phlp");
+    let (song, pin, fxpin) = step_song(dir.path())?;
     let v = create(&db, &song)?;
     let token = v["token"].as_str().unwrap();
     let fresh = render(&db, token, 0, 512, Registry::default())?;
@@ -2385,6 +2488,11 @@ fn steps_on_instruments_and_effects_reach_every_render_path() -> Result<()> {
         s.prepare(block, Output::Manual, Registry::default())?;
         s.command(json!({"op":"play","epoch":0,"repeat":true,"visits":[[90,420]]}))?;
         assert_eq!(s.pull(660)?, fresh[90..420].repeat(2));
+        let feedback = s.plugin_feedback();
+        assert_eq!(feedback.parameter(false, "keys", &pin, "gain"), Some(0.75));
+        assert_eq!(feedback.parameter(true, "amp", &fxpin, "gain"), Some(0.25));
+        assert!(!feedback.preview(false, "keys", &fxpin, "gain", 0.1));
+        assert!(!feedback.preview(true, "keys", &pin, "gain", 0.1));
         for frame in [300, 115, 200] {
             s.command(json!({"op":"seek","frame":frame,"epoch":0,"jump":true}))?;
             assert_eq!(s.pull(100)?, fresh[frame..frame + 100]);

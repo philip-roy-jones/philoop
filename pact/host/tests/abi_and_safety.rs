@@ -910,7 +910,7 @@ fn stereo_effect_params_math_telemetry_state_tool_and_determinism() -> Result<()
     let wasm = build_stereo_effect_wasm(&manifest);
     assert!(wasm.len() < 2048, "unexpected wasm size {}", wasm.len());
     let bundle = PluginBundle::from_wasm(manifest, &wasm).unwrap();
-    assert!(bundle.ui.is_none());
+    assert!(bundle.editor.is_none());
 
     let engine = PactEngine::new(HostConfig::default())?;
     let compiled = engine.compile_bundle(&bundle)?;

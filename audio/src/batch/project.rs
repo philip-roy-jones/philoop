@@ -216,15 +216,7 @@ fn node(n: &Value, nodes: &Map, frames: usize) -> Result<()> {
     let extra: &[&str] = match op {
         "kernel" => &["source", "function", "events", "capabilities"],
         "plugin" => &["path", "index", "binary_sha256", "events", "tempo", "meter"],
-        "pact" => &[
-            "events",
-            "state",
-            "view",
-            "tempo",
-            "meter",
-            "track",
-            "render_mode",
-        ],
+        "pact" => &["events", "state", "tempo", "meter", "track", "render_mode"],
         "patch" => &["graph", "edits", "input_gaps"],
         "sample" | "mix" => &[],
         _ => bail!("unknown op {op}"),
@@ -397,10 +389,6 @@ fn node(n: &Value, nodes: &Map, frames: usize) -> Result<()> {
             ensure!(
                 n.get("state").is_none_or(Value::is_object),
                 "pact state must be a JSON object"
-            );
-            ensure!(
-                n.get("view").is_none_or(|v| v.is_string() || v.is_object()),
-                "pact view must be a view id string or focused view object"
             );
             crate::pact::Tempo::read(n.get("tempo"), n.get("meter"))?;
             if let Some(track) = n.get("track") {

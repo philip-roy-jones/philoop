@@ -4,7 +4,13 @@ Philoop is a Rust desktop music editor. Edit songs in FL Studio's workspace alon
 
 ## Build and open
 
-There are no releases yet, so build Philoop from source. Use a trusted checkout and stable Rust. Linux desktop/device builds need ALSA, Wayland and xkbcommon development headers (`philoop-agent` alone does not). Run these commands from the repository root.
+There are no releases yet, so build Philoop from source. Use a trusted checkout and stable Rust. The desktop hosts plugin editors in the system WebView.
+
+- Windows needs the Microsoft Edge WebView2 Runtime to open plugin editors.
+- macOS provides WKWebView with the operating system.
+- On Linux, install the development packages for ALSA, Wayland, xkbcommon and WebKitGTK. On Ubuntu, run `sudo apt install libasound2-dev libwayland-dev libxkbcommon-dev libwebkit2gtk-4.1-dev`.
+
+Run these commands from the repository root.
 
 ```sh
 cargo build --workspace --release --locked
@@ -33,11 +39,19 @@ Under **Agents** in the browser, click **New session** to choose a harness. Pick
 
 ## PACT plugins
 
-Load an existing `.pact` instrument or effect by passing its path as `pact_file` to `add_track`, `instrument`, `add_effect` or `replace_effect`. Existing compiled plugins continue to work, including bundles that carry their original source.
+Load a `.pact` instrument or effect by passing its path as `pact_file` to `add_track`, `instrument`, `add_effect` or `replace_effect`. The plugin supplies its own controls, graphics and interactions in HTML, CSS and JavaScript. Choose **Open editor** in the plugin window to launch its WebView. You can close the editor without interrupting playback.
 
-To build a plugin, compile the DSP to WebAssembly with a toolchain that supports the [PACT ABI](pact/SPEC.md#3-binary-c-abi-v1-exports). Send `{"op":"pact_pack","wasm_file":"/work/gain.wasm","out":"/work/gain.pact"}` to `philoop-agent` with your own absolute paths. This validates and packages the module without opening a song. The [C gain example](pact/SPEC.md#7-building-and-packaging-a-plugin) covers the full workflow.
+Every graphical PACT plugin supports [Agent View](pact/SPEC.md#64-agent-view). An agent can use `plugin_view` to pick controls, group them and explain their purpose. The plugin renders the selection using its own controls and styling. Choose **Back to full editor** to return to all controls without changing the sound.
 
-A PACT plugin can ship its own faceplate. If it doesn’t, Philoop builds one from the plugin’s manifest. To bring just a few controls forward, ask the agent to show them together. For example, “Let me adjust cutoff and drive while the bass loops.” All layouts share the same controls and theme. Choose **Plugin UI** or **Back** to return to the usual layout and keep the sound you dialed in.
+To build a plugin, compile its DSP to WebAssembly using the [PACT ABI](pact/SPEC.md#3-binary-c-abi-v1-exports). Put the editor's `index.html`, required `agent-view.js` and local assets in a dedicated folder. Send this command to `philoop-agent` with your own absolute paths, even without an open song.
+
+```json
+{"op":"pact_pack","wasm_file":"/work/gain.wasm","editor_dir":"/work/ui","out":"/work/gain.pact"}
+```
+
+Omit `editor_dir` for an audio-only plugin. Playback, export and agent operations work without opening an editor. Use `plugin_inspect` to check `has_editor` and inspect parameters, `plugin_set` to change them and `plugin_tool` to call a plugin action.
+
+Philoop reads `pact.bundle/2` packages. To use an earlier plugin, repackage its ABI v1 Wasm module and supply a web editor if desired. The [gain example](pact/SPEC.md#7-building-and-packaging-a-plugin) includes both the C audio processor and a working HTML slider.
 
 ## Reference
 
@@ -47,7 +61,7 @@ A PACT plugin can ship its own faceplate. If it doesn’t, Philoop builds one fr
 | Inspect the audio graph | [Project JSON schema](audio/schema/project.schema.json) |
 | Compare straight and swung rhythms in 7/8 | [Studio example](audio/examples/studio.rs) · `cargo run -p philoop-engine --example studio --release --locked -- trial NEW_DIRECTORY` |
 | Build a PACT plugin | [Compile and package a plugin](pact/SPEC.md#7-building-and-packaging-a-plugin) |
-| Design plugin controls | [Manifests, faceplates and focused controls](pact/SPEC.md#61-plugin-manifest) |
+| Design plugin controls | [Web editors and the JavaScript bridge](pact/SPEC.md#62-web-editors) |
 | Contribute to Philoop | [Working on Philoop](AGENTS.md) and [build and test commands](.github/workflows/rust.yml) |
 
 ## License

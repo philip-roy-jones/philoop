@@ -833,31 +833,59 @@ impl PactInstance {
 
     /// Read live numeric telemetry (meters, curves, scopes, active voices).
     pub fn read_telemetry(&mut self, id: u32) -> Result<Vec<f32>> {
-        let spec = self
+        let index = self
             .manifest
             .telemetry
             .iter()
-            .find(|t| t.id == id)
-            .with_context(|| format!("unknown telemetry id {id}"))?
-            .clone();
-        let Some(read_fn) = self.fn_read_telemetry.clone() else {
-            return Ok(vec![0.0; spec.len as usize]);
-        };
-        let cap = (spec.len as usize).min(MAX_TELEMETRY_FLOATS) as u32;
-        self.ensure_ctrl_cap(cap * 4)?;
-        self.store.set_epoch_deadline(self.control_ticks);
-        let count = read_fn
-            .call(&mut self.store, (id, self.arena.ctrl_ptr, cap))
-            .map_err(|e| self.record_trap("pact_read_telemetry", e))?;
-        check_status("pact_read_telemetry", count)?;
-        let n = (count as usize).min(cap as usize);
-        let bytes = read_guest(&self.store, &self.memory, self.arena.ctrl_ptr, n * 4)?;
-        let mut out = Vec::with_capacity(n);
-        for &chunk in bytes.as_chunks::<4>().0 {
-            let v = f32::from_le_bytes(chunk);
-            out.push(if v.is_finite() { v } else { 0.0 });
+            .position(|t| t.id == id)
+            .with_context(|| format!("unknown telemetry id {id}"))?;
+        let mut out = vec![0.; self.manifest.telemetry[index].len as usize];
+        if self.fn_read_telemetry.is_some() {
+            let count = self
+                .read_stream(index, &mut out, self.control_ticks)
+                .map_err(|e| self.record_trap("pact_read_telemetry", e))?;
+            check_status("pact_read_telemetry", count)?;
+            out.truncate(count as usize);
         }
         Ok(out)
+    }
+
+    /// Best-effort read between blocks by index in the instance manifest.
+    /// An optional display failure retires that stream without latching
+    /// an audio fault. Use the watchdog even for short meter reads.
+    pub fn read_telemetry_into(&mut self, index: usize, out: &mut [f32]) -> Option<usize> {
+        let n = self
+            .read_stream(index, out, self.process_ticks.min(2))
+            .ok()?;
+        usize::try_from(n).ok()
+    }
+
+    fn read_stream(&mut self, index: usize, out: &mut [f32], ticks: u64) -> wasmtime::Result<i32> {
+        let Some(read) = self.fn_read_telemetry.as_ref() else {
+            return Ok(ERR_UNSUPPORTED);
+        };
+        let Some(spec) = self.manifest.telemetry.get(index) else {
+            return Ok(ERR_NOT_FOUND);
+        };
+        let cap = out.len().min(spec.len as usize).min(MAX_TELEMETRY_FLOATS);
+        if cap == 0 || cap * 4 > self.arena.ctrl_cap as usize {
+            return Ok(ERR_BUFFER_TOO_SMALL);
+        }
+        self.store.set_epoch_deadline(ticks);
+        let count = read.call(&mut self.store, (spec.id, self.arena.ctrl_ptr, cap as u32))?;
+        if count <= 0 {
+            return Ok(count);
+        }
+        if count as usize > cap {
+            return Ok(ERR_INVALID_ARG);
+        }
+        let start = self.arena.ctrl_ptr as usize;
+        let bytes = &self.memory.data(&self.store)[start..start + count as usize * 4];
+        for (sample, &chunk) in out.iter_mut().zip(bytes.as_chunks::<4>().0) {
+            let v = f32::from_le_bytes(chunk);
+            *sample = if v.is_finite() { v } else { 0.0 };
+        }
+        Ok(count)
     }
 
     /// Invoke an AI-native semantic tool exposed by this plugin.
@@ -1130,6 +1158,38 @@ fn status_message(op: &str, code: i32) -> String {
 fn check_status(op: &str, code: i32) -> Result<()> {
     if code < 0 {
         bail!("{}", status_message(op, code));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_broken_optional_display_does_not_latch_an_audio_fault() -> Result<()> {
+    let bundle =
+        serde_json::from_slice(include_bytes!("../../../tests/fixtures/pact/acid-sub.pact"))?;
+    let engine = crate::PactEngine::new(crate::HostConfig::default())?;
+    let core = engine.compile_bundle(&bundle)?;
+    let mut plugin = core.instantiate(48_000., 128, None, None)?;
+    for trap in [false, true] {
+        let faulty = wasmtime::Func::wrap(
+            &mut plugin.store,
+            move |_: u32, _: u32, _: u32| -> wasmtime::Result<i32> {
+                if trap {
+                    Err(wasmtime::Trap::UnreachableCodeReached.into())
+                } else {
+                    Ok(i32::MAX)
+                }
+            },
+        );
+        plugin.fn_read_telemetry = Some(faulty.typed(&plugin.store).unwrap());
+        assert_eq!(plugin.read_telemetry_into(0, &mut [0.; 2]), None);
+        assert!(plugin.fault().is_none());
+        plugin.process(
+            &[],
+            &mut [&mut [0.; 32], &mut [0.; 32]],
+            32,
+            &[],
+            &Transport::default(),
+        )?;
     }
     Ok(())
 }
