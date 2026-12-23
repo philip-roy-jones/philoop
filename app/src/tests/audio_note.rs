@@ -208,7 +208,7 @@ fn send_audio_only(d: &mut Desktop, expected: &[&Note]) {
     let before = philoop::snapshot(&ws, None).unwrap();
     choose_missing_harness(d);
     assert_eq!(d.app.agent.draft(), ("", 0));
-    let at = text_at(d, "Send with full access");
+    let at = text_at(d, "Send");
     d.motion(at);
     d.button(at, true);
     d.button(at, false);
@@ -260,12 +260,7 @@ fn send_audio_only(d: &mut Desktop, expected: &[&Note]) {
 }
 
 fn focus_composer(d: &mut Desktop) {
-    let label = if d.app.agent.shown().unwrap().provider.is_some() {
-        "Send with full access"
-    } else {
-        "Send"
-    };
-    let send = text_at(d, label);
+    let send = text_at(d, "Send");
     click_at(d, send - vec2(0., 80.));
 }
 
@@ -319,7 +314,7 @@ fn send_runs_a_checked_message_at_once_and_a_refused_run_returns_it() {
     d.frame(vec![Input::Text("Widen the chorus".into())]);
     assert_eq!(d.app.agent.draft(), ("Widen the chorus", 0));
     choose_missing_harness(&mut d);
-    let send = text_at(&mut d, "Send with full access");
+    let send = text_at(&mut d, "Send");
     d.motion(send);
     d.button(send, true);
     d.button(send, false);

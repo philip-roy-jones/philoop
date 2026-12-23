@@ -129,7 +129,7 @@ impl Agent {
                 s.request = record.request;
                 s.unread = record.unread;
                 if record.standard_access {
-                    s.permissions.full_access = false;
+                    s.access = Access::Standard;
                 }
                 s.pending_provider = record.provider;
                 s.restore_turns(record.turns)?;
@@ -167,7 +167,7 @@ impl Agent {
                 name: s.name.clone(),
                 request: s.request.clone(),
                 unread: s.unread,
-                standard_access: !s.permissions.full_access,
+                standard_access: s.access == Access::Standard,
                 provider: s
                     .provider
                     .as_ref()
@@ -278,7 +278,7 @@ mod tests {
         let first = original.shown.unwrap();
         original.new_session();
         original.write("Leave the tempo alone");
-        original.shown_mut().unwrap().permissions.full_access = false;
+        original.shown_mut().unwrap().access = Access::Standard;
         original.save(true).unwrap();
         let bytes = store().read().unwrap().unwrap();
         let mut history: Value = serde_json::from_slice(&bytes).unwrap();
@@ -294,10 +294,10 @@ mod tests {
         let mut restored = Agent::new();
         restored.restore(store(), true).unwrap();
         assert_eq!(restored.draft(), ("Leave the tempo alone", 0));
-        assert!(!restored.shown().unwrap().permissions.full_access);
+        assert!(restored.shown().unwrap().access == Access::Standard);
         restored.show(first);
         assert_eq!(restored.draft(), ("Revise the chorus", 0));
-        assert!(restored.shown().unwrap().permissions.full_access);
+        assert!(restored.shown().unwrap().access == Access::Full);
     }
 
     #[test]

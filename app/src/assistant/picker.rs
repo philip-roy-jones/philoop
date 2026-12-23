@@ -298,16 +298,6 @@ impl Agent {
     }
 }
 
-impl Permissions {
-    fn control(&mut self, ui: &mut Ui) -> Response {
-        let access = ui.checkbox(&mut self.full_access, "Full access");
-        ui.label(RichText::new("Full access lets the agent run commands and change files outside the song folder without asking. Philoop remembers this choice for this conversation.")
-            .color(if self.full_access { ACCENT } else { QUIET })
-            .size(13.));
-        access
-    }
-}
-
 impl Studio {
     pub fn scan_harnesses(&mut self) {
         if self.agent.installing.is_some() {
@@ -364,7 +354,7 @@ impl Studio {
                 });
         }
         let mut stay = true;
-        let max_height = (ui.ctx().screen_rect().height() - 421.).clamp(94., 360.);
+        let max_height = (ui.ctx().screen_rect().height() - 319.).clamp(190., 360.);
         ScrollArea::vertical()
             .id_salt("providers")
             .max_height(max_height)
@@ -640,18 +630,6 @@ impl Studio {
                 }
             });
         ui.add_space(2.);
-        if let Some(session) = self.agent.shown_mut() {
-            let access = ui
-                .add_enabled_ui(!session.busy(), |ui| session.permissions.control(ui))
-                .inner;
-            self.pages
-                .probe("harness-full-access", access.rect.center());
-            if access.changed() {
-                self.agent.changed();
-            }
-        } else {
-            ui.label("Choose access when you create a session.");
-        }
         ui.label(RichText::new("Detection checks local files only. Model access depends on your account and CLI version. Each message you send runs the harness in the song folder, where it can read and edit files. It can listen to the mix and your audio notes and send that audio to its provider.").color(QUIET).size(13.));
         if self.agent.active_provider().is_some() && ui.button("Clear selection").clicked() {
             self.agent.select_provider(None);
@@ -1497,9 +1475,6 @@ impl Studio {
 
         ui.add_space(2.);
         let note = if showing_harness {
-            let access = self.agent.draft_session.permissions.control(ui);
-            self.pages
-                .probe("new-session-full-access", access.rect.center());
             "Detection checks local files only. Each message you send runs the harness in the song folder and can share the mix and audio notes with its provider."
         } else {
             "File-only sessions let you write requests and record audio notes, then save a handoff file without running a local harness."
@@ -1552,16 +1527,10 @@ impl Studio {
             ui.memory_mut(|m| m.close_popup());
             let name = std::mem::take(&mut self.agent.draft_session.name);
             self.agent.draft_session.installing = false;
-            if let Some(provider) = ready_provider {
+            if let Some(provider) = &ready_provider {
                 self.agent.selected = Some(provider.clone());
-                self.create_session(name, Some(provider));
-                let permissions = std::mem::take(&mut self.agent.draft_session.permissions);
-                if let Some(session) = self.agent.shown_mut() {
-                    session.permissions = permissions;
-                }
-            } else {
-                self.create_session(name, None);
             }
+            self.create_session(name, ready_provider);
             return false;
         }
         true
@@ -1717,7 +1686,7 @@ mod tests {
             assert_eq!(review(&agent)["full_access"], true);
             assert!(agent.compose(&scope).get("full_access").is_none());
             let first = agent.shown().unwrap().id;
-            agent.shown_mut().unwrap().permissions.full_access = false;
+            agent.shown_mut().unwrap().access = Access::Standard;
             assert!(review(&agent).get("personal_config").is_none());
             assert!(review(&agent).get("full_access").is_none());
             agent.new_session();

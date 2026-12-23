@@ -431,6 +431,12 @@ impl Studio {
     }
 
     pub fn input(&mut self, ctx: &Context) {
+        if self.dialog == Dialog::None
+            && ctx.memory(|m| m.any_popup_open())
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            ctx.memory_mut(|m| m.close_popup());
+        }
         let (escape, lost, press) = ctx.input(|i| {
             (
                 i.key_pressed(Key::Escape),

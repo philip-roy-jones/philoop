@@ -148,22 +148,41 @@ fn sample_catalog() -> authoring_bridge::Catalog {
 }
 
 #[test]
-fn new_and_existing_sessions_offer_full_access_without_a_personal_configuration_switch() {
+fn agent_access_is_chosen_from_the_chat_shield_between_messages() {
     let mut d = super::untitled::launch();
     d.app.agent.detected(sample_catalog());
     click(&mut d, "browser-new-session");
     d.frame(vec![]);
-    assert!(shows(&mut d, "Full access"));
+    assert!(!shows(&mut d, "Full access"));
     assert!(!shows(&mut d, "Use personal agent configuration"));
     click(&mut d, "new-session-create");
-    assert!(shows(&mut d, "Send with full access"));
+    assert!(shows(&mut d, "Send"));
+    assert!(shows(&mut d, ph::SHIELD_WARNING));
 
     d.app.dialog = Dialog::Harness;
     d.frame(vec![]);
-    assert!(shows(&mut d, "Full access"));
+    assert!(!shows(&mut d, "Full access"));
     assert!(!shows(&mut d, "Use personal agent configuration"));
-    click(&mut d, "harness-full-access");
     d.key(Key::Escape, Modifiers::NONE);
+    d.app.agent.write("Keep the bass");
+    d.app.set_range(Some([0, 4096]));
+    click(&mut d, "agent-access");
+    assert!(shows(&mut d, "Standard access"));
+    assert!(shows(&mut d, "Full access"));
+    d.key(Key::Escape, Modifiers::NONE);
+    assert!(!shows(&mut d, "Standard access"));
+    assert_eq!(d.app.range, Some([0, 4096]));
+    assert!(shows(&mut d, ph::SHIELD_WARNING));
+    click(&mut d, "agent-access");
+    click(&mut d, "access-standard");
+    assert!(shows(&mut d, ph::SHIELD_CHECK));
+    assert!(!shows(&mut d, "Standard access"));
+    assert_eq!(d.app.agent.draft(), ("Keep the bass", 0));
+    assert!(!d.app.agent.busy());
+    answered(&mut d, "Keep the bass", "Done");
+    click(&mut d, "agent-access");
+    click(&mut d, "access-full");
+    assert!(shows(&mut d, ph::SHIELD_WARNING));
     assert!(shows(&mut d, "Send"));
     assert!(!shows(&mut d, "Send with full access"));
 }
@@ -176,7 +195,7 @@ fn agent_sessions_live_under_agents_with_their_own_drafts() {
     assert!(d.app.agent.sessions().is_empty());
     assert!(d.app.agent.shown().is_none());
     assert!(shows(&mut d, "New session") && !shows(&mut d, "Send"));
-    assert!(!shows(&mut d, "Send with full access"));
+    assert!(!shows(&mut d, ph::SHIELD_WARNING));
     let split_x = at(&d, "browser-split").x;
     let sidebar_new = d
         .frame_output(vec![], false)
@@ -218,7 +237,6 @@ fn agent_sessions_live_under_agents_with_their_own_drafts() {
         .app
         .ctx
         .memory(|m| m.is_popup_open(Id::new("new-session-harness-popup"))));
-    click(&mut d, "new-session-full-access");
     click(&mut d, "new-session-cancel");
     assert!(d.app.dialog == Dialog::None);
     assert!(d.app.agent.sessions().is_empty());
@@ -251,8 +269,8 @@ fn agent_sessions_live_under_agents_with_their_own_drafts() {
     assert_eq!(first_provider.id, "agy");
     assert_eq!(first_provider.model, "gemini-4-neon");
     assert_eq!(first_provider.effort, "xhigh");
-    assert!(shows(&mut d, "Send with full access"));
-    assert!(!shows(&mut d, "Send"));
+    assert!(shows(&mut d, ph::SHIELD_WARNING));
+    assert!(shows(&mut d, "Send"));
     assert!(d.app.pages.probes.contains_key("save-agent-request"));
     assert!(shows(&mut d, "Antigravity · Gemini Neon"));
     answered(
@@ -277,7 +295,6 @@ fn agent_sessions_live_under_agents_with_their_own_drafts() {
     d.frame(vec![]);
     d.key(Key::Escape, Modifiers::NONE);
     d.frame(vec![]);
-    click(&mut d, "new-session-full-access");
     click(&mut d, "new-session-name");
     d.frame(vec![Input::Text("Bass mix".into())]);
     d.key(Key::Enter, Modifiers::COMMAND);
@@ -292,8 +309,10 @@ fn agent_sessions_live_under_agents_with_their_own_drafts() {
     let second_provider = d.app.agent.shown().unwrap().provider.as_ref().unwrap();
     assert_eq!(second_provider.id, "codex");
     assert_eq!(second_provider.effort, "low");
+    click(&mut d, "agent-access");
+    click(&mut d, "access-standard");
     assert!(shows(&mut d, "Send"));
-    assert!(!shows(&mut d, "Send with full access"));
+    assert!(shows(&mut d, ph::SHIELD_CHECK));
     d.app.agent.write("Round the bass");
 
     click(&mut d, &format!("browser-session-{first}"));
@@ -303,10 +322,10 @@ fn agent_sessions_live_under_agents_with_their_own_drafts() {
         "agy"
     );
     assert!(shows(&mut d, "The kick is tighter."));
-    assert!(shows(&mut d, "Send with full access"));
+    assert!(shows(&mut d, ph::SHIELD_WARNING));
     click(&mut d, "browser-audio effects");
     assert!(!shows(&mut d, "Send"));
-    assert!(!shows(&mut d, "Send with full access"));
+    assert!(!shows(&mut d, ph::SHIELD_WARNING));
     click(&mut d, &format!("browser-session-{second}"));
     assert_eq!(d.app.agent.shown().unwrap().id, second);
     assert_eq!(d.app.agent.draft(), ("Round the bass", 0));
@@ -329,13 +348,13 @@ fn agent_sessions_live_under_agents_with_their_own_drafts() {
         d.app.agent.shown().unwrap().provider.as_ref().unwrap().id,
         "codex"
     );
-    assert!(shows(&mut d, "Send with full access"));
+    assert!(shows(&mut d, ph::SHIELD_WARNING));
     save_request(&mut d, "Keep the drums dry");
     click(&mut d, &format!("browser-session-{second}"));
     assert!(shows(&mut d, "Send"));
-    assert!(!shows(&mut d, "Send with full access"));
+    assert!(shows(&mut d, ph::SHIELD_CHECK));
     click(&mut d, &format!("browser-session-{third}"));
-    assert!(shows(&mut d, "Send with full access"));
+    assert!(shows(&mut d, ph::SHIELD_WARNING));
 
     click(&mut d, "browser-new-session");
     d.frame(vec![]);
@@ -350,7 +369,8 @@ fn agent_sessions_live_under_agents_with_their_own_drafts() {
     let offline = d.app.agent.shown().unwrap().id;
     assert!(d.app.agent.shown().unwrap().provider.is_none());
     assert!(shows(&mut d, "Offline session"));
-    assert!(!shows(&mut d, "Send with full access"));
+    assert!(!shows(&mut d, ph::SHIELD_WARNING));
+    assert!(!shows(&mut d, ph::SHIELD_CHECK));
     assert!(d.app.pages.probes.contains_key("save-agent-request"));
 
     for id in [offline, third, second] {
@@ -366,7 +386,7 @@ fn agent_sessions_live_under_agents_with_their_own_drafts() {
     assert!(d.app.agent.shown().is_none());
     assert_eq!(d.app.editor.browser.label, Label::Instruments);
     assert!(!shows(&mut d, "Send"));
-    assert!(!shows(&mut d, "Send with full access"));
+    assert!(!shows(&mut d, ph::SHIELD_WARNING));
 
     d.app.create_session("Temp".into(), None);
     d.frame(vec![]);

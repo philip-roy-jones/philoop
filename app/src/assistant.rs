@@ -57,13 +57,26 @@ fn bars(p: &Painter, wave: Rect, peaks: &[f32], recording: bool, played: Option<
     }
 }
 
-struct Permissions {
-    full_access: bool,
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Access {
+    Standard,
+    #[default]
+    Full,
 }
 
-impl Default for Permissions {
-    fn default() -> Self {
-        Self { full_access: true }
+impl Access {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "Standard access",
+            Self::Full => "Full access",
+        }
+    }
+
+    fn shield(self) -> &'static str {
+        match self {
+            Self::Standard => ph::SHIELD_CHECK,
+            Self::Full => ph::SHIELD_WARNING,
+        }
     }
 }
 
@@ -72,7 +85,7 @@ pub(crate) struct Session {
     name: String,
     pub(crate) provider: Option<Provider>,
     pending_provider: Option<picker::Choice>,
-    permissions: Permissions,
+    access: Access,
     request: String,
     composing: bool,
     notes: Vec<AudioNote>,
@@ -90,7 +103,7 @@ impl Session {
             name,
             provider,
             pending_provider: None,
-            permissions: Permissions::default(),
+            access: Access::default(),
             request: String::new(),
             composing: false,
             notes: vec![],
@@ -174,7 +187,6 @@ impl Session {
 #[derive(Default)]
 pub(crate) struct NewSession {
     pub(crate) offline: bool,
-    permissions: Permissions,
     pub(crate) provider: Option<String>,
     pub(crate) name: String,
     pub(crate) search: String,
@@ -365,7 +377,7 @@ impl Agent {
         cmd["op"] = json!("review");
         if let Some(session) = self.shown() {
             cmd["session"] = json!(session.id);
-            if session.permissions.full_access {
+            if session.access == Access::Full {
                 cmd["full_access"] = json!(true);
             }
         }
@@ -901,21 +913,88 @@ impl Studio {
             }
         } else {
             let shown = self.agent.shown();
-            let label = if shown.is_some_and(|s| s.sending) {
-                "Sending…"
-            } else if shown.is_some_and(|s| s.permissions.full_access && s.provider.is_some()) {
-                "Send with full access"
-            } else {
-                "Send"
-            };
+            let sending = shown.is_some_and(|s| s.sending);
+            let label = if sending { "Sending…" } else { "Send" };
             let save = pos2(action.left() + 18., action.center().y);
             self.pages.probe("save-agent-request", save);
-            let send = rect(x + 42., bottom, w - 42., 36.);
+            let mut send = action;
+            send.min.x += 42.;
+            if shown.is_some_and(|s| s.provider.is_some()) {
+                let shield = rect(send.left(), bottom, 36., 36.);
+                self.access_menu(ui, shield);
+                send.min.x += 42.;
+            }
             if tool(ui, save, ph::FILE_TEXT, "Save request to file", false) {
                 self.request(s, &scope, true);
             } else if button(ui, send, ph::PAPER_PLANE_RIGHT, label, false) || send_key {
                 self.request(s, &scope, false);
             }
+        }
+    }
+
+    fn access_menu(&mut self, ui: &Ui, r: Rect) {
+        let Some(session) = self.agent.shown_mut() else {
+            return;
+        };
+        let current = session.access;
+        let popup = ui.make_persistent_id(("agent-access", session.id));
+        let p = ui.painter();
+        if session.busy() {
+            p.label(
+                r.center(),
+                Align2::CENTER_CENTER,
+                current.shield(),
+                19.,
+                QUIET,
+            );
+            return;
+        }
+        self.pages.probe("agent-access", r.center());
+        let shield = target(ui, r, ("access-shield", session.id));
+        shield.widget_info(|| {
+            WidgetInfo::labeled(WidgetType::Button, shield.enabled(), current.label())
+        });
+        if shield.clicked() {
+            ui.memory_mut(|m| m.toggle_popup(popup));
+        }
+        let open = ui.memory(|m| m.is_popup_open(popup));
+        if shield.hovered() || open {
+            p.block(r, 6, LINE);
+        }
+        p.label(
+            r.center(),
+            Align2::CENTER_CENTER,
+            current.shield(),
+            19.,
+            if open { WHITE } else { rgb(0xd5d5db) },
+        );
+        if !open {
+            shield.on_hover_text(current.label());
+            return;
+        }
+        popup_above_or_below_widget(
+            ui,
+            popup,
+            &shield,
+            AboveOrBelow::Above,
+            PopupCloseBehavior::CloseOnClick,
+            |ui| {
+                ui.set_width(156.);
+                ui.spacing_mut().item_spacing.y = 3.;
+                for (mode, key) in [
+                    (Access::Standard, "access-standard"),
+                    (Access::Full, "access-full"),
+                ] {
+                    let option = ui.selectable_value(&mut session.access, mode, mode.label());
+                    self.pages.probe(key, option.rect.center());
+                    if option.clicked() {
+                        ui.memory_mut(|m| m.close_popup());
+                    }
+                }
+            },
+        );
+        if session.access != current {
+            self.agent.changed();
         }
     }
 

@@ -97,11 +97,8 @@ impl Reply {
             (
                 "Access",
                 sent["full_access"].as_bool().map(|full| {
-                    Cow::Borrowed(if full {
-                        "Full access"
-                    } else {
-                        "Standard access"
-                    })
+                    let mode = if full { Access::Full } else { Access::Standard };
+                    Cow::Borrowed(mode.label())
                 }),
             ),
             (
