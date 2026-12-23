@@ -41,20 +41,37 @@ fn cargo(args: &[&str]) -> Result<()> {
 enum Check {
     Audit,
     Lint,
-    BuildAndTest,
+    Unit,
+    Integration,
     PreserveOrder,
 }
 
 fn checks(args: &[String]) -> Result<&'static [Check]> {
     use Check::*;
     match args {
-        [] => Ok(&[Audit, Lint, BuildAndTest, PreserveOrder]),
-        [name] if name == "workspace" => Ok(&[Audit, Lint, BuildAndTest]),
+        [] => Ok(&[Audit, Lint, Unit, Integration, PreserveOrder]),
+        [name] if name == "workspace" => Ok(&[Audit, Lint, Unit, Integration]),
         [name] if name == "lint" => Ok(&[Audit, Lint]),
-        [name] if name == "build-test" => Ok(&[BuildAndTest]),
+        [name] if name == "build-test" => Ok(&[Unit, Integration]),
+        [name] if name == "unit" => Ok(&[Unit]),
+        [name] if name == "integration" => Ok(&[Integration]),
         [name] if name == "preserve-order" => Ok(&[PreserveOrder]),
-        _ => bail!("Use cargo xtask check [workspace|lint|build-test|preserve-order]"),
+        _ => bail!(
+            "Use cargo xtask check [workspace|lint|build-test|unit|integration|preserve-order]"
+        ),
     }
+}
+
+fn workspace_tests(targets: &[&str]) -> Result<()> {
+    let mut args = vec![
+        "test",
+        "--workspace",
+        "--locked",
+        "--release",
+        "--no-fail-fast",
+    ];
+    args.extend_from_slice(targets);
+    cargo(&args)
 }
 
 fn main() -> Result<()> {
@@ -103,15 +120,25 @@ fn main() -> Result<()> {
             "warnings",
         ])?;
     }
-    if selected.contains(&Check::BuildAndTest) {
+    let integration = selected.contains(&Check::Integration);
+    if selected.contains(&Check::Unit) {
         cargo(&["build", "--workspace", "--locked", "--release", "--bins"])?;
-        cargo(&[
-            "test",
-            "--workspace",
-            "--locked",
-            "--release",
-            "--no-fail-fast",
-        ])?;
+        if integration {
+            workspace_tests(&[])?;
+        } else {
+            cargo(&[
+                "build",
+                "--workspace",
+                "--locked",
+                "--release",
+                "--examples",
+            ])?;
+            let units = workspace_tests(&["--lib", "--bins", "--examples"]);
+            let docs = workspace_tests(&["--doc"]);
+            units.and(docs)?;
+        }
+    } else if integration {
+        workspace_tests(&["--test", "*"])?;
     }
     if selected.contains(&Check::PreserveOrder) {
         cargo(&[
@@ -132,7 +159,10 @@ fn main() -> Result<()> {
 fn workspace_and_preserve_order_partition_the_default_check() -> Result<()> {
     let workspace = checks(&["workspace".into()])?;
     let engine = checks(&["preserve-order".into()])?;
-    assert_eq!(workspace, [Check::Audit, Check::Lint, Check::BuildAndTest]);
+    assert_eq!(
+        workspace,
+        [Check::Audit, Check::Lint, Check::Unit, Check::Integration]
+    );
     assert_eq!(engine, [Check::PreserveOrder]);
     assert!(workspace.iter().chain(engine).eq(checks(&[])?));
     assert!(checks(&["unknown".into()]).is_err());
@@ -144,10 +174,23 @@ fn lint_and_build_test_partition_the_workspace_check() -> Result<()> {
     let lint = checks(&["lint".into()])?;
     let build_test = checks(&["build-test".into()])?;
     assert_eq!(lint, [Check::Audit, Check::Lint]);
-    assert_eq!(build_test, [Check::BuildAndTest]);
+    assert_eq!(build_test, [Check::Unit, Check::Integration]);
     assert!(lint
         .iter()
         .chain(build_test)
         .eq(checks(&["workspace".into()])?));
+    Ok(())
+}
+
+#[test]
+fn unit_and_integration_partition_the_build_and_test_check() -> Result<()> {
+    let unit = checks(&["unit".into()])?;
+    let integration = checks(&["integration".into()])?;
+    assert_eq!(unit, [Check::Unit]);
+    assert_eq!(integration, [Check::Integration]);
+    assert!(unit
+        .iter()
+        .chain(integration)
+        .eq(checks(&["build-test".into()])?));
     Ok(())
 }
