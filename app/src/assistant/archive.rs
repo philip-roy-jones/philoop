@@ -278,10 +278,7 @@ mod tests {
         let first = original.shown.unwrap();
         original.new_session();
         original.write("Leave the tempo alone");
-        original.shown_mut().unwrap().permissions = Permissions {
-            full_access: false,
-            personal_config: true,
-        };
+        original.shown_mut().unwrap().permissions.full_access = false;
         original.save(true).unwrap();
         let bytes = store().read().unwrap().unwrap();
         let mut history: Value = serde_json::from_slice(&bytes).unwrap();
@@ -297,12 +294,10 @@ mod tests {
         let mut restored = Agent::new();
         restored.restore(store(), true).unwrap();
         assert_eq!(restored.draft(), ("Leave the tempo alone", 0));
-        assert!(!restored.permissions().full_access);
-        assert!(!restored.permissions().personal_config);
+        assert!(!restored.shown().unwrap().permissions.full_access);
         restored.show(first);
         assert_eq!(restored.draft(), ("Revise the chorus", 0));
-        assert!(restored.permissions().full_access);
-        assert!(!restored.permissions().personal_config);
+        assert!(restored.shown().unwrap().permissions.full_access);
     }
 
     #[test]

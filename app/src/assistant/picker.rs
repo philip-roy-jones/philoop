@@ -299,14 +299,12 @@ impl Agent {
 }
 
 impl Permissions {
-    fn controls(&mut self, ui: &mut Ui) -> Pos2 {
-        ui.checkbox(&mut self.personal_config, "Use personal agent configuration")
-            .on_hover_text("Load your settings, skills and hooks. Hooks can receive your requests and recordings. Philoop removes Orca session variables either way.");
+    fn control(&mut self, ui: &mut Ui) -> Response {
         let access = ui.checkbox(&mut self.full_access, "Full access");
-        ui.label(RichText::new("Full access lets the agent run commands and change files outside the song folder without asking. Philoop remembers this choice for this conversation. Personal settings reset on reopening.")
+        ui.label(RichText::new("Full access lets the agent run commands and change files outside the song folder without asking. Philoop remembers this choice for this conversation.")
             .color(if self.full_access { ACCENT } else { QUIET })
             .size(13.));
-        access.rect.center()
+        access
     }
 }
 
@@ -643,16 +641,16 @@ impl Studio {
             });
         ui.add_space(2.);
         if let Some(session) = self.agent.shown_mut() {
-            let previous = session.permissions.full_access;
-            ui.add_enabled_ui(!session.busy(), |ui| {
-                let access = session.permissions.controls(ui);
-                self.pages.probe("harness-full-access", access);
-            });
-            if session.permissions.full_access != previous {
+            let access = ui
+                .add_enabled_ui(!session.busy(), |ui| session.permissions.control(ui))
+                .inner;
+            self.pages
+                .probe("harness-full-access", access.rect.center());
+            if access.changed() {
                 self.agent.changed();
             }
         } else {
-            ui.label("Choose access and personal settings when you create a session.");
+            ui.label("Choose access when you create a session.");
         }
         ui.label(RichText::new("Detection checks local files only. Model access depends on your account and CLI version. Each message you send runs the harness in the song folder, where it can read and edit files. It can listen to the mix and your audio notes and send that audio to its provider.").color(QUIET).size(13.));
         if self.agent.active_provider().is_some() && ui.button("Clear selection").clicked() {
@@ -1499,8 +1497,9 @@ impl Studio {
 
         ui.add_space(2.);
         let note = if showing_harness {
-            let access = self.agent.draft_session.permissions.controls(ui);
-            self.pages.probe("new-session-full-access", access);
+            let access = self.agent.draft_session.permissions.control(ui);
+            self.pages
+                .probe("new-session-full-access", access.rect.center());
             "Detection checks local files only. Each message you send runs the harness in the song folder and can share the mix and audio notes with its provider."
         } else {
             "File-only sessions let you write requests and record audio notes, then save a handoff file without running a local harness."
@@ -1705,7 +1704,7 @@ mod tests {
     }
 
     #[test]
-    fn access_and_personal_configuration_are_independent_and_scoped_to_the_conversation() {
+    fn desktop_reviews_default_to_full_access_and_keep_opt_outs_local_to_each_session() {
         for id in ["codex", "agy"] {
             let mut agent = Agent::new();
             let mut provider = example(Some("/app/harness"));
@@ -1716,25 +1715,16 @@ mod tests {
             let review = |agent: &Agent| agent.review_request(&scope).unwrap();
             assert!(review(&agent).get("personal_config").is_none());
             assert_eq!(review(&agent)["full_access"], true);
+            assert!(agent.compose(&scope).get("full_access").is_none());
             let first = agent.shown().unwrap().id;
-            agent.shown_mut().unwrap().permissions.personal_config = true;
-            assert_eq!(review(&agent)["personal_config"], true);
-            assert_eq!(review(&agent)["full_access"], true);
-            agent.shown_mut().unwrap().permissions.personal_config = false;
             agent.shown_mut().unwrap().permissions.full_access = false;
             assert!(review(&agent).get("personal_config").is_none());
             assert!(review(&agent).get("full_access").is_none());
-            agent.shown_mut().unwrap().permissions.personal_config = true;
-            assert!(agent.compose(&scope).get("personal_config").is_none());
-            assert!(agent.compose(&scope).get("full_access").is_none());
             agent.new_session();
-            assert!(review(&agent).get("personal_config").is_none());
             assert_eq!(review(&agent)["full_access"], true);
             agent.show(first);
-            assert_eq!(review(&agent)["personal_config"], true);
             assert!(review(&agent).get("full_access").is_none());
             assert!(agent.switch().is_none());
-            assert!(review(&agent).get("personal_config").is_none());
             assert!(review(&agent).get("full_access").is_none());
         }
     }

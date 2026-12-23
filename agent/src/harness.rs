@@ -2,7 +2,6 @@
 //! The launch plan lives only in this process and is consumed exactly once.
 use super::*;
 use adapter::Installation;
-use configuration::Configuration;
 use std::{
     collections::{BTreeMap, VecDeque},
     env,
@@ -537,8 +536,7 @@ struct Review {
     notes: Vec<Vec<u8>>,
     invocation: adapter::Invocation,
     cwd: PathBuf,
-    decode: Decoder,
-    configuration: Configuration,
+    adapter: &'static adapter::Adapter,
 }
 fn pin(path: &Path) -> Result<(PathBuf, String)> {
     Ok((path.into(), hash(path)?))
@@ -555,11 +553,6 @@ fn review(desk: &Desk, mut request: Value, path_only: bool) -> Result<Review> {
         .remove("conversation")
         .map(conversation)
         .transpose()?;
-    let personal = match fields.remove("personal_config") {
-        None => false,
-        Some(Value::Bool(flag)) => flag,
-        _ => bail!("Expected a boolean for personal agent configuration"),
-    };
     let full_access = match fields.remove("full_access") {
         None => false,
         Some(Value::Bool(flag)) => flag,
@@ -616,11 +609,6 @@ fn review(desk: &Desk, mut request: Value, path_only: bool) -> Result<Review> {
         scope["audio_notes"] = json!(described);
     }
     let mut listening = json!({"rate":v["rate"],"spans":spans,"seconds":15});
-    let configuration = if personal {
-        Configuration::Personal
-    } else {
-        Configuration::Isolated(&adapter.isolation)
-    };
     let cwd = adapter.path(root);
     let agent_host = adapter.path(&host);
     let cli_folder = adapter.path(&folder);
@@ -649,7 +637,6 @@ fn review(desk: &Desk, mut request: Value, path_only: bool) -> Result<Review> {
         tools: &tools,
         model,
         effort,
-        personal,
         full_access,
         stdin: &stdin,
     })?;
@@ -664,18 +651,17 @@ fn review(desk: &Desk, mut request: Value, path_only: bool) -> Result<Review> {
         files.push(file.key);
     }
     let info = json!({"id":run,"argv":invocation.args,"cwd":cwd,"harness":adapter.name,"model":model_display,
-        "full_access":full_access,"isolation":configuration.description(),"configuration_files":files,"listening":listening,"stdin":stdin});
+        "full_access":full_access,"isolation":adapter.isolation.description,"configuration_files":files,"listening":listening,"stdin":stdin});
     Ok(Review {
         parent_token: v["token"].clone(),
         info,
         scope,
         folder,
-        configuration,
+        adapter,
         pins,
         notes: notes.into_iter().map(|(_, bytes)| bytes).collect(),
         invocation,
         cwd,
-        decode: adapter.decode,
     })
 }
 
@@ -1048,7 +1034,7 @@ impl Harness {
         let mut c = program(Path::new(&argv[0]));
         c.args(&argv[1..]).current_dir(&plan.cwd);
         let stage = note::Folder::new(plan.folder.clone())?;
-        plan.configuration.apply(&mut c, &plan.folder)?;
+        plan.adapter.isolation.apply(&mut c, &plan.folder)?;
         let lease = fs::File::create_new(plan.folder.join("owner.lock"))?;
         lease.try_lock()?;
         for file in &plan.invocation.files {
@@ -1066,7 +1052,7 @@ impl Harness {
             c,
             plan.folder,
             Some(plan.invocation.input),
-            plan.decode,
+            plan.adapter.decode,
             None,
         )?;
         job.cleanup = Some(stage);

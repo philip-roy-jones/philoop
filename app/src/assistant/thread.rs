@@ -537,19 +537,18 @@ mod tests {
     fn details_keep_the_reviewed_configuration_out_of_the_conversation() {
         let mut agent = Session::new(1, String::new(), None);
         let mut request = review("Ease the bass", &[]);
-        request["isolation"] = json!("Personal settings off");
+        request["isolation"] = json!("Isolated");
         request["full_access"] = json!(true);
         agent.post(&request);
-        request["isolation"] = json!("Personal settings on");
+        request["full_access"] = json!(false);
         let reply = agent.current().unwrap();
         assert!(reply.has_details());
         assert!(reply
             .details()
             .contains(&("Access", Cow::Borrowed("Full access"))));
-        assert!(reply.details().contains(&(
-            "Agent configuration",
-            Cow::Borrowed("Personal settings off")
-        )));
+        assert!(reply
+            .details()
+            .contains(&("Agent configuration", Cow::Borrowed("Isolated"))));
         assert_eq!(
             agent.conversation(),
             Some(json!([{"from":"musician","text":"Ease the bass"}]))

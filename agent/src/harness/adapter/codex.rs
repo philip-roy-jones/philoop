@@ -89,22 +89,20 @@ fn launch(r: &Request<'_>) -> Result<Invocation> {
         "--sandbox".into(),
         sandbox.into(),
         "--skip-git-repo-check".into(),
+        "--ignore-user-config".into(),
         "-c".into(),
         config,
     ];
     if r.full_access {
         args.extend(["-c".into(), "approval_policy=\"never\"".into()]);
     }
-    if !r.personal {
-        args.push("--ignore-user-config".into());
-        for setting in [
-            "features.hooks=false",
-            "skills.include_instructions=false",
-            "features.plugins=false",
-            "features.apps=false",
-        ] {
-            args.extend(["-c".into(), setting.into()]);
-        }
+    for setting in [
+        "features.hooks=false",
+        "skills.include_instructions=false",
+        "features.plugins=false",
+        "features.apps=false",
+    ] {
+        args.extend(["-c".into(), setting.into()]);
     }
     if !r.effort.is_empty() {
         args.extend([

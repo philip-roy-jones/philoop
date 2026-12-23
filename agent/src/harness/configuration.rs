@@ -2,33 +2,15 @@
 use super::*;
 
 /// Only the selected adapter gets its listed sign-in variables. Its callback
-/// runs after Philoop creates a private home and only in isolated mode.
+/// runs after Philoop creates a private home for the request.
 pub(super) struct Isolation {
     pub description: &'static str,
     pub variables: &'static [&'static str],
     pub prepare: fn(&mut Command, &Path) -> Result<()>,
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum Configuration {
-    Isolated(&'static Isolation),
-    Personal,
-}
-
-impl Configuration {
-    pub(super) fn description(self) -> &'static str {
-        match self {
-            Self::Isolated(profile) => profile.description,
-            Self::Personal => "Personal · Uses your agent settings, skills, hooks and environment. Editor session variables are removed.",
-        }
-    }
-
-    pub(super) fn apply(self, child: &mut Command, folder: &Path) -> Result<()> {
-        let Self::Isolated(profile) = self else {
-            detach(child);
-            return Ok(());
-        };
-
+impl Isolation {
+    pub(super) fn apply(&self, child: &mut Command, folder: &Path) -> Result<()> {
         let home = plain_path(folder).join("home");
         fs::create_dir(&home)?;
         child
@@ -79,11 +61,11 @@ impl Configuration {
                     | "XDG_RUNTIME_DIR"
                     | "DBUS_SESSION_BUS_ADDRESS"
             ) || name.starts_with("LC_");
-            if common || profile.variables.contains(&name) {
+            if common || self.variables.contains(&name) {
                 child.env(key, value);
             }
         }
-        (profile.prepare)(child, &home)
+        (self.prepare)(child, &home)
     }
 }
 

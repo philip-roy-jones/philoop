@@ -57,18 +57,13 @@ fn bars(p: &Painter, wave: Rect, peaks: &[f32], recording: bool, played: Option<
     }
 }
 
-#[derive(Clone, Copy)]
 struct Permissions {
-    personal_config: bool,
     full_access: bool,
 }
 
 impl Default for Permissions {
     fn default() -> Self {
-        Self {
-            personal_config: false,
-            full_access: true,
-        }
+        Self { full_access: true }
     }
 }
 
@@ -353,10 +348,6 @@ impl Agent {
         }
     }
 
-    fn permissions(&self) -> Permissions {
-        self.shown().map(|s| s.permissions).unwrap_or_default()
-    }
-
     fn attachments(&self) -> Vec<&Path> {
         self.shown().map_or_else(Vec::new, Session::attachments)
     }
@@ -374,9 +365,6 @@ impl Agent {
         cmd["op"] = json!("review");
         if let Some(session) = self.shown() {
             cmd["session"] = json!(session.id);
-            if session.permissions.personal_config {
-                cmd["personal_config"] = json!(true);
-            }
             if session.permissions.full_access {
                 cmd["full_access"] = json!(true);
             }
@@ -683,10 +671,7 @@ impl Studio {
             LINE,
         );
         if show_controls {
-            let mut selected = self.agent.active_provider().unwrap().clone();
-            if self.agent.permissions().personal_config {
-                selected.name.push_str("   ·   Personal settings");
-            }
+            let selected = self.agent.active_provider().unwrap().clone();
             let header = rect(x, composer, w, 26.);
             let settings = target(ui, header, "harness_config")
                 .on_hover_text("Find, install or choose a local agent harness");
@@ -915,10 +900,10 @@ impl Studio {
                 self.send(json!({"op":"cancel_harness","session":session}));
             }
         } else {
-            let label = if self.agent.shown().is_some_and(|s| s.sending) {
+            let shown = self.agent.shown();
+            let label = if shown.is_some_and(|s| s.sending) {
                 "Sending…"
-            } else if self.agent.permissions().full_access && self.agent.active_provider().is_some()
-            {
+            } else if shown.is_some_and(|s| s.permissions.full_access && s.provider.is_some()) {
                 "Send with full access"
             } else {
                 "Send"

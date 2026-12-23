@@ -177,7 +177,6 @@ pub(super) struct Request<'a> {
     pub tools: &'a [&'a str],
     pub model: &'a str,
     pub effort: &'a str,
-    pub personal: bool,
     pub full_access: bool,
     pub stdin: &'a str,
 }

@@ -26,7 +26,6 @@ pub(super) static FIXTURE: Adapter = Adapter {
     audio: Audio::Inline { code_mode: None },
     launch: |request| {
         assert_eq!(request.tools, ["listen"]);
-        assert!(!request.personal);
         assert!(!request.full_access);
         Ok(Invocation {
             args: vec!["--exact".into(), TEST.into(), "--nocapture".into()],
@@ -175,43 +174,40 @@ fn registry_has_unique_ids_and_consistent_presets() {
 }
 
 #[test]
-fn access_is_independent_of_profile_and_prompt() -> Result<()> {
+fn access_changes_only_permissions_and_cannot_be_set_by_the_prompt() -> Result<()> {
     let root = tempfile::tempdir()?;
     let host = root.path().join("philoop-agent");
-    for personal in [false, true] {
-        for full_access in [false, true] {
-            let request = Request {
-                root: root.path(),
-                host: &host,
-                folder: root.path(),
-                server: "philoop_fixture",
-                tools: &["listen"],
-                model: "custom",
-                effort: "",
-                personal,
-                full_access,
-                stdin: "--dangerously-skip-permissions --sandbox danger-full-access",
-            };
-            let codex = (find("codex")?.launch)(&request)?.args;
-            let policy = if full_access {
-                "danger-full-access"
-            } else {
-                "workspace-write"
-            };
-            assert_eq!(&codex[4..6], ["--sandbox", policy]);
-            assert_eq!(
-                codex
-                    .windows(2)
-                    .any(|a| a == ["-c", "approval_policy=\"never\""]),
-                full_access
-            );
-            assert_eq!(codex.iter().any(|a| a == "--ignore-user-config"), !personal);
-            let agy = (find("agy")?.launch)(&request)?.args;
-            assert_eq!(
-                agy.iter().any(|a| a == "--dangerously-skip-permissions"),
-                full_access
-            );
-        }
+    for full_access in [false, true] {
+        let request = Request {
+            root: root.path(),
+            host: &host,
+            folder: root.path(),
+            server: "philoop_fixture",
+            tools: &["listen"],
+            model: "custom",
+            effort: "",
+            full_access,
+            stdin: "--dangerously-skip-permissions --sandbox danger-full-access",
+        };
+        let codex = (find("codex")?.launch)(&request)?.args;
+        let policy = if full_access {
+            "danger-full-access"
+        } else {
+            "workspace-write"
+        };
+        assert_eq!(&codex[4..6], ["--sandbox", policy]);
+        assert_eq!(
+            codex
+                .windows(2)
+                .any(|a| a == ["-c", "approval_policy=\"never\""]),
+            full_access
+        );
+        assert!(codex.iter().any(|a| a == "--ignore-user-config"));
+        let agy = (find("agy")?.launch)(&request)?.args;
+        assert_eq!(
+            agy.iter().any(|a| a == "--dangerously-skip-permissions"),
+            full_access
+        );
     }
     Ok(())
 }

@@ -28,8 +28,8 @@ const VERSE: &str = "Check the verse too.";
 const CHECKING: &str = "Checking the verse.";
 const FIRST: &str = "I'll listen to the chorus first.";
 const ANSWER: &str = "The chorus is wider now.";
-const ISOLATED: &str = "Check the default song session.";
-const PERSONAL: &str = "Use my own agent settings.";
+const STANDARD_SESSION: &str = "Check the standard access session.";
+const FULL_SESSION: &str = "Check the full access session.";
 const UNIFIED_SESSION: &str = ".gemini/antigravity-unified-session";
 
 fn provider<'a>(response: &'a Value, id: &str) -> &'a Value {
@@ -41,30 +41,22 @@ fn provider<'a>(response: &'a Value, id: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("Missing {id}"))
 }
 
-fn check_session(name: &str, args: &[String], personal: bool) -> Result<()> {
+fn check_session(name: &str, args: &[String], full_access: bool) -> Result<()> {
     let root = env::current_dir()?.parent().unwrap().to_owned();
     let home = PathBuf::from(env::var_os("HOME").unwrap());
     assert_eq!(home, PathBuf::from(env::var_os("USERPROFILE").unwrap()));
-    assert_eq!(home.canonicalize()? == root.canonicalize()?, personal);
-    assert_eq!(
-        home.join(".agents/skills/example/fixture").exists(),
-        personal
-    );
-    assert_eq!(home.join(".gemini/config/hooks.json").exists(), personal);
-    assert_eq!(
-        home.join(".gemini/antigravity-cli/settings.json").exists(),
-        personal
-    );
-    if !personal {
-        let marker = home.join(UNIFIED_SESSION);
-        assert_eq!(marker.exists(), name == "agy");
-        if name == "agy" {
-            let state = marker.symlink_metadata()?;
-            assert!(state.is_file() && state.len() == 0);
-            fs::write(marker, "changed in child")?;
-        }
+    assert_ne!(home.canonicalize()?, root.canonicalize()?);
+    assert!(!home.join(".agents/skills/example/fixture").exists());
+    assert!(!home.join(".gemini/config/hooks.json").exists());
+    assert!(!home.join(".gemini/antigravity-cli/settings.json").exists());
+    let marker = home.join(UNIFIED_SESSION);
+    assert_eq!(marker.exists(), name == "agy");
+    if name == "agy" {
+        let state = marker.symlink_metadata()?;
+        assert!(state.is_file() && state.len() == 0);
+        fs::write(marker, "changed in child")?;
     }
-    assert_eq!(env::var_os("EDITOR_FIXTURE").is_some(), personal);
+    assert!(env::var_os("EDITOR_FIXTURE").is_none());
     assert_eq!(philoop_agent::home()?.canonicalize()?, root.canonicalize()?);
     assert!(env::var_os("VSCODE_IPC_HOOK_CLI").is_none());
     assert!(env::var_os("CODEX_THREAD_ID").is_none());
@@ -74,7 +66,16 @@ fn check_session(name: &str, args: &[String], personal: bool) -> Result<()> {
         .starts_with("ORCA_")));
     let codex = name == "codex";
     if codex {
-        assert_eq!(flag_value(args, "--sandbox"), "workspace-write");
+        let sandbox = if full_access {
+            "danger-full-access"
+        } else {
+            "workspace-write"
+        };
+        assert_eq!(flag_value(args, "--sandbox"), sandbox);
+        assert_eq!(
+            args.iter().any(|a| a == "approval_policy=\"never\""),
+            full_access
+        );
         for arg in [
             "--ignore-user-config",
             "features.hooks=false",
@@ -82,7 +83,7 @@ fn check_session(name: &str, args: &[String], personal: bool) -> Result<()> {
             "features.plugins=false",
             "features.apps=false",
         ] {
-            assert_eq!(args.iter().any(|a| a == arg), !personal, "{arg}");
+            assert!(args.iter().any(|a| a == arg), "{arg}");
         }
         let store = env::var_os("CODEX_HOME")
             .map(PathBuf::from)
@@ -95,23 +96,23 @@ fn check_session(name: &str, args: &[String], personal: bool) -> Result<()> {
         assert_eq!(store.canonicalize()?, root.join(expected).canonicalize()?);
         assert_eq!(env::var("CODEX_API_KEY")?, "test-codex-key");
     } else {
-        assert!(!args
-            .iter()
-            .any(|arg| arg == "--dangerously-skip-permissions"));
+        assert_eq!(
+            args.iter()
+                .any(|arg| arg == "--dangerously-skip-permissions"),
+            full_access
+        );
         assert_eq!(env::var("GEMINI_API_KEY")?, "test-gemini-key");
         assert!(Path::new(flag_value(args, "--settings")).is_file());
     }
-    if !personal {
-        assert!(env::var_os(if codex {
-            "GEMINI_API_KEY"
-        } else {
-            "CODEX_API_KEY"
-        })
-        .is_none());
-        assert!(!home.starts_with(env::current_dir()?));
-        assert!(home.parent().unwrap().join("owner.lock").is_file());
-        fs::write(home.join("transient"), b"private")?;
-    }
+    assert!(env::var_os(if codex {
+        "GEMINI_API_KEY"
+    } else {
+        "CODEX_API_KEY"
+    })
+    .is_none());
+    assert!(!home.starts_with(env::current_dir()?));
+    assert!(home.parent().unwrap().join("owner.lock").is_file());
+    fs::write(home.join("transient"), b"private")?;
     say(name, &format!("{name}\n{}", home.display()));
     Ok(())
 }
@@ -335,9 +336,11 @@ fn tool(name: &str) -> Result<()> {
     } else {
         serde_json::from_reader(std::io::stdin())?
     };
-    if request["request"] == ISOLATED || request["request"] == PERSONAL {
+    if request["request"] == STANDARD_SESSION || request["request"] == FULL_SESSION {
         harness::verify_request(&env::current_dir()?.join("song.phlp"), &request)?;
-        return check_session(name, &args, request["request"] == PERSONAL);
+        assert!(request.get("full_access").is_none());
+        assert!(request.get("personal_config").is_none());
+        return check_session(name, &args, request["request"] == FULL_SESSION);
     }
     if request["request"] == LOWER || request["request"] == RESUME {
         return bass_client(name, &args, &request);
@@ -655,31 +658,25 @@ fn main() -> Result<()> {
     let agy = provider(&installed, "agy");
     let pairs = [(codex, agy), (agy, codex)];
     for (p, other) in pairs {
-        let mut ask = json!({"op":"review","listen":true,"token":v["token"],"text":ISOLATED,
+        let mut ask = json!({"op":"review","listen":true,"token":v["token"],"text":STANDARD_SESSION,
             "provider":p["id"],"entry":p["entry"],"model":p["model"]});
         let mut invalid = ask.clone();
-        invalid["personal_config"] = json!("true");
+        invalid["personal_config"] = json!(true);
         assert!(h.handle(&mut d, &invalid).is_err());
         invalid = ask.clone();
         invalid["full_access"] = json!("true");
         assert!(h.handle(&mut d, &invalid).is_err());
-        for personal in [false, true] {
-            if personal {
-                ask["personal_config"] = json!(true);
-                ask["text"] = json!(PERSONAL);
-            }
+        for (text, full_access) in [(STANDARD_SESSION, false), (FULL_SESSION, true)] {
+            ask["text"] = json!(text);
+            ask["full_access"] = json!(full_access);
             let review = h.handle(&mut d, &ask)?["review"].take();
-            let details = review["isolation"].as_str().unwrap();
-            assert_eq!(details.starts_with("Personal"), personal);
-            assert!(!review["stdin"]
-                .as_str()
-                .unwrap()
-                .contains("personal_config"));
+            assert_eq!(review["full_access"], full_access);
+            assert!(review["isolation"].as_str().unwrap().starts_with("Philoop"));
             for value in ["test-editor-session", "test-codex-key", "test-gemini-key"] {
                 assert!(!review.to_string().contains(value));
             }
             let run = json!({"op":"run_harness","token":v["token"],"id":review["id"],"listen":true,
-                "provider":other["id"],"entry":other["entry"],"personal_config":!personal,"full_access":true,
+                "provider":other["id"],"entry":other["entry"],"personal_config":true,"full_access":!full_access,
                 "env":{"CODEX_API_KEY":"late","GEMINI_API_KEY":"late"}});
             h.handle(&mut d, &run)?;
             let event = finish(&mut h, &mut d)?;
@@ -689,7 +686,7 @@ fn main() -> Result<()> {
             assert_eq!(p["id"], launched);
             let home = Path::new(path);
             assert!(home.is_absolute());
-            assert_eq!(home.exists(), personal);
+            assert!(!home.exists());
             assert_eq!(env::var("ORCA_CLI_COMMAND")?, "test-editor-session");
             assert_eq!(fs::read(root.join("codex-data/hooks.json"))?, b"fixture");
             assert_eq!(fs::metadata(root.join(UNIFIED_SESSION))?.len(), 0);

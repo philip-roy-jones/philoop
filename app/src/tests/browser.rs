@@ -148,6 +148,27 @@ fn sample_catalog() -> authoring_bridge::Catalog {
 }
 
 #[test]
+fn new_and_existing_sessions_offer_full_access_without_a_personal_configuration_switch() {
+    let mut d = super::untitled::launch();
+    d.app.agent.detected(sample_catalog());
+    click(&mut d, "browser-new-session");
+    d.frame(vec![]);
+    assert!(shows(&mut d, "Full access"));
+    assert!(!shows(&mut d, "Use personal agent configuration"));
+    click(&mut d, "new-session-create");
+    assert!(shows(&mut d, "Send with full access"));
+
+    d.app.dialog = Dialog::Harness;
+    d.frame(vec![]);
+    assert!(shows(&mut d, "Full access"));
+    assert!(!shows(&mut d, "Use personal agent configuration"));
+    click(&mut d, "harness-full-access");
+    d.key(Key::Escape, Modifiers::NONE);
+    assert!(shows(&mut d, "Send"));
+    assert!(!shows(&mut d, "Send with full access"));
+}
+
+#[test]
 fn agent_sessions_live_under_agents_with_their_own_drafts() {
     let mut d = super::untitled::launch();
     d.app.agent.detected(sample_catalog());
