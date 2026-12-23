@@ -29,18 +29,7 @@ pub(crate) fn paint(p: &Painter, center: Pos2, size: f32, provider_id: Option<&s
         Some("codex") => Some(Mark::Codex),
         Some("agy") => Some(Mark::Antigravity),
         Some("claude") => Some(Mark::Claude),
-        None => {
-            let color = if muted { LINE } else { QUIET };
-            p.label(
-                center,
-                Align2::CENTER_CENTER,
-                ph::FILE_TEXT,
-                size * 0.92,
-                color,
-            );
-            return;
-        }
-        Some(_) => {
+        _ => {
             let color = if muted { QUIET } else { rgb(0xd5d5db) };
             p.label(
                 center,

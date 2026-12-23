@@ -328,9 +328,8 @@ fn explicit_save_and_save_as_preserve_disk_until_saved_and_prompt_for_named_song
     );
 }
 
-fn leave_crash(home: &Path, title: &str, saved: Option<&Path>, bpm: u32) {
-    let dir = philoop::untitled::root(home).join("crashed");
-    std::fs::create_dir_all(&dir).unwrap();
+fn leave_crash(dir: &Path, title: &str, saved: Option<&Path>, bpm: u32) {
+    std::fs::create_dir_all(dir).unwrap();
     let song = dir.join(format!("{title}.phlp"));
     let mut desk = philoop::Desk::default();
     let opened = match saved {
@@ -349,7 +348,7 @@ fn leave_crash(home: &Path, title: &str, saved: Option<&Path>, bpm: u32) {
 
 fn relaunch(d: &Desktop) -> Vec<String> {
     let projects = d.app.projects.as_deref();
-    philoop::untitled::recover(&philoop::untitled::root(d.dir.path()), projects)
+    Studio::recover_untitled(d.dir.path(), projects)
 }
 
 #[test]
@@ -358,6 +357,13 @@ fn revert_to_last_backup_brings_back_an_untitled_song_after_a_crash() {
     let projects = d.dir.path().join("Projects");
     d.app.projects = Some(projects.clone());
     let backups = projects.join("Backup");
+    let crashed = folder(&d);
+    d.app.create_session("Rhythm".into(), None);
+    d.app.agent.write("Hold the tempo");
+    d.app.flush_sessions();
+    d.app.agent.switch();
+    d.key(Key::N, Modifiers::COMMAND);
+    renewed(&mut d, &crashed);
     let fresh = folder(&d);
     pages::menu(&mut d, "FILE", "revert");
     assert!(d.app.dialog == Dialog::None);
@@ -366,8 +372,11 @@ fn revert_to_last_backup_brings_back_an_untitled_song_after_a_crash() {
     d.button(HOLD, true);
     d.button(HOLD, false);
     d.frame(vec![]);
-    leave_crash(d.dir.path(), "Untitled", None, 90);
+    leave_crash(&crashed, "Untitled", None, 90);
     assert_eq!(relaunch(&d), ["Untitled"]);
+    assert!(d.app.agent.sessions().is_empty());
+    d.app.create_session("Different song".into(), None);
+    d.app.agent.write("Use a slower beat");
     assert!(fresh.exists());
     assert!(philoop::untitled::last_backup(&backups, "Untitled").is_some());
     pages::menu(&mut d, "FILE", "revert");
@@ -375,6 +384,8 @@ fn revert_to_last_backup_brings_back_an_untitled_song_after_a_crash() {
     assert!(!fresh.exists());
     let song = d.app.song.as_ref().unwrap();
     assert_eq!((song.title.as_str(), song.bpm.as_str()), ("Untitled", "90"));
+    assert_eq!(d.app.agent.draft(), ("Hold the tempo", 0));
+    assert_eq!(d.app.agent.sessions().len(), 1);
     assert!(d.app.saved_path.is_none());
     assert!(d.app.dirty());
     assert!(philoop::untitled::last_backup(&backups, "Untitled").is_some());
@@ -384,6 +395,7 @@ fn revert_to_last_backup_brings_back_an_untitled_song_after_a_crash() {
     d.save_song();
     let kept = picked.with_file_name("Kept").join("Kept.phlp");
     assert_eq!(d.app.saved_path.as_ref(), Some(&kept));
+    assert_eq!(d.app.agent.draft(), ("Hold the tempo", 0));
     assert!(!d.app.dirty());
     assert_eq!(
         philoop::snapshot(&kept, None).unwrap()["score"]["tempo"],
@@ -403,7 +415,8 @@ fn revert_keeps_a_saved_songs_file_and_asks_before_losing_changes() {
     philoop::Desk::default()
         .request(&json!({"op":"new","path":groove,"bpm":100}), false)
         .unwrap();
-    leave_crash(d.dir.path(), "Groove", Some(&groove), 120);
+    let crashed = philoop::untitled::root(d.dir.path()).join("crashed");
+    leave_crash(&crashed, "Groove", Some(&groove), 120);
     assert_eq!(relaunch(&d), ["Groove"]);
     assert!(philoop::untitled::last_backup(&own.join("Backup"), "Groove").is_some());
     assert!(!projects.join("Backup").exists());

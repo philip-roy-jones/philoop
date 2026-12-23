@@ -1,4 +1,5 @@
 use eframe::egui::Context;
+pub use philoop::harness::{effort_label, valid_model_id};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -223,34 +224,14 @@ pub struct Provider {
     pub custom_efforts: Vec<String>,
     #[serde(default)]
     pub install_url: Option<String>,
+    #[serde(default)]
+    pub install_command: Option<String>,
+    #[serde(default)]
+    pub login_command: Option<String>,
     pub package: String,
     pub entry: Option<String>,
     pub managed: bool,
     pub occupied: bool,
-}
-
-pub fn valid_model_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 128
-        && !id.starts_with('-')
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'/'))
-}
-
-pub fn effort_label(effort: &str) -> &'static str {
-    match effort {
-        "" => "Default",
-        "none" => "None",
-        "minimal" => "Minimal",
-        "low" => "Low",
-        "medium" => "Medium",
-        "high" => "High",
-        "xhigh" => "XHigh",
-        "max" => "Max",
-        "ultra" => "Ultra",
-        _ => "Custom",
-    }
 }
 
 impl Provider {
@@ -356,6 +337,7 @@ pub struct Event {
     pub exported: bool,
     pub opened: bool,
     pub reverted: bool,
+    pub untitled_backup: Option<PathBuf>,
     pub created: Vec<String>,
     pub receipt: Option<Value>,
     #[serde(skip)]
@@ -364,12 +346,14 @@ pub struct Event {
     pub refresh: bool,
     #[serde(skip)]
     pub save_finished: bool,
+    pub session: Option<u64>,
     #[serde(skip)]
     pub reviewed: bool,
     pub review: Option<Value>,
     pub reply: Option<String>,
     pub log: Option<String>,
     pub step: Option<String>,
+    pub approval: Option<philoop::harness::Approval>,
     pub listening: Option<String>,
     pub started: bool,
     pub finished: bool,
@@ -425,6 +409,10 @@ impl Bridge {
     }
     pub fn revoke(&self) {
         self.fence.revoke()
+    }
+
+    pub fn revoke_session(&self, session: u64) {
+        self.fence.revoke_session(session);
     }
 
     pub fn start(ctx: Context) -> std::io::Result<Self> {
@@ -492,9 +480,9 @@ impl Bridge {
                 | "refresh"
                 | "save_plugin"
                 | "export"
-                | "handoff"
                 | "review"
                 | "run_harness"
+                | "answer_harness"
                 | "cancel_harness"
                 | "discover_harnesses"
                 | "install_harness"
@@ -526,7 +514,7 @@ impl Bridge {
             message["load_id"] = Value::from(self.requested + 1);
         }
         if message["op"] == "cancel_harness" {
-            self.revoke()
+            self.revoke_session(message["session"].as_u64().unwrap_or_default());
         }
         self.commands.as_ref().unwrap().send(message).map_err(|_| {
             std::io::Error::new(std::io::ErrorKind::BrokenPipe, "Authoring bridge closed")
@@ -557,6 +545,9 @@ fn author(
             event.refresh = command.is_some_and(|cmd| cmd["op"] == "refresh");
             event.save_finished = command.is_some_and(|cmd| cmd["op"] == "save_song");
             event.reviewed = command.is_some_and(|cmd| cmd["op"] == "review");
+            if let Some(cmd) = command {
+                event.session = cmd["session"].as_u64();
+            }
             event.working = working;
             let sent = tx.send(event).is_ok();
             ctx.request_repaint();

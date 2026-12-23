@@ -1,41 +1,73 @@
 use super::*;
+use sha2::{Digest, Sha256};
 
-fn validate_provider(active: &Provider, catalog: &Catalog) -> Option<Provider> {
-    catalog
-        .items
-        .iter()
-        .find(|item| item.id == active.id && item.entry == active.entry && item.entry.is_some())
-        .and_then(|item| {
-            let mut updated = item.clone();
-            let ok = if active.custom_model {
-                updated.select_custom_model(&active.model)
-            } else {
-                updated.select_model(&active.model)
-            };
-            (ok && updated.select_effort(&active.effort)).then_some(updated)
-        })
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(super) struct Choice {
+    id: String,
+    entry_hash: Option<[u8; 32]>,
+    model: String,
+    custom_model: bool,
+    effort: String,
+}
+
+fn entry_hash(entry: &str) -> [u8; 32] {
+    Sha256::digest(entry.as_bytes()).into()
+}
+
+impl From<&Provider> for Choice {
+    fn from(provider: &Provider) -> Self {
+        Self {
+            id: provider.id.clone(),
+            entry_hash: provider.entry.as_deref().map(entry_hash),
+            model: provider.model.clone(),
+            custom_model: provider.custom_model,
+            effort: provider.effort.clone(),
+        }
+    }
+}
+
+impl Choice {
+    fn resolve(&self, catalog: &Catalog) -> Option<Provider> {
+        let hash = self.entry_hash?;
+        let mut updated = catalog
+            .items
+            .iter()
+            .find(|item| item.id == self.id && item.entry.as_deref().map(entry_hash) == Some(hash))?
+            .clone();
+        let ok = if self.custom_model {
+            updated.select_custom_model(&self.model)
+        } else {
+            updated.select_model(&self.model)
+        };
+        (ok && updated.select_effort(&self.effort)).then_some(updated)
+    }
 }
 
 impl Agent {
     pub fn detected(&mut self, catalog: Catalog) {
         let mut invalidated = false;
         if let Some(active) = &self.selected {
-            let kept = validate_provider(active, &catalog);
-            if kept.is_none() {
-                invalidated = true;
-            }
-            self.selected = kept;
+            self.selected = Choice::from(active).resolve(&catalog);
+            invalidated = self.selected.is_none();
         }
+        let mut lost_provider = false;
         for session in &mut self.sessions {
             if let Some(active) = &session.provider {
-                let kept = validate_provider(active, &catalog);
-                if kept.is_none() {
+                session.set_provider(Choice::from(active).resolve(&catalog));
+                lost_provider |= session.provider.is_none();
+            } else if let Some(choice) = &session.pending_provider {
+                session.set_provider(choice.resolve(&catalog));
+                if session.provider.is_some() {
+                    session.pending_provider = None;
+                } else {
                     invalidated = true;
                 }
-                session.provider = kept;
             }
         }
-        if invalidated {
+        if lost_provider {
+            self.changed();
+        }
+        if invalidated || lost_provider {
             self.notice = Some((
                 true,
                 "The harness or model changed. Choose a harness again.".into(),
@@ -51,13 +83,19 @@ impl Agent {
         self.scanning = false;
     }
 
+    fn select_provider(&mut self, provider: Option<Provider>) {
+        self.selected = provider.clone();
+        if let Some(shown) = self.shown_mut() {
+            shown.set_provider(provider);
+            shown.pending_provider = None;
+            self.changed();
+        }
+    }
+
     pub fn prepare_new_session(&mut self) {
         self.draft_session = NewSession {
             provider: self.selected.as_ref().map(|p| p.id.clone()),
-            offline: false,
-            name: String::new(),
-            search: String::new(),
-            installing: false,
+            ..Default::default()
         };
     }
 
@@ -174,6 +212,7 @@ impl Agent {
         {
             if active.select_model(model_id) {
                 next_effort = Some(active.effort.clone());
+                self.changed();
             }
         }
         if let Some(effort) = next_effort {
@@ -196,7 +235,9 @@ impl Agent {
             .and_then(|s| s.provider.as_mut())
             .filter(|active| active.id == provider_id)
         {
-            active.select_effort(effort);
+            if active.select_effort(effort) {
+                self.changed();
+            }
         }
     }
 
@@ -239,6 +280,7 @@ impl Agent {
             {
                 if active.select_custom_model(&trimmed) {
                     next_effort = Some(active.effort.clone());
+                    self.changed();
                 }
             }
             if let Some(effort) = next_effort {
@@ -407,8 +449,10 @@ impl Studio {
                             self.agent.notice =
                                 Some((false, format!("Copied the {} program path.", item.name)));
                         }
-                    } else {
-                        details.on_hover_text(item.install_url.as_deref().unwrap_or(&item.package));
+                    } else if let Some(url) = &item.install_url {
+                        details.on_hover_text(url);
+                    } else if !item.package.is_empty() {
+                        details.on_hover_text(&item.package);
                     }
                     p.circle_filled(pos2(x + 3.5, y + 11.), 3.0, color);
                     p.with_clip_rect(info).label(
@@ -435,10 +479,7 @@ impl Studio {
                         if !model_valid {
                             p.label(action.center(), Align2::CENTER_CENTER, "Use", 13., QUIET);
                         } else if button(ui, action, "", "Use", false) {
-                            self.agent.selected = Some(configured.clone());
-                            if let Some(shown) = self.agent.shown_mut() {
-                                shown.provider = Some(configured.clone());
-                            }
+                            self.agent.select_provider(Some(configured));
                             stay = false;
                         }
                     } else if busy {
@@ -591,10 +632,7 @@ impl Studio {
         ui.add_space(2.);
         ui.label(RichText::new("Detection checks local files only. Model access depends on your account and CLI version. Each message you send runs the harness in the song folder, where it can read and edit files. It can listen to the mix and your audio notes and send that audio to its provider.").color(QUIET).size(13.));
         if self.agent.active_provider().is_some() && ui.button("Clear selection").clicked() {
-            self.agent.selected = None;
-            if let Some(shown) = self.agent.shown_mut() {
-                shown.provider = None;
-            }
+            self.agent.select_provider(None);
         }
         stay
     }
@@ -606,17 +644,11 @@ impl Studio {
         let mut rows = self.agent.catalog.items.clone();
         rows.sort_by_key(|p| p.entry.is_none());
 
-        let selected_item = if self.agent.draft_session.offline {
-            None
-        } else {
-            self.agent
-                .draft_session
-                .provider
-                .as_deref()
-                .and_then(|id| rows.iter().find(|p| p.id == id))
+        let resolve = |id: Option<&str>| {
+            id.and_then(|id| rows.iter().find(|p| p.id == id))
                 .or_else(|| rows.first())
-                .cloned()
         };
+        let selected_item = resolve(self.agent.draft_session.provider.as_deref());
 
         let full_w = ui.available_width();
         ui.horizontal(|ui| {
@@ -650,8 +682,8 @@ impl Studio {
                 {
                     self.scan_harnesses();
                 }
-                if let Some(entry) = selected_item.as_ref().and_then(|i| i.entry.as_ref()) {
-                    let item_name = selected_item.as_ref().unwrap().name.clone();
+                if let Some(entry) = selected_item.and_then(|i| i.entry.as_ref()) {
+                    let item_name = selected_item.unwrap().name.clone();
                     let copy = ui
                         .add(
                             Button::new(RichText::new(ph::FILES).size(13.).color(QUIET))
@@ -667,7 +699,7 @@ impl Studio {
             });
         });
 
-        let selected_config = selected_item.as_ref().map(|item| {
+        let selected_config = selected_item.map(|item| {
             let custom_open = self
                 .agent
                 .custom_open
@@ -679,11 +711,11 @@ impl Studio {
         });
         let primary_label = match &selected_item {
             Some(item) => item.name.clone(),
-            None => "Save file only (offline)".into(),
+            None => "Choose harness".into(),
         };
         let popup_id = Id::new("new-session-harness-popup");
         let popup_open = ui.memory(|m| m.is_popup_open(popup_id));
-        let secondary_label = match (&selected_item, &selected_config) {
+        let secondary_label = match (selected_item, &selected_config) {
             (Some(item), _) if self.agent.installing.as_ref() == Some(&item.name) => {
                 Some("·  Installing…".into())
             }
@@ -729,8 +761,8 @@ impl Studio {
                 p,
                 pos2(btn_rect.left() + 18., btn_rect.center().y),
                 16.,
-                selected_item.as_ref().map(|i| i.id.as_str()),
-                selected_item.as_ref().is_some_and(|i| i.entry.is_none()),
+                selected_item.map(|i| i.id.as_str()),
+                selected_item.is_some_and(|i| i.entry.is_none()),
             );
             let name_galley = p.layout_no_wrap(primary_label, strong(14.), WHITE);
             let name_x = btn_rect.left() + 34.;
@@ -771,7 +803,7 @@ impl Studio {
             ui.memory_mut(|m| m.toggle_popup(popup_id));
         }
 
-        let mut picked_harness: Option<Option<String>> = None;
+        let mut picked_harness = None;
         let mut picked_model: Option<(String, String)> = None;
         let mut picked_effort: Option<(String, String)> = None;
         let mut open_custom_for: Option<String> = None;
@@ -864,7 +896,6 @@ impl Studio {
                                     }
                                 }
                             }
-                            let offline_hit = "save file only offline".contains(&query);
                             ScrollArea::vertical()
                                 .id_salt("new-session-search-results")
                                 .auto_shrink([false, false])
@@ -872,7 +903,7 @@ impl Studio {
                                 .show(ui, |ui| {
                                     ui.vertical(|ui| {
                                         ui.spacing_mut().item_spacing.y = 2.;
-                                        if matches.is_empty() && !offline_hit {
+                                        if matches.is_empty() {
                                             ui.add_space(6.);
                                             ui.label(
                                                 RichText::new("No matching models")
@@ -883,7 +914,6 @@ impl Studio {
                                         }
                                         for (item, opt) in matches {
                                             let is_cur = selected_item
-                                                .as_ref()
                                                 .is_some_and(|s| s.id == item.id)
                                                 && selected_config.as_ref().is_some_and(
                                                     |(custom, cfg, _)| {
@@ -945,44 +975,9 @@ impl Studio {
                                                 );
                                             }
                                             if resp.clicked() {
-                                                picked_harness = Some(Some(item.id.clone()));
+                                                picked_harness = Some(item.id.clone());
                                                 picked_model =
                                                     Some((item.id.clone(), opt.id.clone()));
-                                                clear_search = true;
-                                            }
-                                        }
-                                        if offline_hit {
-                                            let is_cur = selected_item.is_none();
-                                            let (r, resp) = ui.allocate_exact_size(
-                                                vec2(inner_w, 28.),
-                                                Sense::click(),
-                                            );
-                                            let resp =
-                                                resp.on_hover_cursor(CursorIcon::PointingHand);
-                                            self.pages
-                                                .probe("new-session-search-offline", r.center());
-                                            let p = ui.painter();
-                                            if is_cur {
-                                                p.block(r, 5, blend(PANEL, ACCENT, 0.24));
-                                            } else if resp.hovered() {
-                                                p.block(r, 5, rgb(0x2b2d33));
-                                            }
-                                            brand::paint(
-                                                p,
-                                                pos2(r.left() + 15., r.center().y),
-                                                15.,
-                                                None,
-                                                false,
-                                            );
-                                            p.label(
-                                                pos2(r.left() + 30., r.center().y),
-                                                Align2::LEFT_CENTER,
-                                                "Save file only (offline)",
-                                                13.,
-                                                WHITE,
-                                            );
-                                            if resp.clicked() {
-                                                picked_harness = Some(None);
                                                 clear_search = true;
                                             }
                                         }
@@ -1004,14 +999,12 @@ impl Studio {
                         ui.set_width(rail_w);
                         ui.spacing_mut().item_spacing.y = 4.;
                         for item in &rows {
-                            let selected = selected_item.as_ref().is_some_and(|s| s.id == item.id);
+                            let selected = selected_item.is_some_and(|s| s.id == item.id);
                             let (r, resp) =
                                 ui.allocate_exact_size(vec2(rail_w, 34.), Sense::click());
                             let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-                            self.pages.probe(
-                                &format!("new-session-harness-{}", item.id),
-                                r.center(),
-                            );
+                            self.pages
+                                .probe(&format!("new-session-harness-{}", item.id), r.center());
                             let p = ui.painter();
                             if selected {
                                 p.block(r, 6, blend(PANEL, ACCENT, 0.24));
@@ -1028,35 +1021,8 @@ impl Studio {
                                 format!("{} (Not installed)", item.name)
                             };
                             if resp.on_hover_text(tip).clicked() {
-                                picked_harness = Some(Some(item.id.clone()));
+                                picked_harness = Some(item.id.clone());
                             }
-                        }
-                        if !rows.is_empty() {
-                            let (sep, _) =
-                                ui.allocate_exact_size(vec2(rail_w, 6.), Sense::hover());
-                            ui.painter().rule(
-                                pos2(sep.left() + 6., sep.center().y),
-                                pos2(sep.right() - 6., sep.center().y),
-                                LINE,
-                            );
-                        }
-                        let off_sel = selected_item.is_none();
-                        let (r, resp) = ui.allocate_exact_size(vec2(rail_w, 34.), Sense::click());
-                        let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-                        self.pages.probe("new-session-harness-offline", r.center());
-                        let p = ui.painter();
-                        if off_sel {
-                            p.block(r, 6, blend(PANEL, ACCENT, 0.24));
-                            p.outline(r, 6, blend(PANEL, ACCENT, 0.55));
-                        } else if resp.hovered() {
-                            p.block(r, 6, LINE);
-                        }
-                        brand::paint(p, r.center(), 16., None, false);
-                        if resp
-                            .on_hover_text("Save file only (offline)")
-                            .clicked()
-                        {
-                            picked_harness = Some(None);
                         }
                     });
 
@@ -1072,7 +1038,7 @@ impl Studio {
                                 ui.set_max_width(inner_w);
                                 ui.set_min_height(body_h);
                                 if let (Some(item), Some((custom_open, configured, _))) =
-                                    (&selected_item, &selected_config)
+                                    (selected_item, &selected_config)
                                 {
                                     let chosen_id = configured.model.as_str();
                                     ScrollArea::vertical()
@@ -1203,7 +1169,9 @@ impl Studio {
                                                         Some((item.id.clone(), draft.clone()));
                                                 }
                                                 if !draft.trim().is_empty()
-                                                    && !authoring_bridge::valid_model_id(draft.trim())
+                                                    && !authoring_bridge::valid_model_id(
+                                                        draft.trim(),
+                                                    )
                                                 {
                                                     ui.label(
                                                         RichText::new("Invalid model ID")
@@ -1216,18 +1184,9 @@ impl Studio {
                                 } else {
                                     ui.add_space(4.);
                                     ui.label(
-                                        RichText::new("Save file only (offline)")
-                                            .size(13.5)
-                                            .strong()
-                                            .color(WHITE),
-                                    );
-                                    ui.add_space(4.);
-                                    ui.label(
-                                        RichText::new(
-                                            "Write requests and record audio notes, then save a handoff file without running a local harness.",
-                                        )
-                                        .size(12.)
-                                        .color(QUIET),
+                                        RichText::new("Choose a harness to see its models.")
+                                            .size(12.)
+                                            .color(QUIET),
                                     );
                                 }
                             });
@@ -1247,7 +1206,7 @@ impl Studio {
                                 ui.label(RichText::new("Effort").size(12.).color(QUIET));
                                 ui.add_space(2.);
                                 if let (Some(item), Some((_, configured, _))) =
-                                    (&selected_item, &selected_config)
+                                    (selected_item, &selected_config)
                                 {
                                     let efforts = configured.available_efforts();
                                     if efforts.is_empty() {
@@ -1268,9 +1227,8 @@ impl Studio {
                                                         vec2(row_w, 28.),
                                                         Sense::click(),
                                                     );
-                                                    let resp = resp.on_hover_cursor(
-                                                        CursorIcon::PointingHand,
-                                                    );
+                                                    let resp = resp
+                                                        .on_hover_cursor(CursorIcon::PointingHand);
                                                     let key = if level.is_empty() {
                                                         "default"
                                                     } else {
@@ -1282,11 +1240,7 @@ impl Studio {
                                                     );
                                                     let p = ui.painter();
                                                     if on {
-                                                        p.block(
-                                                            r,
-                                                            5,
-                                                            blend(PANEL, ACCENT, 0.24),
-                                                        );
+                                                        p.block(r, 5, blend(PANEL, ACCENT, 0.24));
                                                     } else if resp.hovered() {
                                                         p.block(r, 5, rgb(0x2b2d33));
                                                     }
@@ -1307,10 +1261,8 @@ impl Studio {
                                                         );
                                                     }
                                                     if resp.clicked() {
-                                                        picked_effort = Some((
-                                                            item.id.clone(),
-                                                            level.clone(),
-                                                        ));
+                                                        picked_effort =
+                                                            Some((item.id.clone(), level.clone()));
                                                     }
                                                 }
                                             });
@@ -1328,16 +1280,8 @@ impl Studio {
         if clear_search {
             self.agent.draft_session.search.clear();
         }
-        if let Some(choice) = picked_harness {
-            match choice {
-                Some(id) => {
-                    self.agent.draft_session.offline = false;
-                    self.agent.draft_session.provider = Some(id);
-                }
-                None => {
-                    self.agent.draft_session.offline = true;
-                }
-            }
+        if let Some(id) = picked_harness {
+            self.agent.draft_session.provider = Some(id);
         }
         if let Some((provider_id, model_id)) = picked_model {
             self.agent.set_draft_model(&provider_id, &model_id);
@@ -1349,21 +1293,8 @@ impl Studio {
             self.agent.set_draft_custom_model(&provider_id, draft);
         }
 
-        let active_item = if self.agent.draft_session.offline {
-            None
-        } else {
-            self.agent
-                .draft_session
-                .provider
-                .as_deref()
-                .and_then(|id| rows.iter().find(|p| p.id == id))
-                .or_else(|| rows.first())
-                .cloned()
-        };
-        let mut ready_provider: Option<Provider> = None;
-        let mut can_create = false;
-        let showing_harness = active_item.is_some();
-        if let Some(item) = active_item {
+        let mut ready_provider = None;
+        if let Some(item) = resolve(self.agent.draft_session.provider.as_deref()) {
             let installed = item.entry.is_some();
             let pending = self.agent.installing.as_ref() == Some(&item.name);
             if !installed {
@@ -1403,14 +1334,12 @@ impl Studio {
                     return false;
                 }
             }
-            let (configured, model_valid) = self.agent.configured(&item);
+            let (configured, model_valid) = self.agent.configured(item);
             if installed && model_valid {
                 ready_provider = Some(configured);
-                can_create = true;
             }
-        } else {
-            can_create = true;
         }
+        let can_create = ready_provider.is_some();
 
         ui.add_space(4.);
         ui.horizontal(|ui| {
@@ -1436,11 +1365,7 @@ impl Studio {
         }
 
         ui.add_space(2.);
-        let note = if showing_harness {
-            "Detection checks local files only. Each message you send runs the harness in the song folder and can share the mix and audio notes with its provider."
-        } else {
-            "File-only sessions let you write requests and record audio notes, then save a handoff file without running a local harness."
-        };
+        let note = "Detection checks local files only. Each message you send runs the harness in the song folder and can share the mix and audio notes with its provider.";
         ui.label(RichText::new(note).size(12.).color(QUIET));
 
         ui.add_space(4.);
@@ -1485,16 +1410,12 @@ impl Studio {
             self.agent.draft_session.installing = false;
             return false;
         }
-        if create {
+        if let Some(provider) = ready_provider.filter(|_| create) {
             ui.memory_mut(|m| m.close_popup());
             let name = std::mem::take(&mut self.agent.draft_session.name);
             self.agent.draft_session.installing = false;
-            if let Some(provider) = ready_provider {
-                self.agent.selected = Some(provider.clone());
-                self.create_session(name, Some(provider));
-            } else {
-                self.create_session(name, None);
-            }
+            self.agent.selected = Some(provider.clone());
+            self.create_session(name, Some(provider));
             return false;
         }
         true
@@ -1515,28 +1436,30 @@ impl Studio {
             return true;
         }
         if item.package.is_empty() {
-            ui.label("Install Antigravity CLI with Google Antigravity’s official installer, then sign in once in a terminal and click Refresh in Philoop.");
-            let command = if cfg!(windows) {
-                "irm https://antigravity.google/cli/install.ps1 | iex"
-            } else {
-                "curl -fsSL https://antigravity.google/cli/install.sh | bash"
-            };
-            ui.separator();
-            ui.strong(if cfg!(windows) {
-                "PowerShell"
-            } else {
-                "Terminal"
-            });
-            ui.monospace(command);
-            if ui.button(format!("{}   Copy command", ph::FILES)).clicked() {
-                ui.ctx().copy_text(command.to_owned());
-                self.agent.notice = Some((false, "Copied the Antigravity install command.".into()));
-            }
-            ui.separator();
-            ui.label("After installing, run agy login (or agy) to sign in, then return here and click Refresh.");
+            ui.label(format!("Install {} outside Philoop.", item.name));
             if let Some(url) = &item.install_url {
-                ui.hyperlink_to("Antigravity CLI setup guide", url);
+                ui.hyperlink_to(format!("{} setup guide", item.name), url);
             }
+            if let Some(command) = &item.install_command {
+                ui.separator();
+                ui.strong(if cfg!(windows) {
+                    "PowerShell"
+                } else {
+                    "Terminal"
+                });
+                ui.monospace(command);
+                if ui.button(format!("{}   Copy command", ph::FILES)).clicked() {
+                    ui.ctx().copy_text(command.clone());
+                    self.agent.notice =
+                        Some((false, format!("Copied the {} install command.", item.name)));
+                }
+            }
+            if let Some(login) = &item.login_command {
+                ui.separator();
+                ui.label("After installing, sign in from a terminal.");
+                ui.monospace(login);
+            }
+            ui.label("Return to Philoop and click Refresh.");
             return true;
         }
         if item.occupied {
@@ -1608,6 +1531,8 @@ mod tests {
             }],
             custom_efforts: vec!["".into(), "low".into(), "high".into(), "xhigh".into()],
             install_url: None,
+            install_command: None,
+            login_command: None,
             package: "@openai/codex".into(),
             entry: entry.map(str::to_string),
             managed: false,
@@ -1616,17 +1541,71 @@ mod tests {
     }
 
     #[test]
-    fn desktop_reviews_always_include_listening_but_file_requests_do_not() {
+    fn desktop_review_adds_listening_and_session_to_the_request() {
         let mut agent = Agent::new();
         agent.choose(example(Some("/app/codex")));
         agent.write("Ease the bass");
         for scope in [Scope::Song, Scope::Passage([100, 15000])] {
-            assert_eq!(agent.review_request(&scope).unwrap()["listen"], true);
+            let review = agent.review_request(&scope).unwrap();
+            assert_eq!(review["listen"], true);
+            assert_eq!(review["session"], agent.shown().unwrap().id);
+            assert!(agent.compose(&scope).get("session").is_none());
             assert!(scope
                 .request(&agent.shown().unwrap().request)
                 .get("listen")
                 .is_none());
         }
+    }
+
+    #[test]
+    fn desktop_reviews_default_to_full_access_and_keep_opt_outs_local_to_each_session() {
+        for id in ["codex", "agy"] {
+            let mut agent = Agent::new();
+            let mut provider = example(Some("/app/harness"));
+            provider.id = id.into();
+            agent.choose(provider);
+            agent.write("Try a wider bass");
+            let scope = Scope::Song;
+            let review = |agent: &Agent| agent.review_request(&scope).unwrap();
+            assert!(review(&agent).get("personal_config").is_none());
+            assert_eq!(review(&agent)["permission_mode"], "full-access");
+            assert!(agent.compose(&scope).get("permission_mode").is_none());
+            let first = agent.shown().unwrap().id;
+            for &mode in permission_modes(id) {
+                agent.shown_mut().unwrap().permission_mode = mode;
+                let cmd = review(&agent);
+                assert_eq!(cmd["permission_mode"], json!(mode));
+                assert!(cmd.get("full_access").is_none());
+                assert!(cmd.get("personal_config").is_none());
+                assert!(agent.compose(&scope).get("permission_mode").is_none());
+            }
+            agent.shown_mut().unwrap().permission_mode = PermissionMode::Auto;
+            agent.new_session();
+            assert_eq!(review(&agent)["permission_mode"], "full-access");
+            agent.show(first);
+            assert_eq!(review(&agent)["permission_mode"], "auto");
+            assert!(agent.switch().is_none());
+            assert!(review(&agent).get("permission_mode").is_none());
+        }
+    }
+
+    #[test]
+    fn changing_harness_falls_back_to_ask_without_expanding_edit_access() {
+        let mut agent = Agent::new();
+        let mut agy = example(Some("/app/agy"));
+        agy.id = "agy".into();
+        agent.create_session(String::new(), Some(agy.clone()));
+        agent.shown_mut().unwrap().permission_mode = PermissionMode::AcceptEdits;
+        agent.select_provider(Some(example(Some("/app/codex"))));
+        let mode =
+            |agent: &Agent| agent.review_request(&Scope::Song).unwrap()["permission_mode"].clone();
+        assert_eq!(mode(&agent), "ask");
+        agent.shown_mut().unwrap().permission_mode = PermissionMode::Auto;
+        agent.select_provider(Some(agy.clone()));
+        assert_eq!(mode(&agent), "auto");
+        agy.id = "unknown".into();
+        agent.select_provider(Some(agy));
+        assert_eq!(mode(&agent), "ask");
     }
 
     fn recorded(samples: Vec<i16>) -> AudioNote {
@@ -1640,7 +1619,7 @@ mod tests {
     }
 
     #[test]
-    fn audio_notes_join_review_and_save_file_in_order_but_an_empty_draft_does_not() {
+    fn audio_notes_join_review_in_order_but_an_empty_draft_does_not() {
         let mut agent = Agent::new();
         agent.choose(example(Some("/app/codex")));
         agent.new_session();
@@ -1690,6 +1669,76 @@ mod tests {
         });
         assert!(agent.selected.is_none());
         assert!(matches!(agent.notice, Some((true, _))));
+    }
+
+    #[test]
+    fn restored_choices_use_fresh_local_detection_and_keep_each_sessions_model() {
+        let mut saved = example(Some("/one/codex"));
+        assert!(saved.select_custom_model("gpt-6.3-astra-fast"));
+        assert!(saved.select_effort("xhigh"));
+        let encoded = serde_json::to_string(&Choice::from(&saved)).unwrap();
+        assert!(!encoded.contains("/one/codex"));
+        assert!(!encoded.contains(&saved.package));
+
+        let mut agent = Agent::new();
+        let first = agent.create_session("Drums".into(), None);
+        agent.shown_mut().unwrap().pending_provider = Some(serde_json::from_str(&encoded).unwrap());
+        agent.create_session("Bass".into(), None);
+        agent.shown_mut().unwrap().pending_provider =
+            Some(Choice::from(&example(Some("/one/codex"))));
+        for entry in [None, Some("/two/codex")] {
+            agent.detected(Catalog {
+                items: vec![example(entry)],
+                ..Default::default()
+            });
+            assert!(agent.sessions().iter().all(|s| s.provider.is_none()));
+        }
+
+        let mut detected = example(Some("/one/codex"));
+        detected.package = "fresh-package".into();
+        agent.detected(Catalog {
+            items: vec![detected],
+            ..Default::default()
+        });
+        assert!(agent
+            .sessions()
+            .iter()
+            .all(|s| s.pending_provider.is_none()));
+        assert_eq!(agent.program_name(), "Codex   ·   GPT-6.3 Astra");
+        agent.show(first);
+        let restored = agent.active_provider().unwrap();
+        assert_eq!(restored.package, "fresh-package");
+        assert!(restored.custom_model);
+        assert_eq!(restored.model, "gpt-6.3-astra-fast");
+        assert_eq!(restored.effort, "xhigh");
+        assert!(!agent.busy());
+    }
+
+    #[test]
+    fn restored_choices_require_valid_settings_and_yield_to_manual_selection() {
+        let provider = example(Some("/app/codex"));
+        let mut choice = Choice::from(&provider);
+        let catalog = || Catalog {
+            items: vec![provider.clone()],
+            ..Default::default()
+        };
+        choice.effort = "unsupported".into();
+        assert!(choice.resolve(&catalog()).is_none());
+        choice.effort.clear();
+        choice.model = "removed-preset".into();
+        assert!(choice.resolve(&catalog()).is_none());
+        choice.custom_model = true;
+        choice.model = "--bad flag".into();
+        assert!(choice.resolve(&catalog()).is_none());
+
+        let mut agent = Agent::new();
+        agent.create_session("Bass".into(), None);
+        agent.shown_mut().unwrap().pending_provider = Some(Choice::from(&provider));
+        agent.select_provider(Some(example(Some("/other/codex"))));
+        assert!(agent.shown().unwrap().pending_provider.is_none());
+        agent.select_provider(None);
+        agent.detected(catalog());
+        assert!(agent.active_provider().is_none());
     }
 
     #[test]
@@ -1744,6 +1793,8 @@ mod tests {
             ],
             custom_efforts: vec!["".into(), "low".into(), "high".into()],
             install_url: Some("https://antigravity.google/docs/getting-started?tab=cli".into()),
+            install_command: None,
+            login_command: None,
             package: String::new(),
             entry: Some("/app/agy".into()),
             managed: false,
@@ -1835,7 +1886,7 @@ mod tests {
         });
         assert!(agent.installing.is_none());
         assert!(agent.selected.is_none());
-        assert!(!agent.running);
+        assert!(!agent.busy());
         assert_eq!(agent.shown().unwrap().request, "Keep this idea");
     }
 

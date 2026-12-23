@@ -1,23 +1,23 @@
+//! What a running harness has said so far. Readers add its output line by
+//! line as it arrives, so the desktop can show a reply while it grows.
 use super::*;
 
+/// Bytes kept from the end of the reply and of the log.
 const KEEP: usize = 32000;
 /// A longer line is skipped. A Codex tool result can carry listening audio.
 const LONGEST: usize = 64 << 20;
 
-#[derive(Clone, Copy, Default, PartialEq)]
-pub(super) enum Events {
-    /// Plain text, all of it the reply.
-    #[default]
-    Text,
-    /// `codex exec --json`: whole messages and tool calls, one JSON object a line.
-    Codex,
-    /// `agy --output-format stream-json`: reply chunks and tool steps.
-    Antigravity,
+/// Decode one line from the selected program's standard output.
+pub(super) type Decoder = fn(&mut Transcript, &str);
+
+/// Plain text, all of it the reply.
+pub(super) fn text(t: &mut Transcript, line: &str) {
+    t.said(&format!("{line}\n"));
 }
 
 #[derive(Default)]
 pub(super) struct Transcript {
-    events: Events,
+    pub(super) dialogue: permissions::Dialogue,
     pub(super) reply: String,
     pub(super) log: String,
     step: String,
@@ -25,25 +25,23 @@ pub(super) struct Transcript {
     unseen: [bool; 3],
 }
 
+/// Read both pipes into a new transcript until they close.
 pub(super) fn follow(
-    events: Events,
+    decode: Decoder,
     stdout: impl Read + Send + 'static,
     stderr: impl Read + Send + 'static,
 ) -> (Arc<Mutex<Transcript>>, thread::JoinHandle<()>) {
-    let transcript = Arc::new(Mutex::new(Transcript {
-        events,
-        ..Default::default()
-    }));
+    let transcript = Arc::new(Mutex::new(Transcript::default()));
     let (out, err) = (transcript.clone(), transcript.clone());
     let readers = thread::spawn(move || {
         let log = thread::spawn(move || lines(stderr, |l| err.lock().unwrap().logged(l)));
-        lines(stdout, |l| out.lock().unwrap().line(l));
+        lines(stdout, |l| decode(&mut out.lock().unwrap(), l));
         let _ = log.join();
     });
     (transcript, readers)
 }
 
-fn lines(mut pipe: impl Read, mut each: impl FnMut(&str)) {
+pub(super) fn lines(mut pipe: impl Read, mut each: impl FnMut(&str)) {
     let mut line = vec![];
     let mut skipping = false;
     let mut chunk = [0; 8192];
@@ -71,6 +69,7 @@ fn lines(mut pipe: impl Read, mut each: impl FnMut(&str)) {
 }
 
 impl Transcript {
+    /// The parts that changed since the last update, each whole.
     pub(super) fn update(&mut self) -> serde_json::Map<String, Value> {
         let parts = [
             ("reply", &self.reply),
@@ -78,6 +77,9 @@ impl Transcript {
             ("step", &self.step),
         ];
         let mut changed = serde_json::Map::new();
+        if let Some(approval) = self.dialogue.prompt() {
+            changed.insert("approval".into(), json!(approval));
+        }
         for ((key, text), unseen) in parts.into_iter().zip(&mut self.unseen) {
             if std::mem::take(unseen) {
                 changed.insert(key.into(), json!(text));
@@ -86,105 +88,22 @@ impl Transcript {
         changed
     }
 
-    fn line(&mut self, line: &str) {
-        let event = match self.events {
-            Events::Text => return self.said(&format!("{line}\n")),
-            Events::Codex => serde_json::from_str::<Value>(line)
-                .ok()
-                .filter(|e| e["type"].is_string()),
-            Events::Antigravity => serde_json::from_str::<Value>(line)
-                .ok()
-                .filter(|e| e["event"].is_string()),
-        };
-        match event {
-            Some(e) if self.events == Events::Codex => self.codex(&e),
-            Some(e) => self.antigravity(&e),
-            None if !line.trim().is_empty() => self.logged(line),
-            None => {}
+    /// Unexpected output on a JSON stream is a diagnostic.
+    pub(super) fn event(&mut self, line: &str, key: &str) -> Option<Value> {
+        let event = serde_json::from_str::<Value>(line)
+            .ok()
+            .filter(|e| e[key].is_string());
+        if event.is_none() && !line.trim().is_empty() {
+            self.logged(line);
         }
+        event
     }
 
-    fn codex(&mut self, e: &Value) {
-        let item = &e["item"];
-        let kind = plain(&item["type"]);
-        match plain(&e["type"]) {
-            "item.started" => self.doing(match kind {
-                "mcp_tool_call" | "tool_call" => step(plain(&item["tool"]), &item["arguments"]),
-                "command_execution" => "Running a command".into(),
-                "web_search" => "Searching the web".into(),
-                _ => return,
-            }),
-            // EXTERNAL: Codex sends each message whole, never in pieces.
-            "item.completed" if kind == "agent_message" => {
-                self.apart = true;
-                self.said(plain(&item["text"]));
-            }
-            "item.completed" => {
-                self.doing(String::new());
-                if let Some(line) = activity(kind, item).filter(|l| !l.is_empty()) {
-                    self.logged(&line);
-                }
-            }
-            "turn.failed" => {
-                self.logged(&format!("Turn failed: {}", plain(&e["error"]["message"])))
-            }
-            "error" => self.logged(&format!("Error: {}", plain(&e["message"]))),
-            _ => {}
-        }
+    pub(super) fn paragraph(&mut self) {
+        self.apart = true;
     }
 
-    fn antigravity(&mut self, e: &Value) {
-        match plain(&e["event"]) {
-            "step_update" => {
-                let u = &e["step_update"];
-                match plain(&u["step_type"]) {
-                    "agent_response" => self.said(plain(&u["text_delta"])),
-                    "tool" => {
-                        let info = &u["tool_info"];
-                        let name = plain(&u["tool_name"]);
-                        let name = if name.is_empty() {
-                            plain(&info["name"])
-                        } else {
-                            name
-                        };
-                        match plain(&u["state"]) {
-                            "ACTIVE" => {
-                                self.doing(step(name, &info["parameters"]));
-                                self.apart = true;
-                            }
-                            "DONE" => {
-                                self.doing(String::new());
-                                self.logged(&antigravity_tool(name, info));
-                                self.apart = true;
-                            }
-                            _ => {}
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            "result" => {
-                let r = &e["result"];
-                let status = plain(&r["status"]);
-                if !status.is_empty() && status != "SUCCESS" {
-                    let message = plain(&r["error"]);
-                    self.logged(&format!(
-                        "Error: {}",
-                        if message.is_empty() {
-                            "the run failed"
-                        } else {
-                            message
-                        }
-                    ));
-                } else if self.reply.is_empty() {
-                    self.said(plain(&r["response"]));
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn said(&mut self, mut text: &str) {
+    pub(super) fn said(&mut self, mut text: &str) {
         if text.is_empty() {
             return;
         }
@@ -198,14 +117,14 @@ impl Transcript {
         self.unseen[0] = true;
     }
 
-    fn logged(&mut self, line: &str) {
+    pub(super) fn logged(&mut self, line: &str) {
         self.log.push_str(line);
         self.log.push('\n');
         keep(&mut self.log);
         self.unseen[1] = true;
     }
 
-    fn doing(&mut self, step: String) {
+    pub(super) fn doing(&mut self, step: String) {
         if self.step != step {
             self.step = step;
             self.unseen[2] = true;
@@ -213,7 +132,7 @@ impl Transcript {
     }
 }
 
-fn step(tool: &str, args: &Value) -> String {
+pub(super) fn step(tool: &str, args: &Value) -> String {
     if tool == "call_mcp_tool" {
         let inner = plain(&args["ToolName"]);
         if !inner.is_empty() {
@@ -244,75 +163,7 @@ fn step(tool: &str, args: &Value) -> String {
     }
 }
 
-fn antigravity_tool(name: &str, info: &Value) -> String {
-    if name == "run_command" {
-        let cmd = plain(&info["parameters"]["CommandLine"]);
-        let mut line = if cmd.is_empty() {
-            "run_command: completed".to_owned()
-        } else {
-            format!("$ {}", first(cmd, 300))
-        };
-        if let Some(message) = info["error"]["message"].as_str() {
-            line += &format!("\nError: {message}");
-        } else {
-            let output = plain(&info["output"]).trim_end();
-            if !output.is_empty() {
-                line += &format!("\n{}", last(output, 600));
-            }
-        }
-        return line;
-    }
-    if let Some(message) = info["error"]["message"].as_str() {
-        format!("{name}: error. {message}")
-    } else {
-        format!("{name}: completed")
-    }
-}
-
-fn activity(kind: &str, item: &Value) -> Option<String> {
-    let list = |key: &str, each: &dyn Fn(&Value) -> String| -> Option<String> {
-        let lines: Vec<String> = item[key].as_array()?.iter().map(each).collect();
-        Some(lines.join("\n"))
-    };
-    Some(match kind {
-        "reasoning" => plain(&item["text"]).to_owned(),
-        "command_execution" => {
-            let mut line = format!("$ {}", plain(&item["command"]));
-            let output = plain(&item["aggregated_output"]).trim_end();
-            if !output.is_empty() {
-                line += &format!("\n{}", last(output, 600));
-            }
-            match item["exit_code"].as_i64() {
-                Some(0) => {}
-                Some(code) => line += &format!("\nExit code {code}"),
-                None if item["status"] == "declined" => line += "\nDeclined",
-                None => {}
-            }
-            line
-        }
-        "file_change" => list("changes", &|c| {
-            format!("{} {}", plain(&c["kind"]), plain(&c["path"]))
-        })?,
-        "mcp_tool_call" => {
-            let (server, tool) = (plain(&item["server"]), plain(&item["tool"]));
-            let mut line = format!("{server} {tool}: {}", plain(&item["status"]));
-            if let Some(message) = item["error"]["message"].as_str() {
-                line += &format!(". {message}");
-            }
-            line
-        }
-        "web_search" => format!("Searched for {}", plain(&item["query"])),
-        "todo_list" => list("items", &|t| {
-            let done = if t["completed"] == true { "x" } else { " " };
-            format!("[{done}] {}", plain(&t["text"]))
-        })?,
-        "error" => plain(&item["message"]).to_owned(),
-        "tool_call" => format!("Used {}", plain(&item["tool"])),
-        _ => return None,
-    })
-}
-
-fn plain(v: &Value) -> &str {
+pub(super) fn plain(v: &Value) -> &str {
     v.as_str().unwrap_or_default()
 }
 
@@ -326,14 +177,14 @@ fn keep(text: &mut String) {
     }
 }
 
-fn first(text: &str, chars: usize) -> String {
+pub(super) fn first(text: &str, chars: usize) -> String {
     match text.char_indices().nth(chars) {
         Some((i, _)) => format!("{}…", &text[..i]),
         None => text.to_owned(),
     }
 }
 
-fn last(text: &str, chars: usize) -> String {
+pub(super) fn last(text: &str, chars: usize) -> String {
     let n = text.chars().count();
     match text.char_indices().nth(n.saturating_sub(chars)) {
         Some((i, _)) if i > 0 => format!("…{}", &text[i..]),
@@ -345,21 +196,36 @@ fn last(text: &str, chars: usize) -> String {
 mod tests {
     use super::*;
 
-    fn read(events: Events, lines: &[Value]) -> Transcript {
-        let mut t = Transcript {
-            events,
-            ..Default::default()
-        };
+    #[test]
+    fn only_the_selected_adapter_can_turn_stdout_into_a_reply() {
+        let codex = r#"{"type":"item.completed","item":{"type":"agent_message","text":"Bass"}}"#;
+        let agy = r#"{"event":"result","result":{"status":"SUCCESS","response":"Piano"}}"#;
+        for (decode, reply, diagnostic) in [
+            (adapter::find("codex").unwrap().decode, "Bass", agy),
+            (adapter::find("agy").unwrap().decode, "Piano", codex),
+        ] {
+            let stream = format!("\r\n{codex}\r\n{agy}\n\ninvalid JSON");
+            let (t, readers) = follow(decode, std::io::Cursor::new(stream), std::io::empty());
+            readers.join().unwrap();
+            let t = t.lock().unwrap();
+            assert_eq!(t.reply, reply);
+            assert_eq!(t.log, format!("{diagnostic}\ninvalid JSON\n"));
+        }
+    }
+
+    fn read(decode: Decoder, lines: &[Value]) -> Transcript {
+        let mut t = Transcript::default();
         for l in lines {
-            t.line(&l.to_string());
+            decode(&mut t, &l.to_string());
         }
         t
     }
 
     #[test]
     fn codex_messages_arrive_whole_with_the_current_step_and_activity() {
+        let decode = adapter::find("codex").unwrap().decode;
         let mut t = read(
-            Events::Codex,
+            decode,
             &[
                 json!({"type":"thread.started","thread_id":"t"}),
                 json!({"type":"turn.started"}),
@@ -379,9 +245,9 @@ mod tests {
             json!({"type":"item.completed","item":{"id":"item_3","type":"agent_message","text":"The chorus is **wider**."}}),
             json!({"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":2}}),
         ] {
-            t.line(&l.to_string());
+            decode(&mut t, &l.to_string());
         }
-        t.line("Reading prompt from stdin...");
+        decode(&mut t, "Reading prompt from stdin...");
         let seen = t.update();
         assert_eq!(
             seen["reply"],
@@ -396,8 +262,9 @@ mod tests {
 
     #[test]
     fn antigravity_chunks_join_and_tool_steps_separate_paragraphs() {
+        let decode = adapter::find("agy").unwrap().decode;
         let mut t = read(
-            Events::Antigravity,
+            decode,
             &[
                 json!({"event":"init","conversation_id":"c","init":{"model":"gemini-helium-high"}}),
                 json!({"event":"step_update","step_update":{"step_index":0,"state":"DONE","step_type":"user_input"}}),
@@ -412,7 +279,7 @@ mod tests {
             json!({"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"mcp_philoop_1_listen","tool_info":{"name":"mcp_philoop_1_listen","error":{"type":"TOOL_ERROR","message":"Lease ended"}}}}),
             json!({"event":"step_update","step_update":{"step_index":3,"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"/tmp/mcp/audio/audio-note-1.wav"}}}}),
         ] {
-            t.line(&l.to_string());
+            decode(&mut t, &l.to_string());
         }
         assert_eq!(t.update()["step"], "Listening to your audio note");
         for l in [
@@ -421,7 +288,7 @@ mod tests {
             json!({"event":"step_update","step_update":{"step_index":4,"state":"DONE","step_type":"agent_response","text_delta":"ended."}}),
             json!({"event":"result","result":{"status":"ERROR","error":"Run stopped"}}),
         ] {
-            t.line(&l.to_string());
+            decode(&mut t, &l.to_string());
         }
         assert_eq!(t.reply, "I'll listen first.\n\nThe lease ended.");
         assert_eq!(
@@ -433,9 +300,9 @@ mod tests {
 
     #[test]
     fn plain_output_is_the_reply_and_lines_arrive_before_the_pipe_closes() {
-        let mut t = read(Events::Text, &[]);
-        t.line("added 1 package");
-        t.line("{\"type\":\"message\"}");
+        let mut t = Transcript::default();
+        text(&mut t, "added 1 package");
+        text(&mut t, "{\"type\":\"message\"}");
         assert_eq!(t.reply, "added 1 package\n{\"type\":\"message\"}\n");
         let mut seen = vec![];
         lines(&b"one\r\ntwo\n\nthree"[..], |l| seen.push(l.to_owned()));
