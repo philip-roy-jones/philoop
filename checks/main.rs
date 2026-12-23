@@ -40,17 +40,20 @@ fn cargo(args: &[&str]) -> Result<()> {
 #[derive(Debug, PartialEq)]
 enum Check {
     Audit,
-    Workspace,
+    Lint,
+    BuildAndTest,
     PreserveOrder,
 }
 
 fn checks(args: &[String]) -> Result<&'static [Check]> {
     use Check::*;
     match args {
-        [] => Ok(&[Audit, Workspace, PreserveOrder]),
-        [name] if name == "workspace" => Ok(&[Audit, Workspace]),
+        [] => Ok(&[Audit, Lint, BuildAndTest, PreserveOrder]),
+        [name] if name == "workspace" => Ok(&[Audit, Lint, BuildAndTest]),
+        [name] if name == "lint" => Ok(&[Audit, Lint]),
+        [name] if name == "build-test" => Ok(&[BuildAndTest]),
         [name] if name == "preserve-order" => Ok(&[PreserveOrder]),
-        _ => bail!("Use cargo xtask check [workspace|preserve-order]"),
+        _ => bail!("Use cargo xtask check [workspace|lint|build-test|preserve-order]"),
     }
 }
 
@@ -87,7 +90,7 @@ fn main() -> Result<()> {
         dependencies::check()?;
         architecture::headless()?;
     }
-    if selected.contains(&Check::Workspace) {
+    if selected.contains(&Check::Lint) {
         cargo(&["fmt", "--all", "--check"])?;
         cargo(&[
             "clippy",
@@ -99,6 +102,8 @@ fn main() -> Result<()> {
             "-D",
             "warnings",
         ])?;
+    }
+    if selected.contains(&Check::BuildAndTest) {
         cargo(&["build", "--workspace", "--locked", "--release", "--bins"])?;
         cargo(&[
             "test",
@@ -127,9 +132,22 @@ fn main() -> Result<()> {
 fn workspace_and_preserve_order_partition_the_default_check() -> Result<()> {
     let workspace = checks(&["workspace".into()])?;
     let engine = checks(&["preserve-order".into()])?;
-    assert_eq!(workspace, [Check::Audit, Check::Workspace]);
+    assert_eq!(workspace, [Check::Audit, Check::Lint, Check::BuildAndTest]);
     assert_eq!(engine, [Check::PreserveOrder]);
     assert!(workspace.iter().chain(engine).eq(checks(&[])?));
     assert!(checks(&["unknown".into()]).is_err());
+    Ok(())
+}
+
+#[test]
+fn lint_and_build_test_partition_the_workspace_check() -> Result<()> {
+    let lint = checks(&["lint".into()])?;
+    let build_test = checks(&["build-test".into()])?;
+    assert_eq!(lint, [Check::Audit, Check::Lint]);
+    assert_eq!(build_test, [Check::BuildAndTest]);
+    assert!(lint
+        .iter()
+        .chain(build_test)
+        .eq(checks(&["workspace".into()])?));
     Ok(())
 }

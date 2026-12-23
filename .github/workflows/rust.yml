@@ -42,8 +42,14 @@ jobs:
           if (Get-Command python,python3,py -ErrorAction SilentlyContinue) { throw 'Remove interpreters from PATH' }
           "PATH=$env:PATH" >> $env:GITHUB_ENV
       - name: Audit, format-check, lint, build and test the locked workspace
-        if: matrix.suite == 'workspace'
+        if: matrix.suite == 'workspace' && runner.os != 'Windows'
         run: cargo xtask check workspace
+      - name: Build and test the locked workspace
+        if: matrix.suite == 'workspace' && runner.os == 'Windows'
+        run: cargo xtask check build-test
+      - name: Audit, format-check and lint the locked workspace
+        if: matrix.suite == 'packages' && runner.os == 'Windows'
+        run: cargo xtask check lint
       - name: Check the agent tools for parallel worktrees
         if: matrix.suite == 'packages'
         shell: bash
