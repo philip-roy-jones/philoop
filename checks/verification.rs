@@ -239,22 +239,44 @@ struct Checkout {
 }
 
 impl Checkout {
-    fn desktop_binary(&self) -> Result<PathBuf> {
-        let result = Command::new("cargo")
+    fn pair(root: PathBuf, base: PathBuf, scratch: &Path) -> (Self, Self) {
+        let target = root.join("target");
+        let before = Self {
+            root: base,
+            target: target.join("verify-base"),
+            examples: target.join("verify-base"),
+            output: scratch.join("before"),
+        };
+        let after = Self {
+            root,
+            examples: target.join("file-only"),
+            target,
+            output: scratch.join("after"),
+        };
+        (before, after)
+    }
+
+    fn cargo(&self, action: &str, artifacts: &Path) -> Command {
+        let mut command = Command::new("cargo");
+        command
             .current_dir(&self.root)
+            .env("CARGO_BUILD_BUILD_DIR", &self.target)
+            .args([action, "--release", "--locked", "--target-dir"])
+            .arg(artifacts);
+        command
+    }
+
+    fn desktop_binary(&self) -> Result<PathBuf> {
+        let result = self
+            .cargo("test", &self.target)
             .args([
-                "test",
                 "--no-run",
                 "--message-format=json-render-diagnostics",
-                "--locked",
-                "--release",
                 "-p",
                 "philoop",
                 "--bin",
                 "philoop",
-                "--target-dir",
             ])
-            .arg(&self.target)
             .stderr(Stdio::inherit())
             .output()?;
         ensure!(
@@ -305,22 +327,13 @@ impl Checkout {
 
     fn example(&self, package: &str, name: &str) -> Result<PathBuf> {
         let target = &self.examples;
-        checked(
-            Command::new("cargo")
-                .current_dir(&self.root)
-                .args([
-                    "build",
-                    "--release",
-                    "--locked",
-                    "--no-default-features",
-                    "-p",
-                    package,
-                    "--example",
-                    name,
-                    "--target-dir",
-                ])
-                .arg(target),
-        )?;
+        checked(self.cargo("build", target).args([
+            "--no-default-features",
+            "-p",
+            package,
+            "--example",
+            name,
+        ]))?;
         Ok(target
             .join("release/examples")
             .join(format!("{name}{}", env::consts::EXE_SUFFIX)))
@@ -401,26 +414,15 @@ pub fn run(args: &[String]) -> Result<()> {
         files.len()
     );
     let root = env::current_dir()?;
-    let target = root.join("target");
-    let report_dir = target.join("verification");
+    let report_dir = root.join("target/verification");
     fs::create_dir_all(&report_dir)?;
     let scratch = tempfile::tempdir()?;
-    let before = Checkout {
-        root: if plan == Plan::default() {
-            scratch.path().to_owned()
-        } else {
-            extract(&base, scratch.path())?
-        },
-        target: target.join("verify-base"),
-        examples: target.join("verify-base"),
-        output: scratch.path().join("before"),
+    let base_root = if plan == Plan::default() {
+        scratch.path().to_owned()
+    } else {
+        extract(&base, scratch.path())?
     };
-    let after = Checkout {
-        root,
-        examples: target.join("file-only"),
-        target,
-        output: scratch.path().join("after"),
-    };
+    let (before, after) = Checkout::pair(root, base_root, scratch.path());
     let mut areas = Vec::new();
     let mut errors = Vec::new();
     let mut scenes = Vec::new();
@@ -494,6 +496,24 @@ pub fn run(args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_and_examples_share_dependencies_only_within_the_same_revision() {
+        let (base, head) = Checkout::pair("repo".into(), "original".into(), Path::new("scratch"));
+        assert_eq!(base.target, Path::new("repo/target/verify-base"));
+        assert_eq!(head.target, Path::new("repo/target"));
+        assert_eq!(head.examples, Path::new("repo/target/file-only"));
+        for side in [base, head] {
+            for (action, artifacts) in [("test", &side.target), ("build", &side.examples)] {
+                let command = side.cargo(action, artifacts);
+                assert_eq!(command.get_current_dir(), Some(side.root.as_path()));
+                assert!(command.get_envs().any(|(key, value)| {
+                    key == "CARGO_BUILD_BUILD_DIR" && value == Some(side.target.as_os_str())
+                }));
+                assert_eq!(command.get_args().last(), Some(artifacts.as_os_str()));
+            }
+        }
+    }
 
     #[test]
     fn both_engines_run_the_candidate_playback_benchmark() -> Result<()> {

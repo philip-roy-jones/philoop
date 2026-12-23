@@ -2,8 +2,10 @@ mod fixture;
 
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
+    collections::BTreeMap,
     io::{BufRead, BufReader, Write},
     process::{Child, ChildStdout, Stdio},
 };
@@ -36,31 +38,45 @@ impl Caller {
         }
         Ok(client)
     }
-    fn post(&mut self, cmd: Value) -> Result<Value> {
+    fn exchange(&mut self, cmd: Value) -> Result<String> {
         let input = self.child.stdin.as_mut().unwrap();
         writeln!(input, "{cmd}")?;
         input.flush()?;
         let mut line = String::new();
         self.reader.read_line(&mut line)?;
-        Ok(serde_json::from_str(&line)?)
+        Ok(line)
+    }
+    fn post(&mut self, cmd: Value) -> Result<Value> {
+        Ok(serde_json::from_str(&self.exchange(cmd)?)?)
+    }
+    fn tool(&mut self, cmd: Value) -> Result<Value> {
+        let mut v = self.post(json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "philoop", "arguments": cmd}
+        }))?;
+        let r = v.get_mut("result").context("No tool result")?.take();
+        ensure!(r["isError"] != true, "{r}");
+        Ok(r)
+    }
+    fn response(&mut self, cmd: Value) -> Result<String> {
+        if !self.mcp {
+            return self.exchange(cmd);
+        }
+        let mut r = self.tool(cmd)?;
+        match r.pointer_mut("/content/0/text").map(Value::take) {
+            Some(Value::String(s)) => Ok(s),
+            _ => anyhow::bail!("No command response"),
+        }
     }
     fn call(&mut self, cmd: Value) -> Result<Value> {
+        if self.mcp && cmd["op"] == "listen" {
+            return self.tool(cmd);
+        }
+        let v: Value = serde_json::from_str(&self.response(cmd)?)?;
         if !self.mcp {
-            let v = self.post(cmd)?;
             ensure!(v.get("error").is_none(), "{}", v["error"]);
-            return Ok(v);
         }
-        let v=self.post(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"philoop","arguments":cmd}}))?;
-        let r = &v["result"];
-        ensure!(r["isError"] != true, "{r}");
-        if cmd["op"] == "listen" {
-            return Ok(r.clone());
-        }
-        Ok(serde_json::from_str(
-            r["content"][0]["text"]
-                .as_str()
-                .context("No command response")?,
-        )?)
+        Ok(v)
     }
 }
 
@@ -69,6 +85,35 @@ impl Drop for Caller {
         self.child.stdin.take();
         let _ = self.child.wait();
     }
+}
+
+fn preview_frames(reply: &str) -> Result<Vec<[f32; 2]>> {
+    #[derive(Deserialize)]
+    struct Preview {
+        target: String,
+        targets: BTreeMap<String, Vec<[f32; 2]>>,
+        #[serde(flatten)]
+        fields: BTreeMap<String, Value>,
+    }
+    let mut preview: Preview = serde_json::from_str(reply)?;
+    if let Some(error) = preview.fields.get("error") {
+        anyhow::bail!("{error}");
+    }
+    preview
+        .targets
+        .remove(&preview.target)
+        .context("Missing preview target")
+}
+
+#[test]
+fn preview_requires_the_selected_stereo_audio_and_no_error() -> Result<()> {
+    let mut p = json!({"target":"mix","targets":{"stem":[[0,0]],"mix":[[0.5,-0.25],[0,1]]}});
+    assert_eq!(preview_frames(&p.to_string())?, [[0.5, -0.25], [0., 1.]]);
+    p["error"] = json!("failed");
+    assert!(preview_frames(&p.to_string()).is_err());
+    assert!(preview_frames(r#"{"target":"mix","targets":{"stem":[]}}"#).is_err());
+    assert!(preview_frames(r#"{"target":"mix","targets":{"mix":[[0]]}}"#).is_err());
+    Ok(())
 }
 
 #[test]
@@ -132,7 +177,7 @@ fn describe_guides_a_listen_edit_and_checked_undo_without_a_manual() -> Result<(
                 assert_eq!(reply["audio"].as_array().unwrap().len(), 2400);
             }
         }
-        let draft = client.call(example("preview", &song["token"]))?;
+        let draft = client.response(example("preview", &song["token"]))?;
         let edit = client.call(example("edit", &song["token"]))?;
         let fresh = philoop_music::render(
             &path,
@@ -141,9 +186,7 @@ fn describe_guides_a_listen_edit_and_checked_undo_without_a_manual() -> Result<(
             2400,
             philoop_music::Registry::default(),
         )?;
-        let preview_frames: Vec<[f32; 2]> =
-            serde_json::from_value(draft["targets"][draft["target"].as_str().unwrap()].clone())?;
-        assert!(preview_frames == fresh);
+        assert!(preview_frames(&draft)? == fresh);
         assert!(client.call(window.clone()).is_err());
         let current = client.call(commands["inspect"]["example"].clone())?;
         assert_eq!(current["token"], edit["token"]);
@@ -1683,10 +1726,9 @@ impl Turns {
     fn fresh(&mut self, path: &std::path::Path, v: &Value, stop: u64) -> Result<Vec<[f32; 2]>> {
         let rendered = render(path, v, stop)?;
         for client in &mut self.clients {
-            let p =
-                client.call(json!({"op":"preview","token":v["token"],"start":0,"stop":stop}))?;
-            let previewed: Vec<[f32; 2]> =
-                serde_json::from_value(p["targets"][p["target"].as_str().unwrap()].clone())?;
+            let p = client
+                .response(json!({"op":"preview","token":v["token"],"start":0,"stop":stop}))?;
+            let previewed = preview_frames(&p)?;
             ensure!(previewed == rendered, "preview differs from a fresh render");
         }
         Ok(rendered)
