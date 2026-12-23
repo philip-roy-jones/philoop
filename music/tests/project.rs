@@ -140,12 +140,24 @@ fn implicit_backing_and_net_history() -> Result<()> {
 
 fn drain(session: &mut Session) -> Result<()> {
     let start = Instant::now();
-    while session.status()["pending"] != 0 {
-        ensure!(start.elapsed().as_secs() < 4, "pending write");
+    loop {
+        for event in session.poll() {
+            ensure!(
+                event["kind"] == "saved",
+                "unexpected write receipt: {event}"
+            );
+        }
+        let status = session.status();
+        if status["pending"] == 0 {
+            ensure!(
+                status["version"] == status["saved"],
+                "unconfirmed write: {status}"
+            );
+            return Ok(());
+        }
+        ensure!(start.elapsed().as_secs() < 4, "pending write: {status}");
         std::thread::sleep(std::time::Duration::from_millis(5));
-        session.poll();
     }
-    Ok(())
 }
 
 #[test]
