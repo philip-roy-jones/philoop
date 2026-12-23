@@ -428,6 +428,11 @@ impl PactInstance {
         self.max_block
     }
 
+    /// Whether the core observes the block's song position via `pact_set_transport`.
+    pub fn receives_transport(&self) -> bool {
+        self.fn_set_transport.is_some()
+    }
+
     pub fn input_channels(&self) -> u32 {
         self.in_channels
     }

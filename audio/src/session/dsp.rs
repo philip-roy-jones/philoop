@@ -88,7 +88,7 @@ pub(super) struct Bus {
     pub(super) effect: Option<Box<dyn Effect>>,
     pub(super) meter: bool,
     pub(super) peak: Stereo,
-    sum: [f64; 2],
+    sum: Box<[[f64; 2]; MIX_FRAMES]>,
 }
 
 impl Bus {
@@ -109,7 +109,7 @@ impl Bus {
             effect: None,
             meter: false,
             peak: [0.; 2],
-            sum: [0.; 2],
+            sum: Box::new([[0.; 2]; MIX_FRAMES]),
         }
     }
     /// Take the level and mix a ramp is heading for at once.
@@ -119,12 +119,11 @@ impl Bus {
         self.wet = self.wet_target;
         self.wet_elapsed = self.wet_length;
     }
-    pub fn add(&mut self, x: Stereo) {
-        self.sum[0] += x[0] as f64;
-        self.sum[1] += x[1] as f64;
+    pub fn add(&mut self, offset: usize, x: Stereo) {
+        self.sum[offset][0] += x[0] as f64;
+        self.sum[offset][1] += x[1] as f64;
     }
     pub fn reset(&mut self) {
-        self.sum = [0.; 2];
         if let Some(e) = &mut self.effect {
             e.reset();
         }
@@ -155,32 +154,51 @@ impl Bus {
             e.track(info);
         }
     }
-    pub fn tick(&mut self, pos: u64, remaining: usize) -> Stereo {
-        let mut x = self.sum.map(|v| v as f32);
-        self.sum = [0.; 2];
+    /// Render the finite prefix. Keep the original sums for the dry path.
+    pub fn process(&mut self, pos: u64, tail: bool, frames: &mut [Stereo]) -> usize {
         // SAFETY: Casting a finite f64 sum to stereo f32 can overflow. An insert
         //   may discard its input entirely, so validate before calling it.
-        if !finite(x) {
-            return x;
+        let mut len = frames.len();
+        for (i, frame) in frames.iter_mut().enumerate() {
+            *frame = self.sum[i].map(|v| v as f32);
+            if !finite(*frame) {
+                len = i;
+                break;
+            }
         }
+        if len == 0 {
+            return 0;
+        }
+        let frames = &mut frames[..len];
+        if let Some(effect) = &mut self.effect {
+            if tail {
+                effect.process_tail(pos, frames);
+            } else {
+                effect.process_block(pos, frames);
+            }
+        }
+        for (i, frame) in frames.iter_mut().enumerate() {
+            if !finite(*frame) {
+                return i;
+            }
+            let dry = std::mem::take(&mut self.sum[i]);
+            *frame = self.trim(dry, *frame);
+            if !finite(*frame) {
+                return i;
+            }
+        }
+        len
+    }
+    fn trim(&mut self, dry: [f64; 2], mut x: Stereo) -> Stereo {
         if self.wet_elapsed < self.wet_length {
             self.wet_elapsed += 1;
             let t = self.wet_elapsed as f64 / self.wet_length as f64;
             self.wet = ((1. - t) * self.wet_from as f64 + t * self.wet_target as f64) as f32;
         }
-        if let Some(e) = &mut self.effect {
-            if self.wet == 1.0 {
-                x = e.tick_span(pos, x, remaining);
-            } else {
-                let dry = x;
-                let wet_out = e.tick_span(pos, x, remaining);
-                if !finite(wet_out) {
-                    return wet_out;
-                }
-                let w = self.wet;
-                let d = 1.0 - w;
-                x = [dry[0] * d + wet_out[0] * w, dry[1] * d + wet_out[1] * w];
-            }
+        if self.effect.is_some() && self.wet != 1.0 {
+            let w = self.wet;
+            let d = 1.0 - w;
+            x = [dry[0] as f32 * d + x[0] * w, dry[1] as f32 * d + x[1] * w];
         }
         if self.elapsed < self.length {
             self.elapsed += 1;
@@ -377,17 +395,23 @@ fn child_patch_failure_silences_the_first_invalid_frame_before_parent_can_mask_i
         vec![Edit::Control {
             id: 2,
             name: "x".into(),
-            value: 1e30,
-            ramp: 0,
+            value: 2. * f32::MAX.sqrt(),
+            ramp: 8,
         }],
     )?;
     let mut out = [[1.; 2]; 8];
     let e = s.manual.as_mut().unwrap();
-    e.process(&mut out);
-    assert_eq!(out, [[0.; 2]; 8]);
+    crate::callback_tests::assert_no_alloc(|| e.process(&mut out));
+    assert_eq!(out[..4], [[0.25; 2]; 4]);
+    assert_eq!(out[4..], [[0.; 2]; 4]);
     assert_eq!(
-        (e.state.fault, e.state.fault_at, e.state.gaps),
-        (Some(Fault::NonFinite), 3, 8)
+        (
+            e.state.fault,
+            e.state.fault_at,
+            e.state.position,
+            e.state.gaps
+        ),
+        (Some(Fault::NonFinite), 7, 7, 4)
     );
     Ok(())
 }

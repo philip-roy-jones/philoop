@@ -4,11 +4,11 @@
 //! Because `PactInstance::process` is block-size independent and deterministic
 //! (NaN-canonicalized Cranelift JIT + `libm`), live `Session` playback and
 //! offline `Batch` renders match bit-for-bit.
-use crate::session::{Controls, Effect, Playhead};
+use crate::session::{Controls, Effect, Playhead, MIX_FRAMES};
 use anyhow::{ensure, Context, Result};
 use pact_host::{HostConfig, PactEngine, PactInstance};
 use pact_spec::{
-    abi::{RENDER_OFFLINE, RENDER_REALTIME},
+    abi::{MAX_EVENTS_PER_BLOCK, RENDER_OFFLINE, RENDER_REALTIME},
     transport_flags, Event, Manifest, PluginBundle, PluginCategory, TrackInfo, Transport,
 };
 use serde_json::{json, Value};
@@ -645,6 +645,8 @@ fn with_event_frame(ev: Event, frame: u32) -> Event {
 /// Real-time safe stereo PACT effect plugged directly into `session::Session`.
 pub struct PactEffect {
     inst: PactInstance,
+    #[cfg(test)]
+    process_calls: usize,
     steps: Vec<TimelineEvent>,
     next_step: usize,
     pending: Vec<Event>,
@@ -659,8 +661,14 @@ pub struct PactEffect {
 impl PactEffect {
     pub fn with_automation(mut self, automation: &Value) -> Result<Self> {
         self.steps = step_events(self.inst.manifest(), automation)?;
-        self.pending =
-            Vec::with_capacity(self.steps.len().min(pact_spec::abi::MAX_EVENTS_PER_BLOCK));
+        ensure!(
+            self.steps
+                .windows(MAX_EVENTS_PER_BLOCK + 1)
+                .all(|w| w[0].frame != w[MAX_EVENTS_PER_BLOCK].frame),
+            "more than {MAX_EVENTS_PER_BLOCK} PACT parameter steps at one frame"
+        );
+        self.pending = Vec::with_capacity(self.steps.len().min(MAX_EVENTS_PER_BLOCK));
+        self.next_step = 0;
         Ok(self)
     }
 
@@ -678,12 +686,15 @@ impl PactEffect {
             bundle.manifest.name
         );
         let compiled = shared_engine()?.compile_bundle(bundle)?;
-        let mut inst = compiled.instantiate(f64::from(sample_rate), 128, Some(2), Some(2))?;
+        let mut inst =
+            compiled.instantiate(f64::from(sample_rate), MIX_FRAMES as u32, Some(2), Some(2))?;
         apply_bundle_and_spec_state(&mut inst, bundle, state, params)?;
         host.open(&mut inst)?;
         let (control_names, control_ids) = param_table(inst.manifest());
         Ok(Self {
             inst,
+            #[cfg(test)]
+            process_calls: 0,
             bypassed,
             steps: Vec::new(),
             next_step: 0,
@@ -694,6 +705,88 @@ impl PactEffect {
             rate: f64::from(sample_rate),
             looping: None,
         })
+    }
+
+    /// End before the first frame whose steps would overflow the event buffer.
+    /// A relocation may already have queued the current parameter values.
+    fn queue_steps(&mut self, position: u64, frames: usize) -> usize {
+        let available = self.pending.capacity() - self.pending.len();
+        let mut len = frames as u64;
+        if let Some(excess) = self.steps.get(self.next_step + available) {
+            if excess.frame <= position {
+                self.relocate(position);
+                return 1;
+            }
+            len = len.min(excess.frame - position);
+        }
+        while let Some(step) = self.steps.get(self.next_step) {
+            let offset = step.frame.saturating_sub(position);
+            if offset >= len {
+                break;
+            }
+            self.pending
+                .push(with_event_frame(step.event, offset as u32));
+            self.next_step += 1;
+        }
+        len as usize
+    }
+
+    fn render(&mut self, mut position: u64, mut frames: &mut [[f32; 2]], tail: bool) {
+        if self.bypassed || self.inst.fault().is_some() {
+            return;
+        }
+        let mut in_l = [0.; MIX_FRAMES];
+        let mut in_r = [0.; MIX_FRAMES];
+        let mut out_l = [0.; MIX_FRAMES];
+        let mut out_r = [0.; MIX_FRAMES];
+        while !frames.is_empty() {
+            let limit = frames.len().min(MIX_FRAMES);
+            let len = if tail {
+                self.queue_steps(position, 1);
+                // EXTERNAL: PACT transport advances one sample per frame in a
+                //   block. A frozen playhead needs a new record every sample.
+                if self.inst.receives_transport() {
+                    1
+                } else {
+                    limit
+                }
+            } else {
+                let (_, len) = self.host.time.run(position, limit);
+                self.queue_steps(position, len)
+            };
+            let (chunk, rest) = frames.split_at_mut(len);
+            for (i, &[l, r]) in chunk.iter().enumerate() {
+                in_l[i] = l;
+                in_r[i] = r;
+            }
+            let transport =
+                self.host
+                    .time
+                    .transport(position, self.rate, self.host.playing, self.looping);
+            #[cfg(test)]
+            {
+                self.process_calls += 1;
+            }
+            let result = self.inst.process(
+                &[&in_l[..len], &in_r[..len]],
+                &mut [&mut out_l[..len], &mut out_r[..len]],
+                len,
+                &self.pending,
+                &transport,
+            );
+            self.pending.clear();
+            if result.is_err() {
+                chunk.fill([0.; 2]);
+                return;
+            }
+            for (i, frame) in chunk.iter_mut().enumerate() {
+                *frame = [out_l[i], out_r[i]];
+            }
+            if !tail {
+                position = position.saturating_add(len as u64);
+            }
+            frames = rest;
+        }
     }
 }
 
@@ -710,44 +803,17 @@ impl Controls for PactEffect {
 }
 
 impl Effect for PactEffect {
-    fn tick(&mut self, position: u64, input: [f32; 2]) -> [f32; 2] {
-        if self.bypassed || self.inst.fault().is_some() {
-            return input;
-        }
-        while let Some(step) = self
-            .steps
-            .get(self.next_step)
-            .filter(|s| s.frame <= position)
-        {
-            if self.pending.len() < self.pending.capacity() {
-                self.pending.push(step.event);
-            }
-            self.next_step += 1;
-        }
-        let in_l = [input[0]];
-        let in_r = [input[1]];
-        let mut out_l = [0.0f32];
-        let mut out_r = [0.0f32];
-        let transport =
-            self.host
-                .time
-                .transport(position, self.rate, self.host.playing, self.looping);
-        let ok = self
-            .inst
-            .process(
-                &[&in_l, &in_r],
-                &mut [&mut out_l, &mut out_r],
-                1,
-                &self.pending,
-                &transport,
-            )
-            .is_ok();
-        self.pending.clear();
-        if ok {
-            [out_l[0], out_r[0]]
-        } else {
-            [0.0, 0.0]
-        }
+    fn tick(&mut self, position: u64, mut input: [f32; 2]) -> [f32; 2] {
+        self.process_block(position, std::slice::from_mut(&mut input));
+        input
+    }
+
+    fn process_block(&mut self, position: u64, frames: &mut [[f32; 2]]) {
+        self.render(position, frames, false);
+    }
+
+    fn process_tail(&mut self, position: u64, frames: &mut [[f32; 2]]) {
+        self.render(position, frames, true);
     }
 
     fn relocate(&mut self, position: u64) {
@@ -853,7 +919,7 @@ impl PactInstrument {
             ringing: false,
             held: Vec::with_capacity(HELD),
             sounding: Vec::with_capacity(HELD),
-            frame_events: Vec::with_capacity(pact_spec::abi::MAX_EVENTS_PER_BLOCK),
+            frame_events: Vec::with_capacity(MAX_EVENTS_PER_BLOCK),
             buf_l: [0.0; INSTRUMENT_CHUNK],
             buf_r: [0.0; INSTRUMENT_CHUNK],
             buf_start: 0,
@@ -1101,6 +1167,64 @@ impl Effect for PactInstrument {
     fn controls(&mut self) -> Option<&mut dyn Controls> {
         Some(self)
     }
+}
+
+#[test]
+fn effect_batches_stereo_and_steps_until_tempo_and_block_boundaries() -> Result<()> {
+    let bundle = serde_json::from_slice(include_bytes!("../../tests/fixtures/pact/gain.pact"))?;
+    let host = HostInfo {
+        time: Tempo::new([(0, 120., 0.), (35, 60., 35. / 24000.)])?,
+        ..HostInfo::default()
+    };
+    let mut fx = PactEffect::open(&bundle, 48000, None, None, host, false)?.with_automation(
+        &json!({"gain":{"points":[
+            [2,0.25], [14,0.5], [35,0.125], [162,0.75], [163,1.0], [170,0.5]
+        ]}}),
+    )?;
+    let input: [_; 159] = std::array::from_fn(|i| [(i + 1) as f32 / 256., -(i as f32) / 512.]);
+    let mut frames = input;
+    crate::callback_tests::assert_no_alloc(|| {
+        fx.relocate(11);
+        fx.process_block(11, &mut frames);
+    });
+    assert_eq!(fx.process_calls, 3, "24, 128, then 7 frames");
+    for (i, frame) in frames.iter().enumerate() {
+        let gain = match i + 11 {
+            ..14 => 0.25,
+            14..35 => 0.5,
+            35..162 => 0.125,
+            162 => 0.75,
+            _ => 1.,
+        };
+        assert_eq!(*frame, input[i].map(|v| v * gain), "frame {}", i + 11);
+    }
+    fx.ring_out();
+    let mut tail = [[0.5, -0.25]; 3];
+    fx.process_tail(169, &mut tail);
+    assert_eq!(tail, [[0.5, -0.25]; 3]);
+    assert_eq!(fx.process_calls, 6, "the transport holds at frame 169");
+    assert_eq!(fx.tick(170, [1.; 2]), [0.5; 2]);
+    Ok(())
+}
+
+#[test]
+fn effect_keeps_a_full_frame_of_steps_together_after_relocation() -> Result<()> {
+    let bundle = serde_json::from_slice(include_bytes!("../../tests/fixtures/pact/gain.pact"))?;
+    let mut points = vec![(0, 0.5)];
+    points.extend(std::iter::repeat_n((4, 0.25), MAX_EVENTS_PER_BLOCK));
+    let mut fx = PactEffect::open(&bundle, 48000, None, None, HostInfo::default(), false)?
+        .with_automation(&json!({"gain":{"points":points}}))?;
+    fx.relocate(0);
+    let mut frames = [[1.; 2]; 8];
+    fx.process_block(0, &mut frames);
+    assert_eq!(fx.process_calls, 2);
+    assert_eq!(frames[..4], [[0.5; 2]; 4]);
+    assert_eq!(frames[4..], [[0.25; 2]; 4]);
+    points.push((4, 0.25));
+    assert!(fx
+        .with_automation(&json!({"gain":{"points":points}}))
+        .is_err());
+    Ok(())
 }
 
 #[test]

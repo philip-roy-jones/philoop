@@ -29,6 +29,7 @@ use media::{Bank, Sound};
 use timeline::Timeline;
 
 pub const MAX_BUSES: usize = 2048;
+pub(crate) const MIX_FRAMES: usize = 128;
 const MAX_EVENTS: usize = 1_000_000;
 const QUEUE: usize = 128;
 type Stereo = [f32; 2];
@@ -56,6 +57,20 @@ pub trait Effect: Send + std::any::Any {
     /// including this one. Block processors must never advance beyond it.
     fn tick_span(&mut self, position: u64, input: Stereo, _remaining: usize) -> Stereo {
         self.tick(position, input)
+    }
+    /// Process consecutive frames in place, stopping before any command or transport turn.
+    fn process_block(&mut self, position: u64, frames: &mut [Stereo]) {
+        let len = frames.len();
+        for (i, frame) in frames.iter_mut().enumerate() {
+            *frame = self.tick_span(position + i as u64, *frame, len - i);
+        }
+    }
+    /// Process ringing audio with the playhead held at the last song frame.
+    fn process_tail(&mut self, position: u64, frames: &mut [Stereo]) {
+        let len = frames.len();
+        for (i, frame) in frames.iter_mut().enumerate() {
+            *frame = self.tick_span(position, *frame, len - i);
+        }
     }
     fn reset(&mut self);
     /// Repeat started over at `position`. Keep ringing, as effects do at a
@@ -618,58 +633,26 @@ impl Engine {
         self.render(out);
         true
     }
-    fn sample(&mut self, remaining: usize) -> Result<Stereo, Fault> {
-        if let Some(event) = &self.route.solo {
-            return event.sample(self.state.position).ok_or(Fault::MissingPage);
-        }
-        let (turn, _) = self.state.turn(&self.route.visits, self.route.wrap);
-        let remaining = (remaining as u64).min(turn - self.state.position) as usize;
-        let carry = (&mut self.route.carry[..], self.declick);
-        match self.state.ended_at {
-            Some(end) => Self::mix(
-                &self.timeline,
-                &mut self.buses,
-                end - 1,
-                false,
-                remaining,
-                carry,
-            ),
-            None => Self::mix(
-                &self.timeline,
-                &mut self.buses,
-                self.state.position,
-                true,
-                remaining,
-                carry,
-            ),
-        }
-    }
-    fn mix(
-        timeline: &Timeline,
-        buses: &mut [Bus],
-        pos: u64,
-        live: bool,
-        remaining: usize,
-        (carry, declick): (&mut [Option<Carry>], u64),
-    ) -> Result<Stereo, Fault> {
+    fn gather(&mut self, offset: usize) -> Result<(), Fault> {
         let mut result = Ok(());
         let mut add = |e: &Event, frame: u64, gain: f32| {
             if result.is_ok() {
                 match e.sample(frame) {
-                    Some(x) if finite(x) => buses[e.bus].add(x.map(|v| v * gain)),
+                    Some(x) if finite(x) => self.buses[e.bus].add(offset, x.map(|v| v * gain)),
                     Some(_) => result = Err(Fault::NonFinite),
                     None => result = Err(Fault::MissingPage),
                 }
             }
         };
-        if live {
-            timeline.active(pos, &mut |e| add(e, pos, 1.));
+        if self.state.ended_at.is_none() {
+            let pos = self.state.position + offset as u64;
+            self.timeline.active(pos, &mut |e| add(e, pos, 1.));
         }
-        for slot in carry {
+        for slot in &mut self.route.carry {
             let Some(c) = slot else { continue };
             let mut ringing = false;
-            timeline.active(c.at, &mut |e| {
-                if let Some(gain) = e.carried(c, declick) {
+            self.timeline.active(c.at, &mut |e| {
+                if let Some(gain) = e.carried(c, self.declick) {
                     ringing = true;
                     add(e, c.at, gain);
                 }
@@ -679,34 +662,77 @@ impl Engine {
                 *slot = None;
             }
         }
-        result?;
-        let mut total = [0.0f64; 2];
-        for i in (0..buses.len()).rev() {
-            let bus = &mut buses[i];
-            let y = bus.tick(pos, remaining);
-            if !finite(y) {
-                return Err(Fault::NonFinite);
-            }
-            if let Some(n) = buses[i].sends.as_ref().map(Vec::len) {
-                for k in 0..n {
-                    let (target, gain) = buses[i].sends.as_ref().unwrap()[k];
-                    if gain != 0.0 {
-                        buses[target].add([y[0] * gain, y[1] * gain]);
-                    }
+        result
+    }
+    /// Each stage may shorten the playable prefix. Even if a later input
+    /// failed, earlier frames must still pass through every downstream bus.
+    fn mix(&mut self, out: &mut [Stereo]) -> Result<(), (usize, Fault)> {
+        if let Some(event) = &self.route.solo {
+            for (i, frame) in out.iter_mut().enumerate() {
+                *frame = event
+                    .sample(self.state.position + i as u64)
+                    .ok_or((i, Fault::MissingPage))?;
+                if !finite(*frame) {
+                    return Err((i, Fault::NonFinite));
                 }
-            } else if let Some(p) = buses[i].parent {
-                buses[p].add(y);
-            } else {
-                total[0] += y[0] as f64;
-                total[1] += y[1] as f64;
+            }
+            return Ok(());
+        }
+        let mut len = out.len();
+        let mut fault = Fault::NonFinite;
+        for i in 0..out.len() {
+            if let Err(cause) = self.gather(i) {
+                len = i;
+                fault = cause;
+                break;
             }
         }
-        Ok(total.map(|x| x as f32))
+        let mut total = [[0.0f64; 2]; MIX_FRAMES];
+        let tail = self.state.ended_at;
+        let pos = tail.map_or(self.state.position, |end| end - 1);
+        for i in (0..self.buses.len()).rev() {
+            let (targets, rest) = self.buses.split_at_mut(i);
+            let bus = &mut rest[0];
+            let valid = bus.process(pos, tail.is_some(), &mut out[..len]);
+            if valid < len {
+                len = valid;
+                fault = Fault::NonFinite;
+            }
+            let frames = &out[..len];
+            if let Some(sends) = &bus.sends {
+                for &(target, gain) in sends {
+                    if gain != 0.0 {
+                        for (j, &x) in frames.iter().enumerate() {
+                            targets[target].add(j, x.map(|v| v * gain));
+                        }
+                    }
+                }
+            } else if let Some(parent) = bus.parent {
+                for (j, &x) in frames.iter().enumerate() {
+                    targets[parent].add(j, x);
+                }
+            } else {
+                for (sum, x) in total.iter_mut().zip(frames) {
+                    sum[0] += x[0] as f64;
+                    sum[1] += x[1] as f64;
+                }
+            }
+        }
+        for (i, frame) in out[..len].iter_mut().enumerate() {
+            *frame = total[i].map(|x| x as f32);
+            if !finite(*frame) {
+                return Err((i, Fault::NonFinite));
+            }
+        }
+        if len < out.len() {
+            return Err((len, fault));
+        }
+        Ok(())
     }
-    fn advance(&mut self) {
+    fn advance(&mut self, frames: usize) {
         match self
             .state
-            .advance_by(&self.route.visits, self.route.wrap, 1)
+            .advance_by(&self.route.visits, self.route.wrap, frames as u64)
         {
             Jump::None => {}
             Jump::Visit => {
@@ -743,25 +769,25 @@ impl Engine {
         }
     }
     fn render(&mut self, out: &mut [Stereo]) {
-        out.fill([0.; 2]);
-        let len = out.len();
-        for (i, dst) in out.iter_mut().enumerate() {
-            if !self.state.playing {
+        let mut written = 0;
+        while self.state.playing && written < out.len() {
+            let (turn, _) = self.state.turn(&self.route.visits, self.route.wrap);
+            let len = (out.len() - written).min(MIX_FRAMES);
+            let len = (turn - self.state.position).min(len as u64) as usize;
+            if let Err((valid, fault)) = self.mix(&mut out[written..written + len]) {
+                self.advance(valid);
+                written += valid;
+                self.state.failed = true;
+                self.state.playing = false;
+                self.state.fault = Some(fault);
+                self.state.fault_at = self.state.clock + written as u64;
+                self.state.gaps += (out.len() - written) as u64;
                 break;
             }
-            match self.sample(len - i) {
-                Ok(x) if finite(x) => *dst = x,
-                other => {
-                    self.state.failed = true;
-                    self.state.playing = false;
-                    self.state.fault = Some(other.err().unwrap_or(Fault::NonFinite));
-                    self.state.fault_at = self.state.clock + i as u64;
-                    self.state.gaps += (len - i) as u64;
-                    break;
-                }
-            }
-            self.advance();
+            self.advance(len);
+            written += len;
         }
+        out[written..].fill([0.; 2]);
         self.state.clock += out.len() as u64;
     }
 }
