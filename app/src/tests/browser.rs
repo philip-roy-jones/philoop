@@ -146,6 +146,7 @@ fn sample_catalog() -> authoring_bridge::Catalog {
 #[test]
 fn agent_sessions_live_under_agents_with_their_own_drafts() {
     let mut d = super::untitled::launch();
+    d.app.agent.detected(sample_catalog());
     assert_eq!(d.app.editor.browser.label, Label::Instruments);
     assert!(d.app.agent.sessions().is_empty());
     assert!(d.app.agent.shown().is_none());
@@ -163,7 +164,7 @@ fn agent_sessions_live_under_agents_with_their_own_drafts() {
     assert!(d.app.dialog == Dialog::NewSession);
     assert!(d.app.agent.sessions().is_empty());
     assert_eq!(d.app.editor.browser.label, Label::Instruments);
-    d.wait(|a| !a.bridge.unsettled());
+    assert!(!d.app.bridge.unsettled());
     d.frame(vec![]);
     let outside = pos2(40., 40.);
     d.motion(outside);
@@ -181,6 +182,7 @@ fn agent_sessions_live_under_agents_with_their_own_drafts() {
         .app
         .ctx
         .memory(|m| m.is_popup_open(Id::new("new-session-harness-popup"))));
+    assert!(shows(&mut d, "·  Gemini Helium  ·  High"));
     d.motion(outside);
     d.button(outside, true);
     d.button(outside, false);
@@ -194,9 +196,8 @@ fn agent_sessions_live_under_agents_with_their_own_drafts() {
     assert!(d.app.dialog == Dialog::None);
     assert!(d.app.agent.sessions().is_empty());
     assert_eq!(d.app.editor.browser.label, Label::Instruments);
+    assert!(!d.app.bridge.unsettled());
 
-    d.wait(|a| !a.bridge.unsettled());
-    d.app.agent.detected(sample_catalog());
     click(&mut d, "browser-new-session");
     d.frame(vec![]);
     assert!(!shows(&mut d, "·  Gemini Helium  ·  High"));
