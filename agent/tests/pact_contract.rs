@@ -9,7 +9,7 @@ use philoop_engine::{
 };
 use philoop_music::{project, Output, Registry, Session, Stop};
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, fs};
+use std::{collections::BTreeMap, fs, sync::Mutex};
 
 #[path = "../../tests/fixtures/readonly.rs"]
 mod readonly;
@@ -177,6 +177,9 @@ fn delta(label: &str, a: &[[f32; 2]], b: &[[f32; 2]]) -> f64 {
 
 impl Audio {
     fn read(desk: &Desk, view: &Value) -> Result<Self> {
+        static RENDER_PAIR: Mutex<()> = Mutex::new(());
+        let _render = cfg!(all(target_os = "macos", target_arch = "x86_64"))
+            .then(|| RENDER_PAIR.lock().unwrap_or_else(|err| err.into_inner()));
         let preview = desk.preview(view["token"].as_str().unwrap(), &json!([0, FRAMES]))?;
         assert_eq!(preview.len(), FRAMES);
         for ch in 0..2 {
