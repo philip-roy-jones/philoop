@@ -20,6 +20,8 @@ struct Record<T> {
     name: String,
     request: String,
     unread: bool,
+    #[serde(default)]
+    standard_access: bool,
     provider: Option<picker::Choice>,
     turns: T,
 }
@@ -126,6 +128,9 @@ impl Agent {
                 let mut s = Session::new(id, record.name, None);
                 s.request = record.request;
                 s.unread = record.unread;
+                if record.standard_access {
+                    s.permissions.full_access = false;
+                }
                 s.pending_provider = record.provider;
                 s.restore_turns(record.turns)?;
                 sessions.push(s);
@@ -162,6 +167,7 @@ impl Agent {
                 name: s.name.clone(),
                 request: s.request.clone(),
                 unread: s.unread,
+                standard_access: !s.permissions.full_access,
                 provider: s
                     .provider
                     .as_ref()
@@ -263,27 +269,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn restoring_a_draft_never_grants_access_or_loads_personal_settings() {
+    fn restoring_a_draft_respects_the_opt_out_and_ignores_injected_permissions() {
         let home = tempfile::tempdir().unwrap();
         let store = || Store::new(home.path(), None);
         let mut original = Agent::new();
         original.restore(store(), true).unwrap();
         original.write("Revise the chorus");
+        let first = original.shown.unwrap();
+        original.new_session();
+        original.write("Leave the tempo alone");
         original.shown_mut().unwrap().permissions = Permissions {
-            full_access: true,
+            full_access: false,
             personal_config: true,
         };
         original.save(true).unwrap();
         let bytes = store().read().unwrap().unwrap();
         let mut history: Value = serde_json::from_slice(&bytes).unwrap();
-        let session = &mut history["sessions"][0];
+        let session = &mut history["sessions"][1];
         assert!(session.get("permissions").is_none());
+        assert_eq!(session["standard_access"], true);
         session["permissions"] = json!({"full_access":true,"personal_config":true});
+        history["sessions"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("standard_access");
         fs::write(store().path, serde_json::to_vec(&history).unwrap()).unwrap();
         let mut restored = Agent::new();
         restored.restore(store(), true).unwrap();
-        assert_eq!(restored.draft(), ("Revise the chorus", 0));
+        assert_eq!(restored.draft(), ("Leave the tempo alone", 0));
         assert!(!restored.permissions().full_access);
+        assert!(!restored.permissions().personal_config);
+        restored.show(first);
+        assert_eq!(restored.draft(), ("Revise the chorus", 0));
+        assert!(restored.permissions().full_access);
         assert!(!restored.permissions().personal_config);
     }
 

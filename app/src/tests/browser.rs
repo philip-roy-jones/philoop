@@ -155,6 +155,7 @@ fn agent_sessions_live_under_agents_with_their_own_drafts() {
     assert!(d.app.agent.sessions().is_empty());
     assert!(d.app.agent.shown().is_none());
     assert!(shows(&mut d, "New session") && !shows(&mut d, "Send"));
+    assert!(!shows(&mut d, "Send with full access"));
     let split_x = at(&d, "browser-split").x;
     let sidebar_new = d
         .frame_output(vec![], false)
@@ -229,8 +230,8 @@ fn agent_sessions_live_under_agents_with_their_own_drafts() {
     assert_eq!(first_provider.id, "agy");
     assert_eq!(first_provider.model, "gemini-4-neon");
     assert_eq!(first_provider.effort, "xhigh");
-    assert!(shows(&mut d, "Send"));
-    assert!(!shows(&mut d, "Send with full access"));
+    assert!(shows(&mut d, "Send with full access"));
+    assert!(!shows(&mut d, "Send"));
     assert!(d.app.pages.probes.contains_key("save-agent-request"));
     assert!(shows(&mut d, "Antigravity · Gemini Neon"));
     answered(
@@ -255,6 +256,7 @@ fn agent_sessions_live_under_agents_with_their_own_drafts() {
     d.frame(vec![]);
     d.key(Key::Escape, Modifiers::NONE);
     d.frame(vec![]);
+    click(&mut d, "new-session-full-access");
     click(&mut d, "new-session-name");
     d.frame(vec![Input::Text("Bass mix".into())]);
     d.key(Key::Enter, Modifiers::COMMAND);
@@ -269,6 +271,8 @@ fn agent_sessions_live_under_agents_with_their_own_drafts() {
     let second_provider = d.app.agent.shown().unwrap().provider.as_ref().unwrap();
     assert_eq!(second_provider.id, "codex");
     assert_eq!(second_provider.effort, "low");
+    assert!(shows(&mut d, "Send"));
+    assert!(!shows(&mut d, "Send with full access"));
     d.app.agent.write("Round the bass");
 
     click(&mut d, &format!("browser-session-{first}"));
@@ -278,8 +282,10 @@ fn agent_sessions_live_under_agents_with_their_own_drafts() {
         "agy"
     );
     assert!(shows(&mut d, "The kick is tighter."));
+    assert!(shows(&mut d, "Send with full access"));
     click(&mut d, "browser-audio effects");
     assert!(!shows(&mut d, "Send"));
+    assert!(!shows(&mut d, "Send with full access"));
     click(&mut d, &format!("browser-session-{second}"));
     assert_eq!(d.app.agent.shown().unwrap().id, second);
     assert_eq!(d.app.agent.draft(), ("Round the bass", 0));
@@ -293,7 +299,6 @@ fn agent_sessions_live_under_agents_with_their_own_drafts() {
     assert!(shows(&mut d, "No matching models"));
     d.key(Key::Escape, Modifiers::NONE);
     d.frame(vec![]);
-    click(&mut d, "new-session-full-access");
     d.key(Key::Enter, Modifiers::COMMAND);
     d.frame(vec![]);
     assert!(d.app.dialog == Dialog::None);
@@ -340,6 +345,7 @@ fn agent_sessions_live_under_agents_with_their_own_drafts() {
     assert!(d.app.agent.shown().is_none());
     assert_eq!(d.app.editor.browser.label, Label::Instruments);
     assert!(!shows(&mut d, "Send"));
+    assert!(!shows(&mut d, "Send with full access"));
 
     d.app.create_session("Temp".into(), None);
     d.frame(vec![]);
@@ -372,7 +378,6 @@ fn offline_sessions_save_requests_without_sending_or_granting_access() {
     d.app.agent.detected(sample_catalog());
     click(&mut d, "browser-new-session");
     d.frame(vec![]);
-    click(&mut d, "new-session-full-access");
     click(&mut d, "new-session-harness");
     d.frame(vec![]);
     click(&mut d, "new-session-search");

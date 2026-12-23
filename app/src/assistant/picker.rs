@@ -303,7 +303,7 @@ impl Permissions {
         ui.checkbox(&mut self.personal_config, "Use personal agent configuration")
             .on_hover_text("Load your settings, skills and hooks. Hooks can receive your requests and recordings. Philoop removes Orca session variables either way.");
         let access = ui.checkbox(&mut self.full_access, "Full access");
-        ui.label(RichText::new("Full access lets the agent run any command and change files outside the song folder without asking. Both settings apply only to this conversation and reset on reopening.")
+        ui.label(RichText::new("Full access lets the agent run commands and change files outside the song folder without asking. Philoop remembers this choice for this conversation. Personal settings reset on reopening.")
             .color(if self.full_access { ACCENT } else { QUIET })
             .size(13.));
         access.rect.center()
@@ -643,10 +643,14 @@ impl Studio {
             });
         ui.add_space(2.);
         if let Some(session) = self.agent.shown_mut() {
+            let previous = session.permissions.full_access;
             ui.add_enabled_ui(!session.busy(), |ui| {
                 let access = session.permissions.controls(ui);
                 self.pages.probe("harness-full-access", access);
             });
+            if session.permissions.full_access != previous {
+                self.agent.changed();
+            }
         } else {
             ui.label("Choose access and personal settings when you create a session.");
         }
@@ -1711,24 +1715,24 @@ mod tests {
             let scope = Scope::Song;
             let review = |agent: &Agent| agent.review_request(&scope).unwrap();
             assert!(review(&agent).get("personal_config").is_none());
-            assert!(review(&agent).get("full_access").is_none());
+            assert_eq!(review(&agent)["full_access"], true);
             let first = agent.shown().unwrap().id;
             agent.shown_mut().unwrap().permissions.personal_config = true;
             assert_eq!(review(&agent)["personal_config"], true);
-            assert!(review(&agent).get("full_access").is_none());
-            agent.shown_mut().unwrap().permissions.personal_config = false;
-            agent.shown_mut().unwrap().permissions.full_access = true;
-            assert!(review(&agent).get("personal_config").is_none());
             assert_eq!(review(&agent)["full_access"], true);
+            agent.shown_mut().unwrap().permissions.personal_config = false;
+            agent.shown_mut().unwrap().permissions.full_access = false;
+            assert!(review(&agent).get("personal_config").is_none());
+            assert!(review(&agent).get("full_access").is_none());
             agent.shown_mut().unwrap().permissions.personal_config = true;
             assert!(agent.compose(&scope).get("personal_config").is_none());
             assert!(agent.compose(&scope).get("full_access").is_none());
             agent.new_session();
             assert!(review(&agent).get("personal_config").is_none());
-            assert!(review(&agent).get("full_access").is_none());
+            assert_eq!(review(&agent)["full_access"], true);
             agent.show(first);
             assert_eq!(review(&agent)["personal_config"], true);
-            assert_eq!(review(&agent)["full_access"], true);
+            assert!(review(&agent).get("full_access").is_none());
             assert!(agent.switch().is_none());
             assert!(review(&agent).get("personal_config").is_none());
             assert!(review(&agent).get("full_access").is_none());

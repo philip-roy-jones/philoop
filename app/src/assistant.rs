@@ -57,10 +57,19 @@ fn bars(p: &Painter, wave: Rect, peaks: &[f32], recording: bool, played: Option<
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct Permissions {
     personal_config: bool,
     full_access: bool,
+}
+
+impl Default for Permissions {
+    fn default() -> Self {
+        Self {
+            personal_config: false,
+            full_access: true,
+        }
+    }
 }
 
 pub(crate) struct Session {
@@ -363,19 +372,18 @@ impl Agent {
         let item = self.active_provider()?;
         let mut cmd = self.compose(scope);
         cmd["op"] = json!("review");
-        if let Some(id) = self.shown {
-            cmd["session"] = json!(id);
+        if let Some(session) = self.shown() {
+            cmd["session"] = json!(session.id);
+            if session.permissions.personal_config {
+                cmd["personal_config"] = json!(true);
+            }
+            if session.permissions.full_access {
+                cmd["full_access"] = json!(true);
+            }
         }
         cmd["provider"] = json!(item.id);
         cmd["entry"] = json!(item.entry);
         cmd["model"] = json!(item.model);
-        let permissions = self.permissions();
-        if permissions.personal_config {
-            cmd["personal_config"] = json!(true);
-        }
-        if permissions.full_access {
-            cmd["full_access"] = json!(true);
-        }
         if item.custom_model {
             cmd["custom_model"] = json!(true);
         }
