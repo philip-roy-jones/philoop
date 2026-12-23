@@ -1,12 +1,6 @@
 //! Self-contained portable PACT (`.pact`) bundle that lives directly inside a
 //! DAW project (such as `.phlp`) and travels cleanly across Windows, macOS, and Linux.
 //!
-//! A bundle ALWAYS carries the compiled `.wasm` binary (and its SHA-256) and
-//! a mandatory modular OAC Layer 3 style (`theme: ThemeSpec`) so any
-//! OAC-compatible host can render dynamic Agent Views in the plugin's visual
-//! identity. It optionally carries editable source, a bespoke monolithic
-//! faceplate (`ui`), baked `default_state`, and small audio assets (e.g.,
-//! wavetables or impulse responses).
 use crate::{abi::MAX_WASM_BYTES, FaceplateSpec, Manifest, ThemeSpec};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
@@ -56,10 +50,7 @@ pub struct PluginBundle {
     pub source_language: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
-    /// Mandatory modular OAC Layer 3 style (`ThemeSpec`) for this PACT plugin.
-    /// Every `.pact` bundle MUST carry a validated modular theme so any OAC
-    /// host renders both monolithic faceplates and dynamic Agent Views in the
-    /// plugin's visual identity.
+    /// Shared styling for the plugin UI and focused views.
     pub theme: ThemeSpec,
     /// Optional bespoke monolithic plugin UI owned by the plugin itself and
     /// loaded deterministically by hosts (analogous to VST3/CLAP faceplates,

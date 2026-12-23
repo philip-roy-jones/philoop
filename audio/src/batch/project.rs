@@ -400,7 +400,7 @@ fn node(n: &Value, nodes: &Map, frames: usize) -> Result<()> {
             );
             ensure!(
                 n.get("view").is_none_or(|v| v.is_string() || v.is_object()),
-                "pact view must be a view id string or OAC ViewSpec object"
+                "pact view must be a view id string or focused view object"
             );
             crate::pact::Tempo::read(n.get("tempo"), n.get("meter"))?;
             if let Some(track) = n.get("track") {

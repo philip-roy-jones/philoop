@@ -10,10 +10,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-const FX: &str = r#"
-plugin "RaceLevel" { id: "org.philoop.test.level", kind: effect, }
-fn process(l: f32, r: f32) -> (f32, f32) { (l * 0.5, r * 0.5) }
-"#;
+const FX: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../tests/fixtures/pact/race-level.pact"
+);
 
 fn hear(path: &Path) -> Result<Vec<[f32; 2]>> {
     let mut desk = Desk::default();
@@ -64,7 +64,7 @@ fn overlap(plugin: bool) -> Result<()> {
     };
     let action = |v: &Value| {
         if plugin {
-            json!({"op":"add_effect","track":v["track"],"slot":1,"pact_source":FX,"token":v["token"]})
+            json!({"op":"add_effect","track":v["track"],"slot":1,"pact_file":FX,"token":v["token"]})
         } else {
             json!({"op":"import","path":kick,"token":v["token"]})
         }
@@ -165,7 +165,7 @@ fn all_imports_respect_a_busy_save_and_retry() -> Result<()> {
             "import" => json!({"path":kick}),
             "add_track" => json!({"kind":"instrument","file":kick}),
             "instrument" | "load_sample" => json!({"track":"sampler","file":kick}),
-            _ => json!({"track":"sampler","slot":1,"pact_source":FX}),
+            _ => json!({"track":"sampler","slot":1,"pact_file":FX}),
         };
         cmd["op"] = json!(op);
         cmd["token"] = v["token"].clone();

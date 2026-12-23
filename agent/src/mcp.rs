@@ -25,17 +25,25 @@ pub(crate) fn describe_request(cmd: &Value) -> Result<Value> {
         return Ok(help);
     }
     let mut entry = json!({"summary":guide["playlist"][op]});
-    if !matches!(op, "pact_compile" | "plugin_inspect" | "save_plugin") {
+    if !matches!(op, "pact_pack" | "plugin_inspect" | "save_plugin") {
         entry["token"] = json!("Use the current token from inspect.");
     }
     if let Some(fields) = crate::arrangement::fields(op) {
         entry["fields"] = json!(fields);
+    }
+    if op == "pact_pack" {
+        entry["fields"] = json!(crate::pact::PACK_FIELDS);
+        entry["host"] = guide["pact"]["host"].take();
+        entry["modular_theme_schema"] = guide["pact"]["modular_theme_schema"].take();
     }
     if op == "notes" {
         entry["note_fields"] = guide["playlist"]["note_fields"].take();
     }
     if op == "sequence" {
         entry["sequence_operations"] = guide["playlist"]["sequence_operations"].take();
+    }
+    if matches!(op, "plugin_view" | "pact_pack") {
+        entry["ui_schema"] = guide["pact"]["ui_schema"].take();
     }
     if let Some(example) = guide["examples"].get(op) {
         entry["example"] = example.clone();
@@ -103,7 +111,7 @@ pub fn describe() -> Value {
         "ids":"Track IDs are lowercase words made from names, like kick, kick-2 or acid-sub, never backing or master. Fields named track, to and tracks take track IDs, and master where Master makes sense (track, track_eq, effects). plugin_inspect, plugin_set, plugin_tool, plugin_view and save_plugin take track for an instrument track's PACT instrument. add_track, clone_track, group_tracks, add_clip, duplicate_clip, unlink_clip (the new notes), slice_clip (the right clip), merge_clips, add_effect, replace_effect and import (the clip, with its track as track) return the new ID as id."
     });
     let ops = [
-        ("add_track", "kind instrument, audio or bus, optional name, id, at (0-based position among the tracks with its output, default the end) and output (a bus's ID, which makes it that bus's member, or master). An instrument track holds a Sampler on file (a mono or stereo WAV or AIFF at any valid sample rate, preserved natively), a portable PACT instrument (pact_source compiled with zero external compilers, or pact_file, a .pact bundle; optional pact_ui monolithic FaceplateSpec JSON for its own faceplate, plus optional params/state), or neither for an empty Sampler. Names default to the file's name, the plugin's name, Sampler, Audio N or Bus N. A new track plays at 0 dB, centred, into Master. One edit."),
+        ("add_track", "kind instrument, audio or bus, optional name, id, at (0-based position among the tracks with its output, default the end) and output (a bus's ID, which makes it that bus's member, or master). An instrument track holds a Sampler on file (a mono or stereo WAV or AIFF at any valid sample rate, preserved natively), a portable PACT instrument (pact_file with optional pact_ui, pact_theme and params/state), or neither for an empty Sampler. Names default to the file's name, the plugin's name, Sampler, Audio N or Bus N. A new track plays at 0 dB, centred, into Master. One edit."),
         ("track", "track (its ID, or master) and any of name, color (#RRGGBB or null), gain (0 to 1.903), pan (-1 to 1), mute, solo, output (a bus's ID or master), stereo_sep, swap_stereo, invert_phase, delay_samples, fx_enabled, separator, on a bus folded, and on instrument tracks cut_self, cut_by and swing_mix. A bus as output makes the track (with its members, if a bus) that bus's last member; master puts it on the top level right after the block of the top-level track it was under. Or reset:true alone, which puts the strip back as a new track has it, without effects, into Master as an output change does. One edit. Refuses outputs to anything but a bus, and feedback loops."),
         ("solo", "tracks: exactly the soloed set; [] clears every solo. A click on S solos one track alone, and Ctrl+click adds it to the set or takes it out."),
         ("delete_track", "track. Deletes it with its clips (and their notes unless a linked copy elsewhere plays them), its instrument, Sampler, pinned controls and effects. Sends to it go. A bus's members take its output and its place, in their order, so they stay inside any group around it. Its samples stay in the song."),
@@ -112,7 +120,7 @@ pub fn describe() -> Value {
         ("group_tracks", "tracks, optional name (default Bus N) and id. Ctrl+G: a new bus where the first selected track (top to bottom) was, among that track's siblings, holding the selected tracks as its members in their order. It outputs where that first track did, or to Master if that would loop, then right after the block of the top-level track the first track was under. Returns the bus as id."),
         ("send", "track, to (a bus), optional gain (default 1, 0 dB), pre (true taps before the fader, false after it) and remove:true. Adds, changes or removes a send. Refuses Master, anything but a bus, and feedback loops."),
         ("track_eq", "track (its ID, or master) and band (0 to 2) with db, hz and width, or eq (all 3 bands), or reset:true."),
-        ("instrument", "track (an instrument track) and file or pact_source/pact_file (with optional pact_ui and params/state) as add_track takes them, or neither for an empty Sampler. Replaces its instrument. Its clips, mixer and effects stay and its pinned controls go."),
+        ("instrument", "track (an instrument track) and file or pact_file (with optional pact_ui, pact_theme and params/state) as add_track takes them, or neither for an empty Sampler. Replaces its instrument. Its clips, mixer and effects stay and its pinned controls go."),
         ("load_sample", "track (a Sampler track) and file, a mono or stereo WAV or AIFF at any valid sample rate (preserved natively and resampled live at playback). The Sampler plays it from then on."),
         ("sampler", "track (a Sampler track) and any of start, length, pitch_cents, pitch_range, reverse, normalize, swap_stereo and invert_phase."),
         ("add_clip", "track (an instrument track), tick, optional length (ticks; without it the clip follows its notes, one bar while empty), name (default the track's name) and id. A new empty MIDI clip with notes of its own."),
@@ -129,13 +137,13 @@ pub fn describe() -> Value {
         ("group_clips", "clips (MIDI clip IDs) and/or audio (audio clip IDs) and group (a name, or null to ungroup)."),
         ("merge_clips", "clips on one track and optional id. Ctrl+J: one new independent clip spanning them, named after the first. Muted clips add no notes."),
         ("import", "path to mono or stereo WAV or AIFF at its native rate for a Playlist, or WAV at the project rate for a plain score. Optional start frame (default 0) and track (an audio track). Without track it lands on a new track named after the file. Returns the clip as id and its track as track."),
-        ("add_effect", "track (its ID, or master), either kind (gain or lowpass) OR pact_source/pact_file (portable PACT effect, with optional pact_ui monolithic FaceplateSpec JSON and params/state), and optional slot (1 to 25). Adds the effect in that fixed slot or the first free one."),
-        ("replace_effect", "track, slot (1 to 25), and either kind (gain or lowpass) OR pact_source/pact_file (with optional pact_ui monolithic FaceplateSpec JSON and params/state). Replaces the slot's effect in one undoable edit."),
-        ("pact_compile", "Standalone, no open song required. Supply source (PACT DSP text), optional pact_ui (FaceplateSpec) and pact_theme (ThemeSpec). Returns ok:true with manifest, theme, wasm_bytes, wasm_sha256 and bundle or ok:false with diagnostics. See pact_language in the full describe response for syntax and examples."),
-        ("plugin_inspect", "track (an instrument track's PACT instrument) or effect, in the open song, or plugin_path (optional index) for local CLAP/VST3 plugins. Returns unified OAC manifest, current param values, structured JSON state, has_monolithic_ui, ui_mode (monolithic|agent_oac|stock), active_view, stock_ui flag, and auto_view."),
-        ("plugin_set", "track (its PACT instrument) or effect, plus params {key: value} and/or state JSON object. Validates against the OAC manifest and updates parameters/state in one atomic undoable edit."),
+        ("add_effect", "track (its ID, or master), either kind (gain or lowpass) OR pact_file (portable PACT effect, with optional pact_ui, pact_theme and params/state), and optional slot (1 to 25). Adds the effect in that fixed slot or the first free one."),
+        ("replace_effect", "track, slot (1 to 25), and either kind (gain or lowpass) OR pact_file (with optional pact_ui, pact_theme and params/state). Replaces the slot's effect in one undoable edit."),
+        ("pact_pack", "Package a PACT v1 wasm32 core without opening a song. Supply wasm_file (absolute path), optional pact_ui and pact_theme, and optional out (absolute new .pact path in an existing folder). Returns the validated bundle, manifest, theme, wasm_bytes, wasm_sha256 and path if written. Pass that path as pact_file to add_track, instrument, add_effect or replace_effect."),
+        ("plugin_inspect", "Inspect a PACT instrument by track or an effect by effect ID. Returns the manifest, current parameters, state, theme, has_monolithic_ui, ui_mode (monolithic|focused|stock), active_view, stock_ui and auto_view. With no focused view or supplied faceplate, stock_ui is true and Philoop renders auto_view with the same PACT controls and theme. For local CLAP/VST3 metadata and a generated layout, supply plugin_path and optional index."),
+        ("plugin_set", "track (its PACT instrument) or effect, plus params {key: value} and/or state JSON object. Validates against the PACT manifest and updates parameters/state in one atomic undoable edit."),
         ("plugin_tool", "track (its PACT instrument) or effect, tool (semantic tool name), and optional arguments object. Runs the sandboxed PACT tool and commits the resulting state in one atomic undoable edit."),
-        ("plugin_view", "Agent-only OAC dynamic UI surface control: track (its PACT instrument) or effect, plus view (custom focused OAC ViewSpec for the musician to dial in a specific task) or clear:true (dismiss agent OAC view back to the plugin's UI). Do not use plugin_view as a plugin's static faceplate—use pact_ui for that."),
+        ("plugin_view", "Supply track (its PACT instrument) or effect, plus view with id, title and a pact_ui layout. Use plugin_inspect for parameter keys and a starting auto_view. The focused view opens in the foreground and leaves the plugin bundle intact. Pass clear:true to return to the plugin's own controls."),
         ("save_plugin", "Save a PACT instrument (by its track) or effect from the open song into the producer's User Library (PHILOOP_HOME/Plugins, or optional library_dir) or export it to an explicit .pact path. Choose path or library_dir, never both. Optional token checks the current revision. Song inputs and archived folders are protected. Optional name, bake_state (default true: bakes current dialed-in params/state as the saved bundle's defaults), and overwrite (default false)."),
         ("move_effect", "track, from (1 to 25) and to (1 to 25). Moves or swaps fixed FX slots."),
         ("effect_mix", "effect (ID) and mix (0 to 1 wet/dry blend)."),
@@ -238,29 +246,15 @@ pub fn describe() -> Value {
         }"##,
     )
     .expect("valid example faceplate JSON");
-    let example_oac_view: Value = serde_json::from_str(
-        r##"{
-            "id": "bass-punch",
-            "title": "Bass Punch",
-            "root": {
-                "node": "layout",
-                "kind": "row",
-                "children": [
-                    {
-                        "node": "layout",
-                        "kind": "group",
-                        "title": "Tone",
-                        "children": [
-                            {"node": "control", "kind": "knob", "param": "filter/cutoff", "emphasis": "accent"},
-                            {"node": "control", "kind": "knob", "param": "tone/drive"}
-                        ]
-                    },
-                    {"node": "visualizer", "kind": "meter", "telemetry": "peak", "height": 56}
-                ]
-            }
-        }"##,
-    )
-    .expect("valid example OAC ViewSpec JSON");
+    let example_focused_view = json!({
+        "id": "bass-punch",
+        "title": "Bass Punch",
+        "body": {"type": "row", "children": [
+            {"type": "knob", "param": "filter/cutoff"},
+            {"type": "knob", "param": "tone/drive"},
+            {"type": "display", "kind": "meter", "telemetry": "peak", "height": 56}
+        ]}
+    });
     json!({
         "commands":commands(),
         "usage":{
@@ -278,6 +272,8 @@ pub fn describe() -> Value {
             "notes":{"op":"notes","token":"T","clip":"kick.1","set":{"hit":playlist["note"]}},
             "arrange":{"op":"arrange","token":"T","edits":[{"path":["tempo"],"value":[[0,120],[16,140]]}]},
             "sequence":{"op":"sequence","token":"T","operations":[{"op":"tempo","bpm":120},{"op":"swing","swing":0.25}]},
+            "pact_pack":{"op":"pact_pack","wasm_file":"/work/lead.wasm","out":"/work/lead.pact"},
+            "plugin_view":{"op":"plugin_view","token":"T","track":"warm-sub","view":example_focused_view},
             "reverse_edit":{"op":"reverse_edit","token":"T","target":"R"}
         },
         "formats":{"workspace":"philoop.workspace/1","graph":"philoop.graph/1"},
@@ -289,7 +285,7 @@ pub fn describe() -> Value {
             "instrument","load_sample","sampler",
             "add_clip","notes","clip","duplicate_clip","unlink_clip","move_clip","delete_clip","trim_clip","slice_clip","mute_clip","slip_clip","group_clips","merge_clips",
             "add_effect","replace_effect","move_effect","effect_mix","remove_effect","route_effect","edit_patch",
-            "pact_compile","plugin_inspect","plugin_set","plugin_tool","plugin_view","save_plugin",
+            "pact_pack","plugin_inspect","plugin_set","plugin_tool","plugin_view","save_plugin",
             "swing","pan_law","arrange","tempo","import","section",
             "sequence","reverse_edit","edit_history","undo","redo","preview_revert","revert",
             "start_monitor","release","monitor_status","audition","pull","cancel","commit","stop_monitor","preview","render","play_graph","listen",
@@ -297,20 +293,16 @@ pub fn describe() -> Value {
         ],
         "monitor":"start_monitor with token, visits and optional repeat. audition with gesture and edits, pull with frames, commit or cancel with gesture. For repeated gestures use release with a unique gesture to enqueue a write and monitor_status for receipts. All monitor requests require token. Each response carries levels.tracks: the loudest sample on each side of each track and of Master (backing) since the last response, as linear gain, as the meters on the track headers and Mixer strips show them. Manual output only.",
         "handoff":"token, path (new request JSON), text and optional focus: frames or regions, a selection {clip, events?} of a MIDI clip or notes in it, or track (a track's ID, or backing for Master) with notes or clips on it. Optional audio_notes lists 1 to 16 WAV paths in order. Philoop saves each beside the request as <name>.note-1.wav, <name>.note-2.wav and so on, mono 16-bit at 48 kHz or less and up to 2 minutes each, and records each file, sha256 and seconds. With notes, text may be empty. References the open workspace directly. Never runs a harness.",
-        "pact_language": {
-            "summary": "Zero-install pure-Rust DSP compiler targeting sandboxed portable PACT v1 .wasm bundles. Put DSP in pact_source and give the plugin its own bespoke monolithic faceplate via pact_ui (FaceplateSpec JSON)—loaded deterministically just like VST3/CLAP. Reserve OAC plugin_view strictly for temporary agent-managed focused micro-surfaces.",
-            "syntax": "plugin \"Name\" { id: \"org.me.slug\", kind: instrument|effect|utility, voices: 8, tail: 4800 } | param key: f32|hz|ms|s|db|pct|st|x|int|bool|\"unit\" = default (min..max, log|exp|linear, group: \"Group\", labels: [\"A\",\"B\"]) | telemetry key: meter[2]|scope[64]|spectrum[32] (\"Label\") | state { let x: f32 = 0.0; let filt: Svf; let buf: [f32; 64]; } | voice { let phase: f32 = 0.0; let env: Adsr; fn render(note: Note) -> (f32, f32) { ... } } (note fields: note.hz, note.key, note.velocity, note.gate, note.active, note.age) | fn process(l: f32, r: f32) -> (f32, f32) { ... } | fn track_changed() { ... } (optional, see host) | tool \"name\" (\"Description\") { let a = arg(\"k\", 1.0); cutoff = clamp(...); }",
-            "host": "Read-only f32 values from the host, as PACT v1 defines them (pact/SPEC.md section 4). playing, recording, looping, pre_roll and offline are 1.0 or 0.0. tempo is in BPM, 120 without one. beat is the song position in quarter notes at this frame, the same however the host splits blocks; bar and bar_start are the number and start (in quarter notes) of the bar at this frame; time_sig_num and time_sig_den default to 4/4; seconds is the song position; loop_start and loop_end are the loop in quarter notes while looping. has_tempo, has_beats, has_seconds, has_time_sig and has_bar are 1.0 when the host gives that value. on_audio, on_instrument, on_bus, on_return and on_master give the track's kind; track_red, track_green and track_blue (0 to 1), has_track_color and track_channels its colour and channels. beat_phase(period) is the position in a cycle of period quarter notes at this frame, from 0 to just under 1, exact even late in a long song: sine(beat_phase(1.0)) swings once per quarter note. The optional fn track_changed() { ... } runs when the host tells the plugin its track, and again after a reset; it may set state fields but not params. Philoop gives the song's tempo map and meter; Repeat's range, or the whole song without one, as the loop; playing while the song plays or renders, not for a note auditioned while stopped; offline for exports and stems, while playback and the renders compared with it are realtime, so a plugin that changes its sound offline sounds different in an export; and the track's kind (a bus that only receives sends is a return), name, colour and 2 channels. It never records or pre-rolls.",
-            "stdlib": "Constants/math: sample_rate, inv_sample_rate, pi, tau, saw_blep(phase,dt), square_blep(phase,dt,pw), tri(phase), sine(phase), noise(), beat_phase(period) (see host), wrap(x), clamp(x,lo,hi), lerp(a,b,t), db_to_lin(db), lin_to_db(x), midi_to_hz(m), sin, cos, tan, tanh, exp, exp2, ln, log2, pow, sqrt, abs, min, max, floor, ceil, emit(telemetry_key, v0, ...). Stateful types (in state{} or voice{}): Svf (.lowpass/.highpass/.bandpass/.notch(x,hz,res)), Biquad (.lowpass/.highpass/.bandpass(x,hz,q), .peak/.lowshelf/.highshelf(x,hz,q,db)), OnePole (.lowpass/.highpass(x,hz)), Adsr (.tick(gate,a_ms,d_ms,sustain,r_ms), .is_active()), Smooth (.tick(target,ms)), EnvFollower (.tick(x,a_ms,r_ms)), Delay(N) (.write(x), .read(samples), .process(x,samples,fb)), Allpass(N) (.tick(x,samples,coeff)).",
-            "modular_theme_schema": "Pass pact_theme (OAC Layer 3 ThemeSpec JSON) on pact_compile / add_track / instrument / add_effect / replace_effect — single source of truth styling BOTH monolithic pact_ui faceplates and temporary Agent OAC Views (all fields have defaults): {palette:{background, background_top?, panel, screen, border, accent, accent_secondary, text, muted, warn, meter_low, meter_mid, meter_high, glow}, spacing?, font_scale?, default_control:{cap:'flat'|'beveled'|'ring_only'|'hardware', sweep_degrees?, arc_width?, tick_marks?, corner_radius?, accent_override?}, control_skins?:{name: ControlSkin}}.",
+        "pact": {
+            "summary": "Supply a prebuilt .pact bundle as pact_file. To author a plugin, compile a PACT ABI v1 core to wasm32 with your preferred toolchain, then call pact_pack. The host reads the manifest from pact_describe. Use pact_ui for the plugin faceplate or omit it for generated controls. A song's plugin_view shares the same ui_schema, parameter keys and theme.",
+            "abi_version": philoop_engine::pact::spec::ABI_VERSION,
+            "bundle_format": philoop_engine::pact::spec::bundle::BUNDLE_FORMAT,
+            "host": "Export memory, pact_abi_version, pact_io_base or pact_alloc, pact_describe, pact_init, pact_reset, pact_process, pact_set_param and pact_get_param. Only approved pact_math imports are available. Optional pact_set_transport, pact_set_render_mode and pact_set_track_info receive the tempo map and meter, loop range, playback or offline render mode, and track details. See pact/SPEC.md for signatures, event layout and host records.",
+            "modular_theme_schema": "Optional pact_theme on pact_pack, add_track, instrument, add_effect or replace_effect styles both views. All fields have defaults. {palette:{background, background_top?, panel, screen, border, accent, accent_secondary, text, muted, warn, meter_low, meter_mid, meter_high, glow}, spacing?, font_scale?, default_control:{cap:'flat'|'beveled'|'ring_only'|'hardware', sweep_degrees?, arc_width?, tick_marks?, corner_radius?, accent_override?}, control_skins?:{name: ControlSkin}}.",
             "example_theme": example_theme,
-            "monolithic_ui_schema": "Pass pact_ui JSON on pact_compile / add_track / instrument / add_effect / replace_effect (uses the bundle's single modular `theme` for all colors/gradients/glow): {width?, height?, header?:{title,subtitle?,badge?,meter?}, body:<node>}. Nodes (tag 'type'): row{gap,children}, column{gap,children}, grid{columns,gap,children}, section{title?,accent?,fill?,children}, display{kind:'envelope'|'waveshaper'|'filter'|'meter'|'scope'|'spectrum'|'led', title?, params:[...], telemetry?, height?, color?}, knob{param,label?,radius?,style:'beveled'|'hardware'|'neon_ring'|'vintage'|'flat',color?,ticks?,bipolar?}, fader{param,label?,height?,color?}, toggle{param,label?,color?}, select{param,label?}, xy_pad{x_param,y_param,label?,size?,color?}, button{tool,args?,label?,color?}, text{text,size?,bold?,color?}, divider{color?}, spacer{size?}. Param keys use 'group_slug/name' when param has a group (e.g. 'filter/cutoff'), or 'name' when ungrouped.",
-            "oac_view_schema": "Pass view (OAC ViewSpec JSON) on plugin_view to surface a temporary focused agent micro-UI (automatically styled with the plugin's mandatory modular ThemeSpec and brought to the foreground in desktop): {id, title, preferred_width?, preferred_height?, root:<node>}. Nodes (tag 'node'): layout{kind:'row'|'column'|'grid'|'group'|'tabs'|'split', title?, columns?, children:[...]}, control{kind:'knob'|'fader'|'toggle'|'select'|'xy_pad'|'envelope'|'eq_curve'|'button', param?, params?, tool?, tool_args?, label?, size?:'sm'|'md'|'lg', emphasis?:'normal'|'accent'|'muted'|'warn', skin?}, visualizer{kind:'meter'|'scope'|'spectrum'|'response_curve'|'voice_leds', telemetry, label?, height?}, label{text, emphasis?}, spacer{size?}. Pass {op:'plugin_view', track|effect, clear:true} to dismiss.",
-            "example_oac_view": example_oac_view,
-            "example_instrument": "plugin \"Warm Sub\" { id: \"org.pact.warm-sub\", kind: instrument, voices: 8, tail: 4800 }\nparam cutoff: hz = 900.0 (40.0..18000.0, log, group: \"Filter\")\nparam res: pct = 0.25 (0.0..0.9, group: \"Filter\")\nparam drive: db = 2.0 (0.0..24.0, group: \"Tone\")\nparam release: ms = 180.0 (5.0..2000.0, log, group: \"Env\")\ntelemetry peak: meter[2] (\"Peak\")\nvoice {\n    let phase: f32 = 0.0;\n    let env: Adsr;\n    let filt: Svf;\n    fn render(note: Note) -> (f32, f32) {\n        let dt = note.hz * inv_sample_rate;\n        phase = wrap(phase + dt);\n        let osc = saw_blep(phase, dt) * 0.7 + sine(phase * 0.5) * 0.35;\n        let g = env.tick(note.gate, 4.0, 40.0, 0.75, release);\n        let y = filt.lowpass(tanh(osc * db_to_lin(drive)), cutoff, res) * g * note.velocity * 0.4;\n        (y, y)\n    }\n}\nfn process(l: f32, r: f32) -> (f32, f32) { emit(peak, l, r); (l, r) }",
+            "ui_schema": "Use pact_ui {width?,height?,header?:{title,subtitle?,badge?,meter?},body:<node>} on pact_pack, add_track, instrument, add_effect or replace_effect. For plugin_view, pass the same fields in view and add id and title alongside body. Each node has a type. Layouts include row{gap?,children}, column{gap?,children}, grid{columns?,gap?,children}, tabs{children}, section{title?,accent?,fill?,children}. Displays use display{kind:'envelope'|'adsr'|'waveshaper'|'filter'|'meter'|'scope'|'spectrum'|'led'|'response_curve'|'voice_leds',title?,params?,telemetry?,height?,color?}. Controls include knob{param,label?,radius?,style?:'beveled'|'hardware'|'neon_ring'|'vintage'|'flat',skin?,color?,ticks?,bipolar?}, fader{param,label?,height?,skin?,color?}, toggle{param,label?,skin?,color?}, select{param,label?}, xy_pad{x_param,y_param,label?,size?,skin?,color?}, button{tool,args?,label?,skin?,color?}, text{text,size?,bold?,color?}, divider{color?}, spacer{size?}. Use manifest parameter keys such as 'filter/cutoff', telemetry keys and tool names.",
+            "example_focused_view": example_focused_view,
             "example_faceplate": example_faceplate,
-            "example_effect": "plugin \"Tape Glow\" { id: \"org.pact.tape-glow\", kind: effect, tail: 2400 }\nparam drive: db = 4.0 (0.0..24.0, group: \"Tape\")\nparam tone: hz = 6500.0 (400.0..18000.0, log, group: \"Tape\")\nparam mix: pct = 1.0 (0.0..1.0, group: \"Output\")\nstate {\n    let lp_l: OnePole;\n    let lp_r: OnePole;\n}\nfn process(l: f32, r: f32) -> (f32, f32) {\n    let g = db_to_lin(drive);\n    let wl = lp_l.lowpass(tanh(l * g), tone);\n    let wr = lp_r.lowpass(tanh(r * g), tone);\n    (lerp(l, wl, mix), lerp(r, wr, mix))\n}",
-            "example_tempo_effect": "plugin \"Pulse\" { id: \"org.pact.pulse\", kind: effect }\nparam depth: pct = 0.6 (0.0..1.0, group: \"Pulse\")\nparam beats: \"beats\" = 1.0 (0.25..4.0, log, group: \"Pulse\")\nstate {\n    let reach: f32 = 1.0;\n}\nfn track_changed() {\n    reach = 1.0 - 0.5 * on_master;\n}\nfn process(l: f32, r: f32) -> (f32, f32) {\n    let lfo = 0.5 + 0.5 * sine(beat_phase(beats));\n    let g = 1.0 - depth * reach * lfo * playing;\n    (l * g, r * g)\n}"
         },
         "playlist": playlist
     })

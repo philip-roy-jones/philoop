@@ -286,7 +286,7 @@ fn pact_meta(path: &Path) -> Option<(String, bool)> {
     #[derive(Deserialize)]
     struct PeekManifest {
         name: String,
-        category: oac_spec::PluginCategory,
+        category: philoop_engine::pact::spec::PluginCategory,
     }
     #[derive(Deserialize)]
     struct PeekBundle {
@@ -309,7 +309,7 @@ fn pact_meta(path: &Path) -> Option<(String, bool)> {
     let peek: PeekBundle = serde_json::from_slice(&bytes).ok()?;
     Some((
         peek.manifest.name,
-        peek.manifest.category == oac_spec::PluginCategory::Instrument,
+        peek.manifest.category == philoop_engine::pact::spec::PluginCategory::Instrument,
     ))
 }
 

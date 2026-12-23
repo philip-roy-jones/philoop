@@ -1168,3 +1168,33 @@ fn sandbox_contains_oob_trap_memory_bomb_and_nan_output() -> Result<()> {
     assert!(or.iter().all(|&s| s == 0.0));
     Ok(())
 }
+
+#[test]
+fn flush_only_subnormal_output_samples() {
+    let engine = PactEngine::new(HostConfig::default()).unwrap();
+    let bundle =
+        serde_json::from_slice(include_bytes!("../../../tests/fixtures/pact/gain.pact")).unwrap();
+    let core = engine.compile_bundle(&bundle).unwrap();
+    let input = [
+        1.0,
+        2. * f32::MIN_POSITIVE,
+        f32::MIN_POSITIVE,
+        -f32::MIN_POSITIVE,
+        0.,
+    ];
+    for size in [1, 5] {
+        let mut inst = core.instantiate(48000., 5, None, None).unwrap();
+        let mut output = [0.; 5];
+        for (src, dst) in input.chunks(size).zip(output.chunks_mut(size)) {
+            inst.process(
+                &[src, src],
+                &mut [dst, &mut [0.; 5]],
+                size,
+                &[],
+                &Transport::default(),
+            )
+            .unwrap();
+        }
+        assert_eq!(output, [0.5, f32::MIN_POSITIVE, 0., 0., 0.]);
+    }
+}

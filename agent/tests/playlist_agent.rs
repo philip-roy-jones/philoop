@@ -8,6 +8,11 @@ use std::{
     process::{Child, ChildStdout, Stdio},
 };
 
+const WARM_SUB: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../tests/fixtures/pact/warm-sub.pact"
+);
+
 struct Caller {
     child: Child,
     reader: BufReader<ChildStdout>,
@@ -1800,10 +1805,8 @@ fn every_track_and_clip_operation_works_through_cli_and_mcp() -> Result<()> {
         &v,
     )?;
     assert_eq!(tracks(&v)["backing"]["gain"], 0.9);
-    let described = t.clients[0].call(json!({"op":"describe"}))?;
-    let synth = described["pact_language"]["example_instrument"].clone();
     let v = t.go(
-        json!({"op":"instrument","track":"pluck","pact_source":synth}),
+        json!({"op":"instrument","track":"pluck","pact_file":WARM_SUB}),
         &v,
     )?;
     let pact = &v["score"]["instruments"]["pluck"];
@@ -2147,10 +2150,8 @@ fn preset_requests_validate_every_field_before_writing() -> Result<()> {
         let song = dir.path().join("test.phlp");
         let home = dir.path().join("private");
         let mut client = Caller::start_in(mcp, Some(&home))?;
-        let src =
-            client.call(json!({"op":"describe"}))?["pact_language"]["example_instrument"].clone();
         let new = client.call(json!({"op":"new","path":song}))?;
-        let track=client.call(json!({"op":"add_track","kind":"instrument","name":"Warm Sub","token":new["token"],"pact_source":src}))?;
+        let track=client.call(json!({"op":"add_track","kind":"instrument","name":"Warm Sub","token":new["token"],"pact_file":WARM_SUB}))?;
         let id = &track["id"];
         let mut peer = Caller::start(!mcp)?;
         peer.call(json!({"op":"open","path":song}))?;

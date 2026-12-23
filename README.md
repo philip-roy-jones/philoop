@@ -11,7 +11,7 @@ cargo build --workspace --release --locked
 cargo test --workspace --release --locked
 ```
 
-Open `target/release/philoop` (`philoop.exe` on Windows). The helper programs for playback and agent work are beside it. No DSP compiler or Python interpreter is required.
+Open `target/release/philoop` (`philoop.exe` on Windows). The helper programs for playback and agent work are beside it. Playing a PACT plugin requires no external DSP compiler.
 
 **Headless / Linux servers** — For agent training, scripts or servers without a display or sound card, build or install the standalone `philoop-agent` package in `agent/` from source with zero GUI or ALSA packages:
 
@@ -23,13 +23,21 @@ cargo install --git https://github.com/philip-roy-jones/philoop --locked philoop
 
 Run `philoop-agent` for JSON lines on stdin/stdout or `philoop-agent --mcp` for trusted local MCP over stdio. Send `{"op":"describe"}` as one line or as arguments to the `philoop` tool. For one command, send `{"op":"describe","operation":"listen"}`. Neither request needs an open song.
 
-Like FL Studio, Philoop starts with a new untitled song at 140 BPM, ready to play and edit. Open desktop songs edit an isolated working copy in `Philoop/Unsaved` so saved songs on disk stay untouched until you choose **FILE → Save** (**Ctrl+S**) or **Save as…** (**Ctrl+Shift+S**). Philoop has no built-in instruments or demo song: its sounds come from your own WAV and AIFF files. Philoop's home is under `LOCALAPPDATA` on Windows, `~/Library/Application Support` on macOS or `$XDG_DATA_HOME`, by default `~/.local/share`, on Linux. Like FL Studio, a song's first save starts in `Philoop/Projects` in your Documents folder and gives the song a folder of its own there, and unsaved changes from a session that ended without closing wait in a `Backup` folder for **FILE → Revert to last backup**. Set `PHILOOP_HOME` to choose a different home. It then holds `Projects` too. Like a DAW, the desktop opens your sound device and loads the song's instruments and effects as the song opens, so Play starts at once. Nothing plays and no agent tool runs until you start it.
+Like FL Studio, Philoop starts with a new untitled song at 140 BPM, ready to play and edit. Open desktop songs edit an isolated working copy in `Philoop/Unsaved` so saved songs on disk stay untouched until you choose **FILE → Save** (**Ctrl+S**) or **Save as…** (**Ctrl+Shift+S**). Bring your own WAV or AIFF samples and PACT instruments and effects. Philoop's home is under `LOCALAPPDATA` on Windows, `~/Library/Application Support` on macOS or `$XDG_DATA_HOME`, by default `~/.local/share`, on Linux. Like FL Studio, a song's first save starts in `Philoop/Projects` in your Documents folder and gives the song a folder of its own there, and unsaved changes from a session that ended without closing wait in a `Backup` folder for **FILE → Revert to last backup**. Set `PHILOOP_HOME` to choose a different home. It then holds `Projects` too. Like a DAW, the desktop opens your sound device and loads the song's instruments and effects as the song opens, so Play starts at once. Nothing plays and no agent tool runs until you start it.
 
 ## Work with an agent
 
 Under **Agents** in the browser, click **New session** to choose a harness. Pick a passage or leave **Whole song** active, then type a request or record audio notes.
 
 **Send** starts the external tool immediately. It can share your request, earlier messages, song audio and attached notes with its provider. Selecting a passage leaves access to the song folder unchanged. The agent edits the working copy. Your saved `.phlp` file stays untouched until you choose **Save**.
+
+## PACT plugins
+
+Load an existing `.pact` instrument or effect by passing its path as `pact_file` to `add_track`, `instrument`, `add_effect` or `replace_effect`. Existing compiled plugins continue to work, including bundles that carry their original source.
+
+To build a plugin, compile the DSP to WebAssembly with a toolchain that supports the [PACT ABI](pact/SPEC.md#3-binary-c-abi-v1-exports). Send `{"op":"pact_pack","wasm_file":"/work/gain.wasm","out":"/work/gain.pact"}` to `philoop-agent` with your own absolute paths. This validates and packages the module without opening a song. The [C gain example](pact/SPEC.md#7-building-and-packaging-a-plugin) covers the full workflow.
+
+A PACT plugin can ship its own faceplate. If it doesn’t, Philoop builds one from the plugin’s manifest. To bring just a few controls forward, ask the agent to show them together. For example, “Let me adjust cutoff and drive while the bass loops.” All layouts share the same controls and theme. Choose **Plugin UI** or **Back** to return to the usual layout and keep the sound you dialed in.
 
 ## Reference
 
@@ -38,7 +46,8 @@ Under **Agents** in the browser, click **New session** to choose a harness. Pick
 | Edit or listen through the CLI, MCP or Rust | Send `{"op":"describe"}` to `philoop-agent` or `philoop_agent::Desk::request` |
 | Inspect the audio graph | [Project JSON schema](audio/schema/project.schema.json) |
 | Compare straight and swung rhythms in 7/8 | [Studio example](audio/examples/studio.rs) · `cargo run -p philoop-engine --example studio --release --locked -- trial NEW_DIRECTORY` |
-| Build plugins and controls | [PACT](pact/SPEC.md) and [OAC](oac/SPEC.md) specifications |
+| Build a PACT plugin | [Compile and package a plugin](pact/SPEC.md#7-building-and-packaging-a-plugin) |
+| Design plugin controls | [Manifests, faceplates and focused controls](pact/SPEC.md#61-plugin-manifest) |
 | Contribute to Philoop | [Working on Philoop](AGENTS.md) and [build and test commands](.github/workflows/rust.yml) |
 
 ## License

@@ -1,12 +1,11 @@
-//! Format-agnostic self-describing audio plugin manifest (OAC v1).
-//! Used natively by PACT cores and bridged from VST3 / CLAP / AU plugins.
+//! Plugin metadata, parameter curves, telemetry and tools.
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
-/// Maximum audio channels per direction (in or out) across OAC manifests.
+/// Maximum audio channels per direction (in or out).
 pub const MAX_CHANNELS: u32 = 64;
-/// Maximum telemetry floats per readout call across OAC manifests.
+/// Maximum telemetry floats per readout call.
 pub const MAX_TELEMETRY_FLOATS: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -197,7 +196,7 @@ pub struct TelemetrySpec {
     pub len: u32,
 }
 
-/// An optional semantic action a plugin exposes directly to AI agents / MCP.
+/// A plugin action callable by a host through `pact_invoke_tool`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolSpec {
     pub name: String,

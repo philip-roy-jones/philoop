@@ -1,59 +1,10 @@
 use super::pages::{at, click, menu, settle, token};
 use super::*;
 use crate::windows::Win;
+use philoop_engine::pact::spec::{FaceplateSpec, PluginBundle};
 
-const SYNTH_SRC: &str = r#"
-plugin "Acid Sub" {
-    id: "org.pact.rehearsal.acid-sub",
-    kind: instrument,
-    voices: 4,
-    tail: 2400,
-}
-
-param cutoff: hz = 500.0 (40.0..18000.0, log, group: "Filter")
-param drive:  db = 2.0   (0.0..24.0, group: "Tone")
-
-telemetry peak: meter[2] ("Peak")
-
-voice {
-    let phase: f32 = 0.0;
-    let env: Adsr;
-    let filt: Svf;
-
-    fn render(note: Note) -> (f32, f32) {
-        let dt = note.hz * inv_sample_rate;
-        phase = wrap(phase + dt);
-        let osc = saw_blep(phase, dt);
-        let g = env.tick(note.gate, 2.0, 20.0, 0.85, 50.0);
-        let y = filt.lowpass(tanh(osc * db_to_lin(drive)), cutoff, 0.25) * g * note.velocity * 0.4;
-        (y, y)
-    }
-}
-
-fn process(l: f32, r: f32) -> (f32, f32) {
-    emit(peak, l, r);
-    (l, r)
-}
-
-tool "brighten" ("Boost cutoff and drive") {
-    cutoff = clamp(cutoff * 2.0, 40.0, 18000.0);
-    drive = clamp(drive + 6.0, 0.0, 24.0);
-}
-"#;
-
-const FX_SRC: &str = r#"
-plugin "Gain Drive" {
-    id: "org.pact.rehearsal.gain-drive",
-    kind: effect,
-}
-
-param boost: db = 6.0 (-12.0..24.0, group: "Drive")
-
-fn process(l: f32, r: f32) -> (f32, f32) {
-    let g = db_to_lin(boost);
-    (tanh(l * g), tanh(r * g))
-}
-"#;
+pub(super) const SYNTH: &[u8] = include_bytes!("../../../tests/fixtures/pact/acid-sub.pact");
+pub(super) const FX: &[u8] = include_bytes!("../../../tests/fixtures/pact/gain-drive.pact");
 
 #[path = "../../../tests/fixtures/readonly.rs"]
 mod readonly;
@@ -61,7 +12,7 @@ mod readonly;
 #[test]
 fn readonly_views_leave_no_unconfirmed_edits() {
     let mut d = super::untitled::launch();
-    let bundle = readonly::bundle(SYNTH_SRC, "tone/drive");
+    let bundle = readonly::bundle(serde_json::from_slice(SYNTH).unwrap(), "tone/drive");
     let file = d.dir.path().join("readonly.pact");
     std::fs::write(&file, serde_json::to_vec(&bundle).unwrap()).unwrap();
     let t = token(&d);
@@ -95,17 +46,9 @@ fn readonly_views_leave_no_unconfirmed_edits() {
     }
 }
 
-fn write_pact(dir: &std::path::Path, file_name: &str, src: &str, ui: Option<Value>) -> PathBuf {
-    let mut compiled = philoop_engine::pact::lang::compile(src).expect("compile PACT fixture");
-    if let Some(raw_ui) = ui {
-        let fp: philoop_engine::pact::spec::FaceplateSpec =
-            serde_json::from_value(raw_ui).expect("parse faceplate fixture");
-        fp.validate(&compiled.manifest).expect("validate faceplate");
-        fp.merge_control_skins(&mut compiled.bundle.theme);
-        compiled.bundle.ui = Some(fp);
-    }
+fn write_pact(dir: &std::path::Path, file_name: &str, bytes: &[u8]) -> PathBuf {
     let path = dir.join(file_name);
-    std::fs::write(&path, serde_json::to_vec(&compiled.bundle).unwrap()).unwrap();
+    std::fs::write(&path, bytes).unwrap();
     path
 }
 
@@ -133,11 +76,82 @@ fn rms(frames: &[[f32; 2]]) -> f32 {
 }
 
 #[test]
-fn pact_synth_and_effect_windows_render_oac_views_jit_surfaces_stock_ui_and_audio() {
+fn focused_xy_pad_edits_both_parameters_in_one_undo() {
+    let mut d = super::untitled::launch();
+    let file = write_pact(d.dir.path(), "acid-sub.pact", SYNTH);
+    let t = token(&d);
+    d.app
+        .edit(json!({"op":"add_track","kind":"instrument","id":"acid","pact_file":file}));
+    settle(&mut d, &t);
+    let t = token(&d);
+    d.app.edit(json!({"op":"plugin_view","track":"acid","view":{
+        "id":"tone","title":"Tone","body":{
+            "type":"xy_pad","x_param":"filter/cutoff","y_param":"tone/drive"
+        }
+    }}));
+    settle(&mut d, &t);
+    for _ in 0..4 {
+        d.frame(vec![]);
+    }
+    let before = score(&d).clone();
+    let t = token(&d);
+    drag(
+        &mut d,
+        "pact-acid-xy-filter/cutoff-tone/drive",
+        vec2(32., -32.),
+    );
+    settle(&mut d, &t);
+    let params = &score(&d)["instruments"]["acid"]["params"];
+    assert!(params["filter/cutoff"].as_f64().unwrap() > 500.);
+    assert!(params["tone/drive"].as_f64().unwrap() > 2.);
+    super::mixer::undo(&mut d);
+    assert_eq!(score(&d), &before);
+}
+
+#[test]
+fn generated_and_focused_knobs_apply_the_same_gesture_after_dismissal() {
+    let mut d = super::untitled::launch();
+    let file = write_pact(d.dir.path(), "acid-sub.pact", SYNTH);
+    let t = token(&d);
+    d.app
+        .edit(json!({"op":"add_track","kind":"instrument","id":"acid","pact_file":file}));
+    settle(&mut d, &t);
+    let original = score(&d).clone();
+    let t = token(&d);
+    d.app.edit(json!({"op":"plugin_view","track":"acid","view":{
+        "id":"filter","title":"Cutoff only","body":{"type":"knob","param":"filter/cutoff"}
+    }}));
+    settle(&mut d, &t);
+    let turn = |d: &mut Desktop| {
+        for _ in 0..4 {
+            d.frame(vec![]);
+        }
+        let t = token(d);
+        drag(d, "pact-acid-param-filter/cutoff", vec2(0., -32.));
+        settle(d, &t);
+        score(d)["instruments"]["acid"]["params"]["filter/cutoff"]
+            .as_f64()
+            .unwrap()
+    };
+    let focused = turn(&mut d);
+    assert!(focused > 500.);
+    super::mixer::undo(&mut d);
+    let t = token(&d);
+    click(&mut d, "pact-view-acid-back");
+    settle(&mut d, &t);
+    assert_eq!(score(&d), &original);
+    assert_eq!(turn(&mut d), focused);
+    assert!(score(&d)["instruments"]["acid"].get("view").is_none());
+    super::mixer::undo(&mut d);
+    assert_eq!(score(&d), &original);
+}
+
+#[test]
+fn pact_synth_and_effect_windows_render_focused_and_generated_views_and_audio() {
     let mut d = super::untitled::launch();
     let synth_ui = json!({
         "width": 520,
-        "header": {"title": "ACID SUB", "subtitle": "SUB-BASS SYNTH", "badge": "4-VOICE", "meter": "peak"},
+        "header": {"title": "ACID SUB", "subtitle": "SUB-BASS SYNTH", "badge": "6-VOICE", "meter": "peak"},
         "body": {
             "type": "column",
             "gap": 10,
@@ -157,8 +171,17 @@ fn pact_synth_and_effect_windows_render_oac_views_jit_surfaces_stock_ui_and_audi
             ]
         }
     });
-    let synth_pact = write_pact(d.dir.path(), "acid-sub.pact", SYNTH_SRC, Some(synth_ui));
-    let fx_pact = write_pact(d.dir.path(), "gain-drive.pact", FX_SRC, None);
+    let mut bundle: PluginBundle = serde_json::from_slice(SYNTH).unwrap();
+    let ui: FaceplateSpec = serde_json::from_value(synth_ui).unwrap();
+    ui.validate(&bundle.manifest).unwrap();
+    ui.merge_control_skins(&mut bundle.theme);
+    bundle.ui = Some(ui);
+    let synth_pact = write_pact(
+        d.dir.path(),
+        "acid-sub.pact",
+        &serde_json::to_vec(&bundle).unwrap(),
+    );
+    let fx_pact = write_pact(d.dir.path(), "gain-drive.pact", FX);
 
     d.app.editor.bottom.height = Some(525.);
     d.app.show_pane(crate::editor::Pane::Mixer);
@@ -288,11 +311,10 @@ fn pact_synth_and_effect_windows_render_oac_views_jit_surfaces_stock_ui_and_audi
         "view": {
             "id": "agent-punch",
             "title": "Bass Punch",
-            "root": {
-                "node": "layout",
-                "kind": "row",
+            "body": {
+                "type": "row",
                 "children": [
-                    {"node": "control", "kind": "knob", "param": "tone/drive"}
+                    {"type": "knob", "param": "tone/drive"}
                 ]
             }
         }
@@ -323,18 +345,18 @@ fn pact_synth_and_effect_windows_render_oac_views_jit_surfaces_stock_ui_and_audi
         "expected polished Agent View bar with title, AGENT VIEW badge, and Plugin UI dismiss button in {jit_texts:?}"
     );
 
-    let before_oac_drive = score(&d)["instruments"]["acid-sub"]["params"]["tone/drive"]
+    let before_focused_drive = score(&d)["instruments"]["acid-sub"]["params"]["tone/drive"]
         .as_f64()
         .unwrap();
     let t = token(&d);
     drag(&mut d, "pact-acid-sub-param-tone/drive", vec2(0., -40.));
     settle(&mut d, &t);
-    let after_oac_drive = score(&d)["instruments"]["acid-sub"]["params"]["tone/drive"]
+    let after_focused_drive = score(&d)["instruments"]["acid-sub"]["params"]["tone/drive"]
         .as_f64()
         .unwrap();
     assert!(
-        after_oac_drive > before_oac_drive + 1.0,
-        "expected Agent OAC knob drag to raise drive: {before_oac_drive} -> {after_oac_drive}"
+        after_focused_drive > before_focused_drive + 1.0,
+        "expected focused knob drag to raise drive: {before_focused_drive} -> {after_focused_drive}"
     );
 
     let t = token(&d);
@@ -395,13 +417,13 @@ fn pact_synth_and_effect_windows_render_oac_views_jit_surfaces_stock_ui_and_audi
     let fx_texts = texts(&mut d);
     assert!(
         fx_texts.iter().any(|s| s == "Drive") && fx_texts.iter().any(|s| s == "Boost"),
-        "expected headless Gain Drive Stock UI controls in floating FX window: {fx_texts:?}"
+        "expected generated Gain Drive controls in floating FX window: {fx_texts:?}"
     );
     assert!(
         !fx_texts
             .iter()
             .any(|s| s == "Stock UI" || s == "Save to Library…"),
-        "headless flush PACT effect should not display redundant Stock UI or wrapper clutter: {fx_texts:?}"
+        "generated controls should hide redundant headers and wrapper actions: {fx_texts:?}"
     );
     click(&mut d, "effect-gear-gain-drive");
     for _ in 0..3 {
@@ -429,7 +451,7 @@ fn pact_synth_and_effect_windows_render_oac_views_jit_surfaces_stock_ui_and_audi
         .unwrap();
     assert!(
         new_boost > old_boost + 1.0,
-        "expected Stock UI boost knob drag in Win::Effect to raise gain: {old_boost} -> {new_boost}"
+        "expected generated boost knob drag in Win::Effect to raise gain: {old_boost} -> {new_boost}"
     );
 
     d.app.close_window(Win::Effect("gain-drive".into()));
@@ -494,7 +516,7 @@ fn mixer_and_effect_mix_cancel_at_unwritten_unity() {
     d.app.show_pane(crate::editor::Pane::Mixer);
     d.frame(vec![]);
     d.frame(vec![]);
-    let path = write_pact(d.dir.path(), "gain-drive.pact", FX_SRC, None);
+    let path = write_pact(d.dir.path(), "gain-drive.pact", FX);
     let t = token(&d);
     d.files(Some(at(&d, "mixer-keys")), &[path], true);
     settle(&mut d, &t);
@@ -536,7 +558,7 @@ fn dropping_pact_effects_on_a_strip_fills_its_first_free_slot() {
     d.frame(vec![]);
     let original = score(&d).clone();
     let dry = super::mixer::hear(&mut d);
-    let path = write_pact(d.dir.path(), "gain-drive.pact", FX_SRC, None);
+    let path = write_pact(d.dir.path(), "gain-drive.pact", FX);
     let target = at(&d, "mixer-keys");
     let t = token(&d);
     d.files(Some(target), &[path], true);
@@ -580,8 +602,8 @@ fn browser_discovers_and_loads_pact_plugins_from_places_folder() {
     let mut d = super::untitled::launch();
     let library = d.dir.path().join("PactLibrary");
     std::fs::create_dir_all(&library).unwrap();
-    let _ = write_pact(&library, "acid-sub.pact", SYNTH_SRC, None);
-    let _ = write_pact(&library, "gain-drive.pact", FX_SRC, None);
+    write_pact(&library, "acid-sub.pact", SYNTH);
+    write_pact(&library, "gain-drive.pact", FX);
 
     d.app.editor.browser.folders.push(library);
     d.app.editor.browser.label = crate::editor::Label::Instruments;
@@ -641,8 +663,8 @@ fn wrong_category_pact_drops_on_mixer_are_refused_without_unconfirmed_edits() {
     for _ in 0..3 {
         d.frame(vec![]);
     }
-    let instrument = write_pact(d.dir.path(), "acid-sub.pact", SYNTH_SRC, None);
-    let effect = write_pact(d.dir.path(), "gain-drive.pact", FX_SRC, None);
+    let instrument = write_pact(d.dir.path(), "acid-sub.pact", SYNTH);
+    let effect = write_pact(d.dir.path(), "gain-drive.pact", FX);
     let original_score = score(&d).clone();
     let original_token = token(&d);
 
@@ -674,8 +696,8 @@ fn wrong_category_pact_drops_on_mixer_are_refused_without_unconfirmed_edits() {
 #[test]
 fn save_to_library_dialog_auto_populates_browser_preserves_baked_state_and_deletes_cleanly() {
     let mut d = super::untitled::launch();
-    let synth_pact = write_pact(d.dir.path(), "acid-sub.pact", SYNTH_SRC, None);
-    let fx_pact = write_pact(d.dir.path(), "gain-drive.pact", FX_SRC, None);
+    let synth_pact = write_pact(d.dir.path(), "acid-sub.pact", SYNTH);
+    let fx_pact = write_pact(d.dir.path(), "gain-drive.pact", FX);
 
     assert!(d.app.editor.browser.folders.is_empty());
 
@@ -857,46 +879,14 @@ fn save_to_library_dialog_auto_populates_browser_preserves_baked_state_and_delet
     );
 }
 
-const DOWNBEAT_SRC: &str = r#"
-plugin "Downbeat" { id: "org.pact.rehearsal.downbeat", kind: instrument, voices: 1 }
+const DOWNBEAT: &[u8] = include_bytes!("../../../tests/fixtures/pact/downbeat.pact");
+const LANTERN: &[u8] = include_bytes!("../../../tests/fixtures/pact/lantern.pact");
 
-voice {
-    fn render(note: Note) -> (f32, f32) {
-        let accent = if beat - bar_start < 0.5 { 0.4 } else { 0.1 };
-        let swell = 0.05 * sine(beat_phase(1.0));
-        (accent + swell, bar * 0.01 + tempo * 0.0001)
-    }
-}
-"#;
-
-const LANTERN_SRC: &str = r#"
-plugin "Lantern" { id: "org.pact.rehearsal.lantern", kind: instrument, voices: 1 }
-
-state {
-    let shade: f32 = 0.0;
-    let told: f32 = 0.0;
-}
-
-fn track_changed() {
-    told = told + 1.0;
-    shade = has_track_color * (0.1 + track_red * 0.4 + track_green * 0.2 + track_blue * 0.1);
-}
-
-voice {
-    fn render(note: Note) -> (f32, f32) {
-        (0.0, 0.0)
-    }
-}
-
-fn process(l: f32, r: f32) -> (f32, f32) {
-    (l + shade, r + told * 0.01)
-}
-"#;
-
-fn pact_song(source: &str, id: &str, beats: u64) -> Desktop {
+fn pact_song(bundle: &[u8], id: &str, beats: u64) -> Desktop {
     let mut d = super::untitled::launch();
+    let file = write_pact(d.dir.path(), &format!("{id}.pact"), bundle);
     for op in [
-        json!({"op":"add_track","kind":"instrument","id":id,"pact_source":source}),
+        json!({"op":"add_track","kind":"instrument","id":id,"pact_file":file}),
         json!({"op":"add_clip","track":id,"tick":0}),
         json!({"op":"notes","clip":format!("{id}.1"),"set":{
             "n1":{"tick":0,"duration":960 * beats,"pitch":60,"velocity":100}
@@ -923,7 +913,7 @@ fn plays_as_rendered(d: &mut Desktop, frames: usize) {
 
 #[test]
 fn a_pact_instrument_hears_the_meter_project_settings_set() {
-    let mut d = pact_song(DOWNBEAT_SRC, "downbeat", 12);
+    let mut d = pact_song(DOWNBEAT, "downbeat", 12);
     menu(&mut d, "OPTIONS", "project-settings");
     for _ in 0..3 {
         d.frame(vec![]);
@@ -939,7 +929,7 @@ fn a_pact_instrument_hears_the_meter_project_settings_set() {
 
 #[test]
 fn a_pact_instrument_hears_a_tempo_change_as_rendered() {
-    let mut d = pact_song(DOWNBEAT_SRC, "downbeat", 12);
+    let mut d = pact_song(DOWNBEAT, "downbeat", 12);
     let t = token(&d);
     d.app
         .edit(json!({"op":"arrange","edits":[{"path":["tempo"],"value":[[0, 100], [2, 140]]}]}));
@@ -949,7 +939,7 @@ fn a_pact_instrument_hears_a_tempo_change_as_rendered() {
 
 #[test]
 fn recolouring_or_renaming_a_playing_track_reaches_its_pact_instrument() {
-    let mut d = pact_song(LANTERN_SRC, "lantern", 64);
+    let mut d = pact_song(LANTERN, "lantern", 64);
     d.caught_up();
     d.space();
     d.wait(|s| s.playing());

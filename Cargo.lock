@@ -2308,23 +2308,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "oac-spec"
-version = "0.3.0"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "oac-ui"
-version = "0.3.0"
-dependencies = [
- "egui",
- "oac-spec",
- "serde_json",
-]
-
-[[package]]
 name = "objc"
 version = "0.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2728,23 +2711,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "pact-lang"
-version = "0.3.0"
-dependencies = [
- "libm",
- "pact-host",
- "pact-spec",
- "serde",
- "serde_json",
- "wasm-encoder",
-]
-
-[[package]]
 name = "pact-spec"
 version = "0.3.0"
 dependencies = [
  "base64",
- "oac-spec",
  "serde",
  "serde_json",
  "sha2",
@@ -2801,8 +2771,6 @@ dependencies = [
  "eframe",
  "egui-phosphor",
  "hound",
- "oac-spec",
- "oac-ui",
  "philoop-agent",
  "philoop-engine",
  "philoop-music",
@@ -2849,9 +2817,7 @@ dependencies = [
  "hound",
  "libc",
  "libloading",
- "oac-spec",
  "pact-host",
- "pact-lang",
  "pact-spec",
  "rtrb",
  "scopeguard",

@@ -1,15 +1,15 @@
 use crate::{arrangement::key, field, hash, song_file};
 use anyhow::{bail, ensure, Context, Result};
 use philoop_engine::{
-    oac,
     pact::{
-        self, lang,
-        spec::{FaceplateSpec, PluginBundle, PluginCategory, ThemeSpec, ViewSpec},
+        self,
+        spec::{FaceplateSpec, PluginBundle, PluginCategory, ThemeSpec},
     },
+    plugin_ui::{auto_view, manifest_from_plugin, FocusedView},
 };
 use serde_json::{json, Value};
 use std::{
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -19,24 +19,25 @@ fn attach_presentation(
     raw_theme: Option<&Value>,
 ) -> Result<()> {
     if let Some(raw) = raw_theme.filter(|v| !v.is_null()) {
-        let mut theme: ThemeSpec = serde_json::from_value(raw.clone())
-            .context("Invalid modular OAC ThemeSpec (pact_theme)")?;
-        if theme.id == "oac.default" {
+        let mut theme: ThemeSpec =
+            serde_json::from_value(raw.clone()).context("Invalid PACT theme (pact_theme)")?;
+        let defaults = ThemeSpec::default();
+        if theme.id == defaults.id {
             theme.id = format!("{}.theme", bundle.manifest.id);
         }
-        if theme.name == "OAC Neutral Dark" {
+        if theme.name == defaults.name {
             theme.name = bundle.manifest.name.clone();
         }
         theme
             .validate()
-            .map_err(|e| anyhow::anyhow!("Invalid modular OAC ThemeSpec (pact_theme): {e}"))?;
+            .map_err(|e| anyhow::anyhow!("Invalid PACT theme (pact_theme): {e}"))?;
         bundle.theme = theme;
     }
     if let Some(raw) = raw_ui.filter(|v| !v.is_null()) {
-        let fp: FaceplateSpec = serde_json::from_value(raw.clone())
-            .context("Invalid PACT monolithic faceplate (pact_ui)")?;
+        let fp: FaceplateSpec =
+            serde_json::from_value(raw.clone()).context("Invalid PACT faceplate (pact_ui)")?;
         fp.validate(&bundle.manifest)
-            .map_err(|e| anyhow::anyhow!("Invalid PACT monolithic faceplate: {e}"))?;
+            .map_err(|e| anyhow::anyhow!("Invalid PACT faceplate: {e}"))?;
         fp.merge_control_skins(&mut bundle.theme);
         bundle.ui = Some(fp);
     }
@@ -47,37 +48,65 @@ fn attach_presentation(
     Ok(())
 }
 
-/// Compile PACT DSP source with zero external toolchains.
-/// Accepts optional `pact_ui` (monolithic `FaceplateSpec`) and `pact_theme`
-/// (explicit modular OAC `ThemeSpec`) to embed inside the portable `.pact`
-/// bundle. Returns `{ok: true, manifest, theme, has_monolithic_ui, wasm_bytes,
-/// wasm_sha256, bundle}` on success or `{ok: false, diagnostics: [...]}` on
-/// compiler errors so agents can self-correct in one pass.
-pub fn compile_op(cmd: &Value) -> Result<Value> {
-    let source = field(cmd, "source")?;
-    match lang::compile(source) {
-        Ok(mut out) => {
-            attach_presentation(
-                &mut out.bundle,
-                cmd.get("pact_ui").or_else(|| cmd.get("ui")),
-                cmd.get("pact_theme").or_else(|| cmd.get("theme")),
-            )?;
-            let _ = pact::shared_engine()?.compile_bundle(&out.bundle)?;
-            Ok(json!({
-                "ok": true,
-                "manifest": out.manifest,
-                "theme": out.bundle.theme,
-                "has_monolithic_ui": out.bundle.ui.is_some(),
-                "wasm_bytes": out.wasm.len(),
-                "wasm_sha256": out.bundle.wasm_sha256,
-                "bundle": out.bundle,
-            }))
-        }
-        Err(diag) => Ok(json!({
-            "ok": false,
-            "diagnostics": diag.diagnostics,
-        })),
+pub(crate) const PACK_FIELDS: &[&str] = &["wasm_file", "out", "pact_ui", "pact_theme"];
+
+/// Package a precompiled core using its own ABI-validated manifest.
+pub fn pack_op(cmd: &Value) -> Result<Value> {
+    for k in cmd.as_object().into_iter().flat_map(|m| m.keys()) {
+        ensure!(
+            k == "op" || PACK_FIELDS.contains(&k.as_str()),
+            "Unexpected field {k} for pact_pack. It takes {}.",
+            PACK_FIELDS.join(", ")
+        );
     }
+    let path = Path::new(field(cmd, "wasm_file")?);
+    ensure!(path.is_absolute(), "Expected an absolute wasm_file path");
+    let out = cmd
+        .get("out")
+        .map(|_| field(cmd, "out").map(Path::new))
+        .transpose()?;
+    if let Some(dest) = out {
+        ensure!(
+            dest.is_absolute()
+                && dest
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("pact")),
+            "Expected an absolute .pact path for out"
+        );
+        philoop_engine::batch::project::editable(dest)?;
+    }
+
+    let mut wasm = Vec::new();
+    std::fs::File::open(path)
+        .with_context(|| format!("Could not open {}", path.display()))?
+        .take(pact::spec::abi::MAX_WASM_BYTES as u64 + 1)
+        .read_to_end(&mut wasm)?;
+    let core = pact::shared_engine()?.compile(&wasm)?;
+    let inst = core.instantiate(48_000.0, 128, None, None)?;
+    let mut bundle =
+        PluginBundle::from_wasm(inst.manifest().clone(), &wasm).map_err(anyhow::Error::msg)?;
+    attach_presentation(&mut bundle, cmd.get("pact_ui"), cmd.get("pact_theme"))?;
+
+    let bytes = serde_json::to_vec(&bundle)?;
+    ensure!(
+        bytes.len() <= pact::MAX_BUNDLE_BYTES,
+        "PACT bundle exceeds {} byte limit",
+        pact::MAX_BUNDLE_BYTES
+    );
+    if let Some(dest) = out {
+        crate::fresh(dest, &bytes)
+            .with_context(|| format!("Could not create a new bundle at {}", dest.display()))?;
+    }
+    Ok(json!({
+        "ok": true,
+        "path": out,
+        "manifest": bundle.manifest,
+        "theme": bundle.theme,
+        "has_monolithic_ui": bundle.ui.is_some(),
+        "wasm_bytes": wasm.len(),
+        "wasm_sha256": bundle.wasm_sha256,
+        "bundle": bundle,
+    }))
 }
 
 pub struct StagedBundle {
@@ -87,33 +116,16 @@ pub struct StagedBundle {
     pub pin: String,
 }
 
-/// Compile inline `source` or load/verify `file`, optionally attach a bespoke
-/// monolithic `pact_ui` faceplate and/or modular OAC `pact_theme`, serialize
-/// the `.pact` bundle, and choose a deduplicated `Plugins/<slug>.pact` path.
-#[allow(clippy::too_many_arguments)]
+/// Stage an imported bundle at a deduplicated `Plugins/<slug>.pact` path.
 pub fn stage_bundle(
     root: &Path,
     files: &Value,
     folders: &[&Path],
-    source: Option<&str>,
-    file: Option<&Path>,
+    file: &Path,
     pact_ui: Option<&Value>,
     pact_theme: Option<&Value>,
 ) -> Result<StagedBundle> {
-    ensure!(
-        source.is_some() ^ file.is_some(),
-        "Provide either pact_source or pact_file"
-    );
-    let mut bundle = if let Some(src) = source {
-        match lang::compile(src) {
-            Ok(out) => out.bundle,
-            Err(diag) => {
-                bail!("PACT compile failed:\n{diag}");
-            }
-        }
-    } else {
-        pact::load_bundle(file.unwrap())?
-    };
+    let mut bundle = pact::load_bundle(file)?;
     attach_presentation(&mut bundle, pact_ui, pact_theme)?;
 
     pact::shared_engine()?.compile_bundle(&bundle)?;
@@ -224,15 +236,13 @@ fn load_verified_bundle(root: &Path, view: &Value, spec: &Value) -> Result<Plugi
     pact::load_pinned(&full, expected)
 }
 
-/// Inspect any PACT instrument (by its track) or effect in the open song OR
-/// probe a local CLAP/VST3 plugin path, returning a unified OAC inspection
-/// document.
+/// Inspect a PACT instance in the song or probe a local CLAP/VST3 plugin.
 pub fn inspect_op(root: Option<&Path>, view: Option<&Value>, cmd: &Value) -> Result<Value> {
     if let Some(raw_path) = cmd.get("plugin_path").and_then(Value::as_str) {
         let index = cmd.get("index").and_then(Value::as_u64).unwrap_or(0) as u32;
         let desc = philoop_engine::plugin::catalog::inspect_isolated(Path::new(raw_path), index)?;
-        let manifest = oac::manifest_from_plugin(&desc);
-        let auto_view = oac::auto_view(&manifest);
+        let manifest = manifest_from_plugin(&desc);
+        let auto_view = auto_view(&manifest);
         return Ok(json!({
             "format": desc.format.as_str(),
             "redistributable": false,
@@ -249,26 +259,21 @@ pub fn inspect_op(root: Option<&Path>, view: Option<&Value>, cmd: &Value) -> Res
     let (collection, id, spec) = resolve_target(&view["score"], cmd)?;
     let bundle = load_verified_bundle(root, view, spec)?;
     let mut report = pact::inspect_bundle(&bundle, spec.get("state"), spec.get("params"))?;
-    let has_monolithic = bundle.ui.is_some();
-    let (ui_mode, active_view) = match spec.get("view") {
-        Some(obj @ Value::Object(_)) => ("agent_oac", obj.clone()),
-        _ => (
-            if has_monolithic {
-                "monolithic"
-            } else {
-                "stock"
-            },
-            Value::Null,
-        ),
+    let active_view = FocusedView::from_saved(spec, &bundle.manifest, &bundle.theme);
+    let ui_mode = if active_view.is_some() {
+        "focused"
+    } else if bundle.ui.is_some() {
+        "monolithic"
+    } else {
+        "stock"
     };
-    let auto = oac::auto_view(&bundle.manifest);
     report["collection"] = json!(collection);
     report["id"] = json!(id);
-    report["has_monolithic_ui"] = json!(has_monolithic);
+    report["has_monolithic_ui"] = json!(bundle.ui.is_some());
     report["ui_mode"] = json!(ui_mode);
-    report["active_view"] = active_view;
+    report["active_view"] = serde_json::to_value(active_view)?;
     report["stock_ui"] = json!(ui_mode == "stock");
-    report["auto_view"] = serde_json::to_value(&auto)?;
+    report["auto_view"] = serde_json::to_value(auto_view(&bundle.manifest))?;
     Ok(report)
 }
 
@@ -313,7 +318,7 @@ pub fn set_edits(root: &Path, view: &Value, cmd: &Value) -> Result<Vec<Value>> {
     ])
 }
 
-/// Run a semantic OAC/PACT tool and return `(tool_reply, updated_state, score_edits)`.
+/// Run a PACT tool and return `(tool_reply, updated_state, score_edits)`.
 pub fn tool_edits(root: &Path, view: &Value, cmd: &Value) -> Result<(Value, Value, Vec<Value>)> {
     let (collection, id, spec) = resolve_target(&view["score"], cmd)?;
     let bundle = load_verified_bundle(root, view, spec)?;
@@ -329,11 +334,7 @@ pub fn tool_edits(root: &Path, view: &Value, cmd: &Value) -> Result<(Value, Valu
     Ok((reply, next_state, edits))
 }
 
-/// Manage an agent OAC dynamic View on a PACT instrument (by its track) or
-/// effect:
-/// - `clear: true`: clear any agent OAC View and return to the plugin's UI
-///   (its monolithic faceplate if present, otherwise Philoop's Stock UI).
-/// - `view`: validate and pin an agent-composed OAC `ViewSpec` micro-surface.
+/// Pin or dismiss a focused view without changing the plugin bundle.
 pub fn view_edits(root: &Path, view: &Value, cmd: &Value) -> Result<Vec<Value>> {
     let (collection, id, spec) = resolve_target(&view["score"], cmd)?;
     let bundle = load_verified_bundle(root, view, spec)?;
@@ -344,14 +345,14 @@ pub fn view_edits(root: &Path, view: &Value, cmd: &Value) -> Result<Vec<Value>> 
         return Ok(vec![]);
     }
     if let Some(raw_view) = cmd.get("view") {
-        let parsed: ViewSpec =
-            serde_json::from_value(raw_view.clone()).context("Invalid OAC ViewSpec")?;
-        oac::validate_view(&bundle.manifest, &parsed)?;
+        let parsed = FocusedView::parse(raw_view.clone(), Some(&bundle.theme))
+            .context("Invalid focused view")?;
+        parsed.validate(&bundle.manifest)?;
         return Ok(vec![
             json!({"path": [collection, id, "view"], "value": parsed}),
         ]);
     }
-    bail!("Specify clear: true or view (OAC ViewSpec)")
+    bail!("Specify clear: true or view with id, title and body")
 }
 
 pub fn ensure_instrument(bundle: &PluginBundle) -> Result<()> {

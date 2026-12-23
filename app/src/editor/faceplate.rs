@@ -2,66 +2,34 @@ use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, ComboBox, CornerRadius, FontId, Frame, Id, Layout,
     Margin, Mesh, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Ui, Vec2,
 };
-use oac_spec::{Manifest, ParamKind, ParamSpec};
-use oac_ui::{parse_hex_color, ResolvedTheme, SurfaceAction};
 use philoop_engine::pact::spec::{
-    DisplayKind, FaceplateHeader, FaceplateNode, FaceplateSpec, KnobStyle,
+    CapStyle, ControlSkin, DisplayKind, FaceplateHeader, FaceplateNode, FaceplateSpec, KnobStyle,
+    Manifest, ParamKind, ParamSpec,
 };
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::f32::consts::TAU;
 
-struct Palette {
-    bg_top: Color32,
-    surface: Color32,
-    screen: Color32,
-    border: Color32,
-    accent: Color32,
-    accent_alt: Color32,
-    text: Color32,
-    muted: Color32,
-    radius: u8,
-    glow: bool,
-}
+mod theme;
+pub(super) use theme::{blend, ResolvedTheme};
+#[cfg(test)]
+mod tests;
 
-impl Palette {
-    fn from_theme(t: &ResolvedTheme) -> Self {
-        Self {
-            bg_top: t.background_top.unwrap_or(t.background),
-            surface: t.panel,
-            screen: t.screen,
-            border: t.border,
-            accent: t.accent,
-            accent_alt: t.accent_secondary,
-            text: t.text,
-            muted: t.muted,
-            radius: t
-                .spec
-                .default_control
-                .corner_radius
-                .round()
-                .clamp(0.0, 18.0) as u8,
-            glow: t.glow,
-        }
-    }
-
-    fn resolve_color(&self, hex: Option<&str>, fallback: Color32) -> Color32 {
-        hex.and_then(parse_hex_color).unwrap_or(fallback)
-    }
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum SurfaceAction {
+    SetParam {
+        key: String,
+        value: f64,
+        commit: bool,
+    },
+    InvokeTool {
+        tool: String,
+        args: Value,
+    },
 }
 
 fn alpha(c: Color32, a: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
-}
-
-fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
-    let t = t.clamp(0.0, 1.0);
-    let ch = |x: u8, y: u8| {
-        (x as f32 + (y as f32 - x as f32) * t)
-            .round()
-            .clamp(0.0, 255.0) as u8
-    };
-    Color32::from_rgb(ch(a.r(), b.r()), ch(a.g(), b.g()), ch(a.b(), b.b()))
 }
 
 fn push_quad(
@@ -113,10 +81,9 @@ pub(super) fn render_faceplate(
     probe_prefix: &str,
     mut probe: impl FnMut(&str, Pos2),
 ) -> Vec<SurfaceAction> {
-    let pal = Palette::from_theme(theme);
     let mut actions = Vec::new();
     let mut ctx = Ctx {
-        pal: &pal,
+        pal: theme,
         manifest,
         params,
         telemetry,
@@ -126,14 +93,12 @@ pub(super) fn render_faceplate(
         seq: 0,
     };
 
-    let avail_w = ui.available_width().max(260.0);
-    let desired_w = spec.width.map(|w| w.max(260.0)).unwrap_or(avail_w);
-    let inner_w = (avail_w.max(desired_w.min(avail_w)) - 28.0).max(240.0);
-
     Frame::NONE.inner_margin(Margin::same(14)).show(ui, |ui| {
-        ui.set_min_width(inner_w);
+        if let Some(width) = spec.width {
+            ui.set_width((width - 28.0).max(1.0));
+        }
         ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
+            ui.spacing_mut().item_spacing = Vec2::splat(theme.spacing);
             if let Some(header) = &spec.header {
                 ctx.header(ui, header);
             }
@@ -145,7 +110,7 @@ pub(super) fn render_faceplate(
 }
 
 struct Ctx<'a, F: FnMut(&str, Pos2)> {
-    pal: &'a Palette,
+    pal: &'a ResolvedTheme,
     manifest: &'a Manifest,
     params: &'a BTreeMap<String, f64>,
     telemetry: &'a BTreeMap<String, Vec<f32>>,
@@ -210,7 +175,7 @@ impl<F: FnMut(&str, Pos2)> Ctx<'_, F> {
                                     RichText::new(badge)
                                         .size(9.5)
                                         .strong()
-                                        .color(self.pal.accent_alt),
+                                        .color(self.pal.accent_secondary),
                                 );
                             });
                     }
@@ -250,13 +215,30 @@ impl<F: FnMut(&str, Pos2)> Ctx<'_, F> {
                 });
             }
             FaceplateNode::Column { gap, children } => {
+                let compact = ui.layout().is_horizontal()
+                    && children.iter().all(|c| {
+                        matches!(
+                            c,
+                            FaceplateNode::Knob { .. }
+                                | FaceplateNode::Fader { .. }
+                                | FaceplateNode::Toggle { .. }
+                                | FaceplateNode::Select { .. }
+                                | FaceplateNode::Button { .. }
+                                | FaceplateNode::Text { .. }
+                                | FaceplateNode::Spacer { .. }
+                        )
+                    });
                 ui.vertical(|ui| {
+                    if compact {
+                        ui.set_max_width(168.0 * self.pal.font_scale);
+                    }
                     ui.spacing_mut().item_spacing = vec2(*gap, *gap);
                     for c in children {
                         self.node(ui, c);
                     }
                 });
             }
+            FaceplateNode::Tabs { children } => self.tabs(ui, children),
             FaceplateNode::Grid {
                 columns,
                 gap,
@@ -281,9 +263,15 @@ impl<F: FnMut(&str, Pos2)> Ctx<'_, F> {
                 fill,
                 children,
             } => {
-                let fill_col = self.pal.resolve_color(fill.as_deref(), self.pal.surface);
+                let fill_col = self.pal.resolve_color(fill.as_deref(), self.pal.panel);
                 let accent_col = self.pal.resolve_color(accent.as_deref(), self.pal.accent);
-                let radius = self.pal.radius.min(6);
+                let radius = self
+                    .pal
+                    .spec
+                    .default_control
+                    .corner_radius
+                    .round()
+                    .clamp(0.0, 6.0) as u8;
                 let resp = Frame::NONE
                     .fill(fill_col)
                     .stroke(Stroke::new(1.0_f32, self.pal.border))
@@ -296,7 +284,7 @@ impl<F: FnMut(&str, Pos2)> Ctx<'_, F> {
                     })
                     .show(ui, |ui| {
                         ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                            ui.spacing_mut().item_spacing = Vec2::splat(self.pal.spacing);
                             if let Some(t) = title.as_deref().filter(|s| !s.is_empty()) {
                                 ui.label(
                                     RichText::new(t).size(10.5).strong().color(self.pal.muted),
@@ -336,6 +324,7 @@ impl<F: FnMut(&str, Pos2)> Ctx<'_, F> {
                 label,
                 radius,
                 style,
+                skin,
                 color,
                 ticks,
                 bipolar,
@@ -347,6 +336,7 @@ impl<F: FnMut(&str, Pos2)> Ctx<'_, F> {
                         label.as_deref(),
                         *radius,
                         *style,
+                        skin.as_deref(),
                         color.as_deref(),
                         *ticks,
                         *bipolar,
@@ -357,19 +347,34 @@ impl<F: FnMut(&str, Pos2)> Ctx<'_, F> {
                 param,
                 label,
                 height,
+                skin,
                 color,
             } => {
                 if let Some(spec) = self.manifest.param_by_key(param) {
-                    self.fader(ui, spec, label.as_deref(), *height, color.as_deref());
+                    self.fader(
+                        ui,
+                        spec,
+                        label.as_deref(),
+                        *height,
+                        skin.as_deref(),
+                        color.as_deref(),
+                    );
                 }
             }
             FaceplateNode::Toggle {
                 param,
                 label,
+                skin,
                 color,
             } => {
                 if let Some(spec) = self.manifest.param_by_key(param) {
-                    self.toggle(ui, spec, label.as_deref(), color.as_deref());
+                    self.toggle(
+                        ui,
+                        spec,
+                        label.as_deref(),
+                        skin.as_deref(),
+                        color.as_deref(),
+                    );
                 }
             }
             FaceplateNode::Select { param, label } => {
@@ -382,21 +387,38 @@ impl<F: FnMut(&str, Pos2)> Ctx<'_, F> {
                 y_param,
                 label,
                 size,
+                skin,
                 color,
             } => {
                 if let (Some(xs), Some(ys)) = (
                     self.manifest.param_by_key(x_param),
                     self.manifest.param_by_key(y_param),
                 ) {
-                    self.xy_pad(ui, xs, ys, label.as_deref(), *size, color.as_deref());
+                    self.xy_pad(
+                        ui,
+                        xs,
+                        ys,
+                        label.as_deref(),
+                        *size,
+                        skin.as_deref(),
+                        color.as_deref(),
+                    );
                 }
             }
             FaceplateNode::Button {
                 tool,
                 args,
                 label,
+                skin,
                 color,
-            } => self.button(ui, tool, args.as_ref(), label.as_deref(), color.as_deref()),
+            } => self.button(
+                ui,
+                tool,
+                args.as_ref(),
+                label.as_deref(),
+                skin.as_deref(),
+                color.as_deref(),
+            ),
             FaceplateNode::Text {
                 text,
                 size,
@@ -404,7 +426,9 @@ impl<F: FnMut(&str, Pos2)> Ctx<'_, F> {
                 color,
             } => {
                 let c = self.pal.resolve_color(color.as_deref(), self.pal.text);
-                let mut rt = RichText::new(text).size(size.clamp(9.0, 28.0)).color(c);
+                let mut rt = RichText::new(text)
+                    .size(size.clamp(9.0, 28.0) * self.pal.font_scale)
+                    .color(c);
                 if *bold {
                     rt = rt.strong();
                 }
@@ -425,6 +449,59 @@ impl<F: FnMut(&str, Pos2)> Ctx<'_, F> {
         }
     }
 
+    fn tabs(&mut self, ui: &mut Ui, children: &[FaceplateNode]) {
+        if children.is_empty() {
+            return;
+        }
+        let id = ui
+            .id()
+            .with(("pact-tabs", self.probe_prefix, self.next_salt()));
+        let mut active = ui
+            .data(|d| d.get_temp::<usize>(id))
+            .unwrap_or(0)
+            .min(children.len() - 1);
+        ui.vertical(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                for (i, tab) in children.iter().enumerate() {
+                    let title = match tab {
+                        FaceplateNode::Section { title: Some(t), .. } if !t.is_empty() => t.clone(),
+                        _ => format!("Tab {}", i + 1),
+                    };
+                    let selected = i == active;
+                    let label =
+                        RichText::new(title)
+                            .size(11.5 * self.pal.font_scale)
+                            .color(if selected {
+                                self.pal.text
+                            } else {
+                                self.pal.muted
+                            });
+                    let button = egui::Button::new(label)
+                        .fill(if selected {
+                            blend(self.pal.panel, self.pal.accent, 0.25)
+                        } else {
+                            self.pal.panel
+                        })
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if selected {
+                                self.pal.accent
+                            } else {
+                                self.pal.border
+                            },
+                        ));
+                    let response = ui.add(button);
+                    self.record_probe(&format!("tab-{i}"), response.rect.center());
+                    if response.clicked() {
+                        active = i;
+                    }
+                }
+            });
+            ui.push_id(active, |ui| self.node(ui, &children[active]));
+        });
+        ui.data_mut(|d| d.insert_temp(id, active));
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn display(
         &mut self,
@@ -437,10 +514,16 @@ impl<F: FnMut(&str, Pos2)> Ctx<'_, F> {
         color: Option<&str>,
     ) {
         let accent = self.pal.resolve_color(color, self.pal.accent);
+        let data = telemetry_key
+            .and_then(|k| self.telemetry.get(k))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let h = height.clamp(36.0, 240.0);
+        let voices = self.manifest.voices.clamp(1, 16) as usize;
         let w = match kind {
-            DisplayKind::Meter => 52.0,
+            DisplayKind::Meter => (data.len().min(8) as f32 * 12.0 + 16.0).max(52.0),
             DisplayKind::Led => 44.0,
+            DisplayKind::VoiceLeds => (voices as f32 * 12.0 + 16.0).max(72.0),
             _ => ui.available_width().clamp(150.0, 260.0),
         };
         let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
@@ -450,7 +533,7 @@ impl<F: FnMut(&str, Pos2)> Ctx<'_, F> {
             p,
             rect,
             self.pal.screen,
-            mix(self.pal.screen, self.pal.surface, 0.25),
+            blend(self.pal.screen, self.pal.panel, 0.25),
             5,
         );
         p.rect_stroke(
@@ -492,8 +575,14 @@ impl<F: FnMut(&str, Pos2)> Ctx<'_, F> {
         );
 
         match kind {
-            DisplayKind::Envelope => {
+            DisplayKind::Envelope | DisplayKind::Adsr => {
                 let (a, d, s, r) = match param_keys.len() {
+                    _ if kind == DisplayKind::Adsr => (
+                        norm_at(0, 0.15),
+                        norm_at(1, 0.25),
+                        norm_at(2, 0.7),
+                        norm_at(3, 0.3),
+                    ),
                     0 => (0.08, 0.45, 0.5, 0.25),
                     1 => (0.04, norm_at(0, 0.5), 0.12, 0.2),
                     2 => (0.04, norm_at(0, 0.5), 0.08, norm_at(1, 0.25)),
@@ -579,11 +668,7 @@ impl<F: FnMut(&str, Pos2)> Ctx<'_, F> {
                 paint_glow_curve(p, &pts, plot.bottom(), accent, self.pal.glow);
             }
             DisplayKind::Meter => {
-                let data = telemetry_key
-                    .and_then(|k| self.telemetry.get(k))
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                let ch = data.len().clamp(2, 4);
+                let ch = data.len().clamp(2, 8);
                 let bw = (plot.width() / ch as f32 - 3.0).max(5.0);
                 for c in 0..ch {
                     let v = data.get(c).copied().unwrap_or(0.0).abs().clamp(0.0, 1.0);
@@ -594,15 +679,15 @@ impl<F: FnMut(&str, Pos2)> Ctx<'_, F> {
                         pos2(x + bw, plot.bottom()),
                     );
                     if bh > 0.5 {
-                        p.rect_filled(bar, CornerRadius::same(2), accent);
+                        p.rect_filled(
+                            bar,
+                            CornerRadius::same(2),
+                            self.pal.resolve_color(color, self.pal.meter_color(v)),
+                        );
                     }
                 }
             }
-            DisplayKind::Scope => {
-                let data = telemetry_key
-                    .and_then(|k| self.telemetry.get(k))
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
+            DisplayKind::Scope | DisplayKind::ResponseCurve => {
                 if data.len() >= 2 {
                     let pts: Vec<Pos2> = data
                         .iter()
@@ -633,11 +718,7 @@ impl<F: FnMut(&str, Pos2)> Ctx<'_, F> {
                 }
             }
             DisplayKind::Spectrum => {
-                let data = telemetry_key
-                    .and_then(|k| self.telemetry.get(k))
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                let n = data.len().clamp(8, 32);
+                let n = data.len().clamp(8, 64);
                 let bw = (plot.width() / n as f32).max(2.0);
                 for i in 0..n {
                     let v = data.get(i).copied().unwrap_or(0.0).abs().clamp(0.0, 1.0);
@@ -655,10 +736,19 @@ impl<F: FnMut(&str, Pos2)> Ctx<'_, F> {
                     }
                 }
             }
+            DisplayKind::VoiceLeds => {
+                let active = data.first().copied().unwrap_or(0.0).round() as usize;
+                let lit = self.pal.resolve_color(color, self.pal.accent_secondary);
+                let pitch = plot.width() / voices as f32;
+                for i in 0..voices {
+                    let center = pos2(plot.left() + (i as f32 + 0.5) * pitch, plot.center().y);
+                    p.circle_filled(center, 3.5, if i < active { lit } else { self.pal.border });
+                }
+            }
             DisplayKind::Led => {
-                let v = telemetry_key
-                    .and_then(|k| self.telemetry.get(k))
-                    .and_then(|d| d.first().copied())
+                let v = data
+                    .first()
+                    .copied()
                     .unwrap_or_else(|| norm_at(0, 0.0))
                     .abs()
                     .clamp(0.0, 1.0);
@@ -666,7 +756,7 @@ impl<F: FnMut(&str, Pos2)> Ctx<'_, F> {
                 if self.pal.glow && v > 0.05 {
                     p.circle_filled(c, 11.0, alpha(accent, (v * 90.0) as u8));
                 }
-                p.circle_filled(c, 5.5, mix(self.pal.border, accent, v));
+                p.circle_filled(c, 5.5, blend(self.pal.border, accent, v));
             }
         }
 
@@ -689,14 +779,28 @@ impl<F: FnMut(&str, Pos2)> Ctx<'_, F> {
         label: Option<&str>,
         radius: f32,
         style: KnobStyle,
+        skin_slot: Option<&str>,
         color: Option<&str>,
         ticks: bool,
         bipolar: bool,
     ) {
+        let theme = self.pal;
+        let skin = theme.spec.skin_for_control(skin_slot, Some(&spec.key));
+        let style = if skin_slot.is_some() || style == KnobStyle::Beveled {
+            match skin.cap {
+                CapStyle::Flat => KnobStyle::Flat,
+                CapStyle::Beveled => KnobStyle::Beveled,
+                CapStyle::RingOnly => KnobStyle::NeonRing,
+                CapStyle::Hardware => KnobStyle::Hardware,
+            }
+        } else {
+            style
+        };
+        let ticks = ticks || skin.tick_marks;
         let r = radius.clamp(14.0, 42.0);
         let dia = r * 2.0 + if ticks { 10.0 } else { 4.0 };
         let cell_w = (dia + 18.0).max(68.0);
-        let accent = self.pal.resolve_color(color, self.pal.accent);
+        let accent = theme.control_accent(skin, color);
         let title = label.unwrap_or(&spec.name);
         let saved = self.param_val(spec);
 
@@ -711,7 +815,7 @@ impl<F: FnMut(&str, Pos2)> Ctx<'_, F> {
                 self.record_probe(&format!("param-{}", spec.key), rect.center());
 
                 let norm = spec.normalize(val) as f32;
-                paint_monolithic_knob(
+                paint_knob(
                     ui.painter(),
                     rect.center(),
                     r,
@@ -719,6 +823,7 @@ impl<F: FnMut(&str, Pos2)> Ctx<'_, F> {
                     resp.hovered() || resp.dragged(),
                     accent,
                     self.pal,
+                    skin,
                     style,
                     ticks,
                     bipolar,
@@ -756,14 +861,17 @@ impl<F: FnMut(&str, Pos2)> Ctx<'_, F> {
         spec: &ParamSpec,
         label: Option<&str>,
         height: f32,
+        skin_slot: Option<&str>,
         color: Option<&str>,
     ) {
-        let accent = self.pal.resolve_color(color, self.pal.accent);
+        let skin = self.pal.spec.skin_for_control(skin_slot, Some(&spec.key));
+        let accent = self.pal.control_accent(skin, color);
+        let radius = CornerRadius::same(skin.corner_radius.round() as u8);
         let h = height.clamp(56.0, 180.0);
         let title = label.unwrap_or(&spec.name);
         let saved = self.param_val(spec);
         ui.vertical(|ui| {
-            ui.set_min_width(60.0);
+            ui.set_width(64.0);
             ui.with_layout(Layout::top_down(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.y = 3.0;
                 let (rect, resp) = ui.allocate_exact_size(vec2(26.0, h), Sense::click_and_drag());
@@ -774,10 +882,10 @@ impl<F: FnMut(&str, Pos2)> Ctx<'_, F> {
                 let norm = spec.normalize(val) as f32;
                 let p = ui.painter();
                 let groove = Rect::from_center_size(rect.center(), vec2(6.0, rect.height() - 10.0));
-                p.rect_filled(groove, CornerRadius::same(3), self.pal.screen);
+                p.rect_filled(groove, radius, self.pal.screen);
                 p.rect_stroke(
                     groove,
-                    CornerRadius::same(3),
+                    radius,
                     Stroke::new(1.0_f32, self.pal.border),
                     StrokeKind::Inside,
                 );
@@ -791,14 +899,10 @@ impl<F: FnMut(&str, Pos2)> Ctx<'_, F> {
                 let thumb_y = fill_top.clamp(groove.top() + 6.0, groove.bottom() - 6.0);
                 let thumb =
                     Rect::from_center_size(pos2(rect.center().x, thumb_y), vec2(22.0, 11.0));
-                p.rect_filled(
-                    thumb,
-                    CornerRadius::same(3),
-                    mix(self.pal.surface, self.pal.text, 0.25),
-                );
+                p.rect_filled(thumb, radius, blend(self.pal.panel, self.pal.text, 0.25));
                 p.rect_stroke(
                     thumb,
-                    CornerRadius::same(3),
+                    radius,
                     Stroke::new(
                         1.0_f32,
                         if resp.hovered() || resp.dragged() {
@@ -836,17 +940,26 @@ impl<F: FnMut(&str, Pos2)> Ctx<'_, F> {
         });
     }
 
-    fn toggle(&mut self, ui: &mut Ui, spec: &ParamSpec, label: Option<&str>, color: Option<&str>) {
-        let accent = self.pal.resolve_color(color, self.pal.accent);
+    fn toggle(
+        &mut self,
+        ui: &mut Ui,
+        spec: &ParamSpec,
+        label: Option<&str>,
+        skin_slot: Option<&str>,
+        color: Option<&str>,
+    ) {
+        let skin = self.pal.spec.skin_for_control(skin_slot, Some(&spec.key));
+        let accent = self.pal.control_accent(skin, color);
         let title = label.unwrap_or(&spec.name);
         let saved = self.param_val(spec);
         let on = spec.normalize(saved) >= 0.5;
         let fill = if on {
-            mix(self.pal.surface, accent, 0.26)
+            blend(self.pal.panel, accent, 0.26)
         } else {
             self.pal.screen
         };
-        let resp = ui.add(
+        let resp = ui.add_enabled(
+            !spec.readonly,
             egui::Button::new(
                 RichText::new(format!("{}  {title}", if on { "●" } else { "○" }))
                     .size(11.0)
@@ -858,7 +971,7 @@ impl<F: FnMut(&str, Pos2)> Ctx<'_, F> {
                 1.0_f32,
                 if on { accent } else { self.pal.border },
             ))
-            .corner_radius(CornerRadius::same(4)),
+            .corner_radius(CornerRadius::same(skin.corner_radius.round() as u8)),
         );
         self.record_probe(&format!("param-{}", spec.key), resp.rect.center());
         if resp.clicked() && !spec.readonly {
@@ -873,44 +986,57 @@ impl<F: FnMut(&str, Pos2)> Ctx<'_, F> {
     fn select(&mut self, ui: &mut Ui, spec: &ParamSpec, label: Option<&str>) {
         let title = label.unwrap_or(&spec.name);
         let saved = self.param_val(spec);
-        let idx = (saved.round() as isize).max(0) as usize;
+        let first = if spec.kind == ParamKind::Enum {
+            0.0
+        } else {
+            spec.min
+        };
+        let idx = (saved - first).round() as usize;
         let count = if !spec.labels.is_empty() {
             spec.labels.len()
         } else {
-            ((spec.max - spec.min).round().max(1.0) as usize) + 1
+            ((spec.max - spec.min).round() as usize).saturating_add(1)
         };
         let mut picked = None;
         ui.vertical(|ui| {
+            if spec.readonly {
+                ui.disable();
+            }
             ui.label(RichText::new(title).size(10.0).color(self.pal.muted));
             let resp = ComboBox::from_id_salt(("pact-fp-select", &spec.key, self.probe_prefix))
                 .selected_text(spec.format_default(saved))
                 .show_ui(ui, |ui| {
-                    for i in 0..count {
-                        let text =
-                            spec.labels.get(i).cloned().unwrap_or_else(|| {
-                                format!("{}", spec.min.round() as i64 + i as i64)
-                            });
-                        if ui.selectable_label(i == idx, text).clicked() && i != idx {
-                            picked = Some(i as f64);
+                    let mut choices = |ui: &mut Ui, range: std::ops::Range<usize>| {
+                        for i in range {
+                            let text = spec
+                                .labels
+                                .get(i)
+                                .cloned()
+                                .unwrap_or_else(|| format!("{}", (first + i as f64).round()));
+                            if ui.selectable_label(i == idx, text).clicked() && i != idx {
+                                picked = Some(first + i as f64);
+                            }
                         }
+                    };
+                    if count > 32 {
+                        let row_height = ui.spacing().interact_size.y;
+                        egui::ScrollArea::vertical().show_rows(ui, row_height, count, choices);
+                    } else {
+                        choices(ui, 0..count);
                     }
                 });
             self.record_probe(&format!("param-{}", spec.key), resp.response.rect.center());
         });
         if let Some(v) = picked.filter(|_| !spec.readonly) {
-            let plain = if spec.kind == ParamKind::Enum {
-                v.clamp(spec.min, spec.max)
-            } else {
-                (spec.min + v).clamp(spec.min, spec.max)
-            };
             self.actions.push(SurfaceAction::SetParam {
                 key: spec.key.clone(),
-                value: plain,
+                value: v.clamp(spec.min, spec.max),
                 commit: true,
             });
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn xy_pad(
         &mut self,
         ui: &mut Ui,
@@ -918,11 +1044,18 @@ impl<F: FnMut(&str, Pos2)> Ctx<'_, F> {
         ys: &ParamSpec,
         label: Option<&str>,
         size: f32,
+        skin_slot: Option<&str>,
         color: Option<&str>,
     ) {
-        let accent = self.pal.resolve_color(color, self.pal.accent);
+        let skin = self.pal.spec.skin_for_control(skin_slot, Some(&xs.key));
+        let accent = self.pal.control_accent(skin, color);
+        let radius = CornerRadius::same(skin.corner_radius.round() as u8);
         let side = size.clamp(72.0, 220.0);
+        let readonly = xs.readonly || ys.readonly;
         ui.vertical(|ui| {
+            if readonly {
+                ui.disable();
+            }
             if let Some(t) = label {
                 ui.label(RichText::new(t).size(10.0).color(self.pal.muted));
             }
@@ -930,20 +1063,19 @@ impl<F: FnMut(&str, Pos2)> Ctx<'_, F> {
             self.record_probe(&format!("xy-{}-{}", xs.key, ys.key), rect.center());
             let mut nx = xs.normalize(self.param_val(xs)) as f32;
             let mut ny = ys.normalize(self.param_val(ys)) as f32;
-            let mut changed = false;
-            if (resp.dragged() || resp.clicked()) && !xs.readonly && !ys.readonly {
-                if let Some(pos) = resp.interact_pointer_pos() {
-                    nx = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
-                    ny = (1.0 - (pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
-                    changed = true;
-                }
-            }
             let commit = resp.drag_stopped() || resp.clicked();
+            let pointer = resp
+                .interact_pointer_pos()
+                .filter(|_| !readonly && (resp.dragged() || commit));
+            if let Some(pos) = pointer {
+                nx = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+                ny = ((rect.bottom() - pos.y) / rect.height()).clamp(0.0, 1.0);
+            }
             let p = ui.painter();
-            p.rect_filled(rect, CornerRadius::same(5), self.pal.screen);
+            p.rect_filled(rect, radius, self.pal.screen);
             p.rect_stroke(
                 rect,
-                CornerRadius::same(5),
+                radius,
                 Stroke::new(1.0_f32, self.pal.border),
                 StrokeKind::Inside,
             );
@@ -964,7 +1096,7 @@ impl<F: FnMut(&str, Pos2)> Ctx<'_, F> {
             }
             p.circle_filled(dot, 5.0, accent);
             p.circle_stroke(dot, 5.0, Stroke::new(1.2_f32, self.pal.text));
-            if changed || commit {
+            if pointer.is_some() {
                 self.actions.push(SurfaceAction::SetParam {
                     key: xs.key.clone(),
                     value: xs.denormalize(f64::from(nx)),
@@ -985,9 +1117,11 @@ impl<F: FnMut(&str, Pos2)> Ctx<'_, F> {
         tool: &str,
         args: Option<&serde_json::Value>,
         label: Option<&str>,
+        skin_slot: Option<&str>,
         color: Option<&str>,
     ) {
-        let accent = self.pal.resolve_color(color, self.pal.accent);
+        let skin = self.pal.spec.skin_for_control(skin_slot, None);
+        let accent = self.pal.control_accent(skin, color);
         let caption = label.unwrap_or(tool);
         let tip = self
             .manifest
@@ -1005,7 +1139,7 @@ impl<F: FnMut(&str, Pos2)> Ctx<'_, F> {
             )
             .fill(alpha(accent, 55))
             .stroke(Stroke::new(1.0_f32, accent))
-            .corner_radius(CornerRadius::same(4))
+            .corner_radius(CornerRadius::same(skin.corner_radius.round() as u8))
             .min_size(vec2(64.0, 26.0)),
         );
         if !tip.is_empty() {
@@ -1021,7 +1155,7 @@ impl<F: FnMut(&str, Pos2)> Ctx<'_, F> {
     }
 }
 
-fn paint_horizontal_meter(p: &egui::Painter, rect: Rect, data: &[f32], pal: &Palette) {
+fn paint_horizontal_meter(p: &egui::Painter, rect: Rect, data: &[f32], pal: &ResolvedTheme) {
     p.rect_filled(rect, CornerRadius::same(3), pal.screen);
     p.rect_stroke(
         rect,
@@ -1037,13 +1171,7 @@ fn paint_horizontal_meter(p: &egui::Painter, rect: Rect, data: &[f32], pal: &Pal
         let y = inner.top() + ch as f32 * (rh + 1.0);
         let bw = inner.width() * v;
         if bw > 0.5 {
-            let color = if v > 0.9 {
-                Color32::from_rgb(0xff, 0x3b, 0x3b)
-            } else if v > 0.65 {
-                pal.accent_alt
-            } else {
-                pal.accent
-            };
+            let color = pal.meter_color(v);
             p.rect_filled(
                 Rect::from_min_size(pos2(inner.left(), y), vec2(bw, rh)),
                 CornerRadius::same(1),
@@ -1082,19 +1210,20 @@ fn paint_glow_curve(p: &egui::Painter, pts: &[Pos2], baseline_y: f32, accent: Co
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_monolithic_knob(
+fn paint_knob(
     p: &egui::Painter,
     center: Pos2,
     radius: f32,
     norm: f32,
     hot: bool,
     accent: Color32,
-    pal: &Palette,
+    pal: &ResolvedTheme,
+    skin: &ControlSkin,
     style: KnobStyle,
     ticks: bool,
     bipolar: bool,
 ) {
-    let sweep = 270.0_f32.to_radians();
+    let sweep = skin.sweep_degrees.to_radians();
     let start = -std::f32::consts::FRAC_PI_2 - sweep * 0.5;
     let cur = start + sweep * norm.clamp(0.0, 1.0);
 
@@ -1117,14 +1246,15 @@ fn paint_monolithic_knob(
         }
     }
 
-    let arc_r = radius - 1.5;
+    let arc_width = skin.arc_width.min(radius * 0.5);
+    let arc_r = radius - arc_width * 0.5;
     paint_arc(
         p,
         center,
         arc_r,
         start,
         start + sweep,
-        Stroke::new(3.0_f32, alpha(pal.border, 190)),
+        Stroke::new(arc_width, alpha(pal.border, 190)),
     );
     let (a0, a1) = if bipolar {
         let mid = start + sweep * 0.5;
@@ -1144,13 +1274,13 @@ fn paint_monolithic_knob(
                 arc_r,
                 a0,
                 a1,
-                Stroke::new(6.5_f32, alpha(accent, 48)),
+                Stroke::new(arc_width + 3.5, alpha(accent, 48)),
             );
         }
-        paint_arc(p, center, arc_r, a0, a1, Stroke::new(3.0_f32, accent));
+        paint_arc(p, center, arc_r, a0, a1, Stroke::new(arc_width, accent));
     }
 
-    let cap_r = (radius - 5.5).max(5.0);
+    let cap_r = (radius - arc_width - 2.5).max(5.0);
     match style {
         KnobStyle::NeonRing => {
             p.circle_filled(center, cap_r, pal.screen);
@@ -1162,13 +1292,17 @@ fn paint_monolithic_knob(
         }
         KnobStyle::Hardware => {
             p.circle_filled(center + vec2(0.0, 1.5), cap_r, alpha(Color32::BLACK, 110));
-            p.circle_filled(center, cap_r, mix(pal.bg_top, pal.surface, 0.5));
+            p.circle_filled(
+                center,
+                cap_r,
+                blend(pal.background_top.unwrap_or(pal.background), pal.panel, 0.5),
+            );
             p.circle_stroke(
                 center,
                 cap_r,
                 Stroke::new(1.5_f32, if hot { accent } else { pal.border }),
             );
-            p.circle_filled(center, (cap_r * 0.72).max(3.0), pal.surface);
+            p.circle_filled(center, (cap_r * 0.72).max(3.0), pal.panel);
             p.circle_stroke(
                 center,
                 (cap_r * 0.72).max(3.0),
@@ -1182,18 +1316,18 @@ fn paint_monolithic_knob(
             p.circle_filled(
                 center,
                 (cap_r * 0.65).max(3.0),
-                mix(pal.surface, pal.accent_alt, 0.14),
+                blend(pal.panel, pal.accent_secondary, 0.14),
             );
         }
         KnobStyle::Beveled => {
             p.circle_filled(center + vec2(0.0, 1.0), cap_r, alpha(Color32::BLACK, 90));
-            p.circle_filled(center, cap_r, mix(pal.screen, pal.surface, 0.65));
+            p.circle_filled(center, cap_r, blend(pal.screen, pal.panel, 0.65));
             p.circle_stroke(
                 center,
                 cap_r,
                 Stroke::new(1.2_f32, if hot { accent } else { pal.border }),
             );
-            p.circle_filled(center, (cap_r - 2.5).max(3.0), pal.surface);
+            p.circle_filled(center, (cap_r - 2.5).max(3.0), pal.panel);
         }
         KnobStyle::Flat => {
             p.circle_filled(center, cap_r, pal.screen);

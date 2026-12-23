@@ -14,7 +14,6 @@ use pact_spec::{
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, fs, path::Path, sync::OnceLock};
 
-pub use pact_lang as lang;
 pub use pact_spec as spec;
 
 /// Maximum serialized size also used for desktop library discovery.
@@ -140,7 +139,7 @@ pub fn apply_bundle_and_spec_state(
     apply_params(inst, params, true)
 }
 
-/// Inspect a `.pact` bundle's OAC manifest, current params, and structured JSON state.
+/// Inspect a `.pact` bundle's manifest, current params, and structured JSON state.
 pub fn inspect_bundle(
     bundle: &PluginBundle,
     state: Option<&Value>,
@@ -183,7 +182,7 @@ pub fn inspect_bundle(
     }))
 }
 
-/// Execute a semantic OAC/PACT tool against a bundle's current state and return
+/// Execute a semantic PACT tool against a bundle's current state and return
 /// `(tool_reply, updated_state, updated_params_map)`.
 pub fn invoke_bundle_tool(
     bundle: &PluginBundle,
@@ -1106,13 +1105,8 @@ impl Effect for PactInstrument {
 
 #[test]
 fn relocation_restores_prior_controls_before_held_notes() -> Result<()> {
-    let bundle = lang::compile(
-        r#"plugin "Seek" {id:"test.seek.synth",kind:instrument,voices:4}
-param gain: pct = 0.5 (0.0..1.0)
-voice {fn render(note:Note)->(f32,f32){(gain,gain)}}"#,
-    )
-    .unwrap()
-    .bundle;
+    let bundle: PluginBundle =
+        serde_json::from_slice(include_bytes!("../../tests/fixtures/pact/seek.pact"))?;
     let mut events = parse_midi_events(&json!([
       {"frame":1,"midi":[144,60,80]},
       {"frame":2,"midi":[176,1,1]},

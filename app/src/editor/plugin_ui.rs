@@ -1,20 +1,17 @@
+use super::faceplate::{ResolvedTheme, SurfaceAction};
 use super::*;
-use crate::controls::{Knob, Light, GREEN, ORANGE};
-use oac_spec::{LayoutKind, Manifest, ParamKind, ParamSpec, ViewNode, ViewSpec};
-use oac_ui::{render_view_with_options, RenderOptions, ResolvedTheme, SurfaceAction, SurfaceState};
+use crate::controls::{Knob, Light, ORANGE};
 use philoop_engine::pact::{
     self,
-    spec::{FaceplateSpec, PluginBundle},
+    spec::{FaceplateNode, FaceplateSpec, Manifest, PluginBundle, TelemetryKind},
 };
+use philoop_engine::plugin_ui::{auto_view, FocusedView};
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 
 const BACK: Color32 = rgb(0x272d31);
 const HEAD: Color32 = rgb(0x21272b);
-const CARD: Color32 = rgb(0x2f3539);
-const CARD_LINE: Color32 = rgb(0x454d52);
-const PILL_BG: Color32 = rgb(0x23292d);
-const PILL_ACTIVE: Color32 = rgb(0x3a4247);
 const CAPTION: Color32 = rgb(0x99a3a9);
 const INK: Color32 = rgb(0xdde3e6);
 const LIT: Color32 = rgb(0x8dff7d);
@@ -80,21 +77,16 @@ fn paint_plugin_backdrop(p: &Painter, rect: Rect, theme: &ResolvedTheme, is_agen
     );
 }
 
-fn view_has_card_structure(node: &ViewNode) -> bool {
+fn view_has_card_structure(node: &FaceplateNode) -> bool {
+    use FaceplateNode::*;
     match node {
-        ViewNode::Layout {
-            kind: LayoutKind::Group | LayoutKind::Tabs,
-            ..
-        } => true,
-        ViewNode::Layout { children, .. } if !children.is_empty() => children.iter().all(|c| {
-            matches!(
-                c,
-                ViewNode::Layout {
-                    kind: LayoutKind::Group | LayoutKind::Tabs,
-                    ..
-                }
-            )
-        }),
+        Section { .. } | Tabs { .. } => true,
+        Row { children, .. } | Column { children, .. } | Grid { children, .. } => {
+            !children.is_empty()
+                && children
+                    .iter()
+                    .all(|c| matches!(c, Section { .. } | Tabs { .. }))
+        }
         _ => false,
     }
 }
@@ -145,12 +137,13 @@ impl<'a> Target<'a> {
 struct CachedBundle {
     manifest: Manifest,
     theme: ResolvedTheme,
-    ui: Option<FaceplateSpec>,
+    ui: FaceplateSpec,
+    has_faceplate: bool,
 }
 
 #[derive(Default)]
 pub(crate) struct State {
-    bundles: HashMap<(PathBuf, String, String), CachedBundle>,
+    bundles: HashMap<(PathBuf, String, String), Arc<CachedBundle>>,
     graph_search: HashMap<String, String>,
     settings_open: HashSet<Win>,
 }
@@ -162,7 +155,7 @@ impl State {
         self.settings_open.clear();
     }
 
-    fn load(&mut self, root: &Path, rel: &str, pin: &str) -> Result<&CachedBundle, String> {
+    fn load(&mut self, root: &Path, rel: &str, pin: &str) -> Result<Arc<CachedBundle>, String> {
         let key = (root.to_path_buf(), rel.to_owned(), pin.to_owned());
         if !self.bundles.contains_key(&key) {
             let full = root.join(rel);
@@ -177,14 +170,15 @@ impl State {
             }
             self.bundles.insert(
                 key.clone(),
-                CachedBundle {
+                Arc::new(CachedBundle {
+                    has_faceplate: bundle.ui.is_some(),
+                    ui: bundle.ui.unwrap_or_else(|| auto_view(&bundle.manifest).ui),
                     manifest: bundle.manifest,
                     theme: ResolvedTheme::from_spec(bundle.theme),
-                    ui: bundle.ui,
-                },
+                }),
             );
         }
-        Ok(self.bundles.get(&key).unwrap())
+        Ok(Arc::clone(&self.bundles[&key]))
     }
 
     pub(super) fn display_name(&mut self, root: &Path, rel: &str, pin: &str) -> Option<String> {
@@ -220,25 +214,6 @@ fn current_params(manifest: &Manifest, spec: &Value) -> BTreeMap<String, f64> {
         out.insert(p.key.clone(), val);
     }
     out
-}
-
-enum SurfaceMode {
-    Monolithic(Box<FaceplateSpec>),
-    Stock,
-    AgentOac(Box<ViewSpec>),
-}
-
-fn resolve_mode(ui: Option<&FaceplateSpec>, spec: &Value) -> SurfaceMode {
-    if let Some(obj @ Value::Object(_)) = spec.get("view") {
-        if let Ok(v) = serde_json::from_value::<ViewSpec>(obj.clone()) {
-            return SurfaceMode::AgentOac(Box::new(v));
-        }
-    }
-    if let Some(fp) = ui {
-        SurfaceMode::Monolithic(Box::new(fp.clone()))
-    } else {
-        SurfaceMode::Stock
-    }
 }
 
 impl Studio {
@@ -432,12 +407,12 @@ impl Studio {
             return;
         };
 
-        let (manifest, plugin_theme, faceplate_opt) = match self.editor.plugins.load(
+        let bundle = match self.editor.plugins.load(
             root,
             rel,
             spec["bundle_pin"].as_str().unwrap_or_default(),
         ) {
-            Ok(b) => (b.manifest.clone(), b.theme.clone(), b.ui.clone()),
+            Ok(b) => b,
             Err(err) => {
                 ui.painter().block(canvas_rect, 0, BACK);
                 let mut inner = ui.new_child(
@@ -449,9 +424,12 @@ impl Studio {
                 return;
             }
         };
-        let params = current_params(&manifest, spec);
-        let mode = resolve_mode(faceplate_opt.as_ref(), spec);
-        let has_faceplate = faceplate_opt.is_some();
+        let manifest = &bundle.manifest;
+        let plugin_theme = &bundle.theme;
+        let params = current_params(manifest, spec);
+        let focused = FocusedView::from_saved(spec, manifest, &plugin_theme.spec);
+        let fp = focused.as_ref().map_or(&bundle.ui, |view| &view.ui);
+        let has_faceplate = bundle.has_faceplate;
         let id = target.id();
         let field = target.cmd_field();
 
@@ -461,7 +439,7 @@ impl Studio {
             Target::Effect { owner, .. } => owner.map_or([0.; 2], |id| self.fl_level_track(id)),
         };
         for t in &manifest.telemetry {
-            if t.kind == oac_spec::TelemetryKind::Meter {
+            if t.kind == TelemetryKind::Meter {
                 telemetry.insert(t.key.clone(), levels.to_vec());
             }
         }
@@ -470,53 +448,17 @@ impl Studio {
         let prefix = format!("pact-{id}");
         let clip = canvas_rect.intersect(ui.clip_rect());
 
-        let actions = match &mode {
-            SurfaceMode::Monolithic(fp) => {
-                paint_plugin_backdrop(
-                    &ui.painter().with_clip_rect(clip),
-                    canvas_rect,
-                    &plugin_theme,
-                    false,
-                );
-                let mut body_ui = ui.new_child(
-                    UiBuilder::new()
-                        .id_salt(("pact-mono", id))
-                        .max_rect(canvas_rect)
-                        .layout(Layout::top_down(Align::Min)),
-                );
-                body_ui.set_clip_rect(clip);
-                let mut recorded_probes: Vec<(String, Pos2)> = Vec::new();
-                let acts = ScrollArea::both()
-                    .id_salt(("pact-mono-scroll", id))
-                    .auto_shrink([false, false])
-                    .show(&mut body_ui, |ui| {
-                        faceplate::render_faceplate(
-                            ui,
-                            fp,
-                            &plugin_theme,
-                            &manifest,
-                            &params,
-                            &telemetry,
-                            &prefix,
-                            |name, at| recorded_probes.push((name.to_owned(), at)),
-                        )
-                    })
-                    .inner;
-                for (name, at) in recorded_probes {
-                    self.pages.probe(&name, at);
-                }
-                acts
-            }
-            SurfaceMode::AgentOac(av) => {
-                let p = ui.painter().with_clip_rect(clip);
-                paint_plugin_backdrop(&p, canvas_rect, &plugin_theme, true);
-
+        let actions = {
+            let p = ui.painter().with_clip_rect(clip);
+            paint_plugin_backdrop(&p, canvas_rect, plugin_theme, focused.is_some());
+            let mut body_rect = canvas_rect;
+            if let Some(av) = &focused {
                 const AGENT_BAR_H: f32 = 36.0;
                 let bar_rect = Rect::from_min_size(
                     canvas_rect.min,
                     vec2(canvas_rect.width(), AGENT_BAR_H.min(canvas_rect.height())),
                 );
-                let bar_fill = oac_ui::theme::blend(plugin_theme.panel, plugin_theme.accent, 0.14);
+                let bar_fill = faceplate::blend(plugin_theme.panel, plugin_theme.accent, 0.14);
                 p.rect_filled(bar_rect, CornerRadius::ZERO, bar_fill);
                 p.line_segment(
                     [bar_rect.left_bottom(), bar_rect.right_bottom()],
@@ -600,145 +542,91 @@ impl Studio {
                     }
                 });
 
-                let body_rect = Rect::from_min_max(
-                    pos2(canvas_rect.left(), bar_rect.bottom()),
-                    canvas_rect.max,
-                );
-                let mut body_ui = ui.new_child(
-                    UiBuilder::new()
-                        .id_salt(("pact-agent-body", id))
-                        .max_rect(body_rect)
-                        .layout(Layout::top_down(Align::Min)),
-                );
-                body_ui.set_clip_rect(body_rect.intersect(clip));
-
-                let size_key = Id::new(("oac-agent-size", id, &av.id));
-                let prev_size = ui.ctx().data(|m| m.get_temp::<Vec2>(size_key));
-                let avail = body_rect.size();
-                let pad_x = prev_size
-                    .map(|sz| ((avail.x - sz.x) * 0.5).max(16.0))
-                    .unwrap_or(16.0);
-                let pad_y = prev_size
-                    .map(|sz| ((avail.y - sz.y) * 0.36).clamp(16.0, 72.0))
-                    .unwrap_or(18.0);
-
-                let needs_bay = !view_has_card_structure(&av.root);
-                let radius = plugin_theme
-                    .spec
-                    .default_control
-                    .corner_radius
-                    .round()
-                    .clamp(4.0, 10.0) as u8;
-                let state = SurfaceState {
-                    manifest: &manifest,
-                    params: &params,
-                    telemetry: &telemetry,
-                    probe_prefix: &prefix,
-                };
-                let mut recorded_probes: Vec<(String, Pos2)> = Vec::new();
-                let mut measured = Vec2::ZERO;
-
-                let acts = ScrollArea::both()
-                    .id_salt(("pact-agent-scroll", id))
-                    .auto_shrink([false, false])
-                    .show(&mut body_ui, |ui| {
-                        ui.add_space(pad_y);
-                        let out = ui
-                            .horizontal(|ui| {
-                                ui.add_space(pad_x);
-                                let mut probe_cb = |name: &str, at: Pos2| {
-                                    recorded_probes.push((name.to_owned(), at));
-                                };
-                                let (acts, content_rect) = if needs_bay {
-                                    let resp = Frame::NONE
-                                        .fill(plugin_theme.panel)
-                                        .stroke(Stroke::new(1.0_f32, plugin_theme.border))
-                                        .corner_radius(CornerRadius::same(radius))
-                                        .inner_margin(Margin {
-                                            left: 20,
-                                            right: 20,
-                                            top: 16,
-                                            bottom: 18,
-                                        })
-                                        .show(ui, |ui| {
-                                            render_view_with_options(
-                                                ui,
-                                                av,
-                                                &state,
-                                                &plugin_theme,
-                                                RenderOptions { framed: false },
-                                                Some(&mut probe_cb),
-                                            )
-                                        });
-                                    let r = resp.response.rect;
-                                    let top_bar = Rect::from_min_max(
-                                        pos2(r.left() + radius as f32, r.top() + 0.5),
-                                        pos2(r.right() - radius as f32, r.top() + 2.5),
-                                    );
-                                    ui.painter().rect_filled(
-                                        top_bar,
-                                        CornerRadius::same(1),
-                                        rgba(plugin_theme.accent, 215),
-                                    );
-                                    (resp.inner, r)
-                                } else {
-                                    let resp = ui.scope(|ui| {
-                                        render_view_with_options(
-                                            ui,
-                                            av,
-                                            &state,
-                                            &plugin_theme,
-                                            RenderOptions { framed: false },
-                                            Some(&mut probe_cb),
-                                        )
-                                    });
-                                    (resp.inner, resp.response.rect)
-                                };
-                                measured = content_rect.size();
-                                ui.add_space(16.0);
-                                acts
-                            })
-                            .inner;
-                        ui.add_space(16.0);
-                        out
-                    })
-                    .inner;
-
-                if measured.x > 0.0 && prev_size.is_none_or(|prev| (prev - measured).length() > 1.0)
-                {
-                    ui.ctx().data_mut(|m| m.insert_temp(size_key, measured));
-                    ui.ctx().request_repaint();
-                }
-                for (name, at) in recorded_probes {
-                    self.pages.probe(&name, at);
-                }
-                acts
+                body_rect.min.y = bar_rect.bottom();
             }
-            SurfaceMode::Stock => {
-                ui.painter()
-                    .with_clip_rect(clip)
-                    .block(canvas_rect, 0, BACK);
-                let mut body_ui = ui.new_child(
-                    UiBuilder::new()
-                        .id_salt(("pact-stock", id))
-                        .max_rect(canvas_rect.shrink2(vec2(12., 10.)))
-                        .layout(Layout::top_down(Align::Min)),
-                );
-                body_ui.set_clip_rect(clip);
-                ScrollArea::vertical()
-                    .id_salt(("pact-stock-scroll", id))
-                    .auto_shrink([false, false])
-                    .show(&mut body_ui, |ui| {
-                        self.render_stock_ui(ui, id, &manifest, &params)
-                    })
-                    .inner
-            }
+            let view_id = focused.as_ref().map(|v| &v.id);
+            let mut body_ui = ui.new_child(
+                UiBuilder::new()
+                    .id_salt(("pact-body", id, view_id))
+                    .max_rect(body_rect)
+                    .layout(Layout::top_down(Align::Min)),
+            );
+            body_ui.set_clip_rect(body_rect.intersect(clip));
+            let mut render = |ui: &mut Ui| {
+                faceplate::render_faceplate(
+                    ui,
+                    fp,
+                    plugin_theme,
+                    manifest,
+                    &params,
+                    &telemetry,
+                    &prefix,
+                    |name, at| self.pages.probe(name, at),
+                )
+            };
+            ScrollArea::both()
+                .id_salt(("pact-scroll", id, view_id))
+                .auto_shrink([false, false])
+                .show(&mut body_ui, |ui| {
+                    let Some(view_id) = view_id else {
+                        return render(ui);
+                    };
+                    let size_key = Id::new(("focused-size", id, view_id));
+                    let prev_size = ui.ctx().data(|m| m.get_temp::<Vec2>(size_key));
+                    let avail = body_rect.size();
+                    let pad_x = prev_size.map_or(16.0, |sz| ((avail.x - sz.x) * 0.5).max(16.0));
+                    let pad_y =
+                        prev_size.map_or(18.0, |sz| ((avail.y - sz.y) * 0.36).clamp(16.0, 72.0));
+                    ui.add_space(pad_y);
+                    let response = ui
+                        .horizontal(|ui| {
+                            ui.add_space(pad_x);
+                            if view_has_card_structure(&fp.body) {
+                                return ui.scope(render);
+                            }
+                            let radius = plugin_theme
+                                .spec
+                                .default_control
+                                .corner_radius
+                                .round()
+                                .clamp(4.0, 10.0) as u8;
+                            let panel = Frame::NONE
+                                .fill(plugin_theme.panel)
+                                .stroke(Stroke::new(1.0_f32, plugin_theme.border))
+                                .corner_radius(CornerRadius::same(radius))
+                                .inner_margin(Margin::symmetric(6, 3))
+                                .show(ui, render);
+                            let r = panel.response.rect;
+                            let top_bar = Rect::from_min_max(
+                                pos2(r.left() + radius as f32, r.top() + 0.5),
+                                pos2(r.right() - radius as f32, r.top() + 2.5),
+                            );
+                            ui.painter().rect_filled(
+                                top_bar,
+                                CornerRadius::same(1),
+                                rgba(plugin_theme.accent, 215),
+                            );
+                            panel
+                        })
+                        .inner;
+                    let measured = response.response.rect.size();
+                    if measured.x > 0.0
+                        && prev_size.is_none_or(|prev| (prev - measured).length() > 1.0)
+                    {
+                        ui.ctx().data_mut(|m| m.insert_temp(size_key, measured));
+                        ui.ctx().request_repaint();
+                    }
+                    ui.add_space(16.0);
+                    response.inner
+                })
+                .inner
         };
 
         if let Some(cmd) = switch_cmd {
             self.edit(cmd);
         }
 
+        let mut changes = BTreeMap::new();
         for act in actions {
             match act {
                 SurfaceAction::SetParam {
@@ -746,11 +634,7 @@ impl Studio {
                     value,
                     commit: true,
                 } => {
-                    self.edit(json!({
-                        "op": "plugin_set",
-                        field: id,
-                        "params": { key: value }
-                    }));
+                    changes.insert(key, value);
                 }
                 SurfaceAction::SetParam { commit: false, .. } => {}
                 SurfaceAction::InvokeTool { tool, args } => {
@@ -763,207 +647,8 @@ impl Studio {
                 }
             }
         }
-    }
-
-    fn render_stock_ui(
-        &mut self,
-        ui: &mut Ui,
-        id: &str,
-        manifest: &Manifest,
-        params: &BTreeMap<String, f64>,
-    ) -> Vec<SurfaceAction> {
-        let mut actions = Vec::new();
-        if manifest.params.is_empty() && manifest.tools.is_empty() {
-            ui.label(
-                RichText::new("This plugin exposes no adjustable parameters.")
-                    .size(12.5)
-                    .color(CAPTION),
-            );
-            return actions;
-        }
-
-        let mut group_order: Vec<String> = Vec::new();
-        let mut grouped: BTreeMap<String, Vec<&ParamSpec>> = BTreeMap::new();
-        for p in &manifest.params {
-            let g = if p.group.trim().is_empty() {
-                "Controls".to_owned()
-            } else {
-                p.group.clone()
-            };
-            if !grouped.contains_key(&g) {
-                group_order.push(g.clone());
-            }
-            grouped.entry(g).or_default().push(p);
-        }
-
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-            for group_name in &group_order {
-                let specs = &grouped[group_name];
-                Frame::NONE
-                    .fill(CARD)
-                    .stroke(Stroke::new(1.0_f32, CARD_LINE))
-                    .corner_radius(CornerRadius::same(4))
-                    .inner_margin(Margin::same(8))
-                    .show(ui, |ui| {
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new(group_name).strong().size(11.0).color(CAPTION));
-                            ui.add_space(4.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = vec2(10.0, 6.0);
-                                for spec in specs {
-                                    let val = params
-                                        .get(&spec.key)
-                                        .copied()
-                                        .unwrap_or(spec.default)
-                                        .clamp(spec.min, spec.max);
-                                    if let Some(act) = self.stock_param(ui, id, spec, val) {
-                                        actions.push(act);
-                                    }
-                                }
-                            });
-                        });
-                    });
-            }
-        });
-
-        if !manifest.tools.is_empty() {
-            ui.add_space(8.0);
-            Frame::NONE
-                .fill(CARD)
-                .stroke(Stroke::new(1.0_f32, CARD_LINE))
-                .corner_radius(CornerRadius::same(4))
-                .inner_margin(Margin::symmetric(8, 6))
-                .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Actions").strong().size(11.0).color(CAPTION));
-                        for tool in &manifest.tools {
-                            let btn = ui
-                                .add(
-                                    Button::new(RichText::new(&tool.name).size(11.5).color(INK))
-                                        .fill(PILL_ACTIVE)
-                                        .stroke(Stroke::new(1.0_f32, ORANGE)),
-                                )
-                                .on_hover_text(&tool.description);
-                            self.pages
-                                .probe(&format!("pact-{id}-tool-{}", tool.name), btn.rect.center());
-                            if btn.hovered() && !tool.description.is_empty() {
-                                self.hint(format!("{}: {}", tool.name, tool.description));
-                            }
-                            if btn.clicked() {
-                                actions.push(SurfaceAction::InvokeTool {
-                                    tool: tool.name.clone(),
-                                    args: json!({}),
-                                });
-                            }
-                        }
-                    });
-                });
-        }
-
-        actions
-    }
-
-    fn stock_param(
-        &mut self,
-        ui: &mut Ui,
-        id: &str,
-        spec: &ParamSpec,
-        value: f64,
-    ) -> Option<SurfaceAction> {
-        let probe_key = format!("pact-{id}-param-{}", spec.key);
-        match spec.kind {
-            ParamKind::Bool => {
-                let on = spec.normalize(value) >= 0.5;
-                let mut out = None;
-                ui.vertical(|ui| {
-                    ui.set_min_width(64.0);
-                    ui.with_layout(Layout::top_down(Align::Center), |ui| {
-                        let resp = ui.add(
-                            Button::new(
-                                RichText::new(if on { "ON" } else { "OFF" })
-                                    .size(11.0)
-                                    .color(if on { LIT } else { CAPTION }),
-                            )
-                            .fill(if on { rgb(0x3a4f38) } else { PILL_BG })
-                            .stroke(Stroke::new(1.0_f32, if on { GREEN } else { CARD_LINE }))
-                            .min_size(vec2(42.0, 26.0)),
-                        );
-                        self.pages.probe(&probe_key, resp.rect.center());
-                        if resp.clicked() && !spec.readonly {
-                            out = Some(SurfaceAction::SetParam {
-                                key: spec.key.clone(),
-                                value: if on { spec.min } else { spec.max },
-                                commit: true,
-                            });
-                        }
-                        ui.label(RichText::new(&spec.name).size(10.5).color(INK));
-                    });
-                });
-                out
-            }
-            ParamKind::Enum => {
-                let idx = (value.round() as isize).max(0) as usize;
-                let count = spec.labels.len().max(1);
-                let mut picked = None;
-                ui.vertical(|ui| {
-                    ui.label(RichText::new(&spec.name).size(10.5).color(CAPTION));
-                    let resp = ComboBox::from_id_salt(("stock-enum", id, &spec.key))
-                        .selected_text(spec.format_default(value))
-                        .show_ui(ui, |ui| {
-                            for i in 0..count {
-                                let label =
-                                    spec.labels.get(i).cloned().unwrap_or_else(|| i.to_string());
-                                if ui.selectable_label(i == idx, label).clicked() && i != idx {
-                                    picked = Some(i as f64);
-                                }
-                            }
-                        });
-                    self.pages.probe(&probe_key, resp.response.rect.center());
-                });
-                picked
-                    .filter(|_| !spec.readonly)
-                    .map(|v| SurfaceAction::SetParam {
-                        key: spec.key.clone(),
-                        value: v.clamp(spec.min, spec.max),
-                        commit: true,
-                    })
-            }
-            ParamKind::Float | ParamKind::Int => {
-                let norm = spec.normalize(value);
-                let default_norm = spec.normalize(spec.default);
-                let mut out = None;
-                ui.vertical(|ui| {
-                    ui.set_min_width(68.0);
-                    ui.set_max_width(68.0);
-                    ui.with_layout(Layout::top_down(Align::Center), |ui| {
-                        let (rect, _) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
-                        let live = Knob::level(&spec.name, norm, 0.0..=1.0, default_norm)
-                            .enabled(!spec.readonly)
-                            .probe(&probe_key)
-                            .show(ui, Id::new(("stock-knob", id, &spec.key)), rect);
-                        self.pages.probe(&probe_key, rect.center());
-                        let shown = spec.denormalize(live.value);
-                        if live.response.hovered() || live.changed {
-                            self.hint(format!("{}: {}", spec.name, spec.format_default(shown)));
-                        }
-                        ui.label(RichText::new(&spec.name).size(10.5).color(INK));
-                        ui.label(
-                            RichText::new(spec.format_default(shown))
-                                .size(9.5)
-                                .color(CAPTION),
-                        );
-                        if live.commit && (shown - value).abs() > 1e-9 {
-                            out = Some(SurfaceAction::SetParam {
-                                key: spec.key.clone(),
-                                value: shown,
-                                commit: true,
-                            });
-                        }
-                    });
-                });
-                out
-            }
+        if !changes.is_empty() {
+            self.edit(json!({"op":"plugin_set",field:id,"params":changes}));
         }
     }
 
@@ -1221,10 +906,8 @@ impl Studio {
 
 #[test]
 fn pact_display_uses_saved_then_song_then_explicit_values() {
-    let src = r#"plugin "Gain" {id:"org.test.gain",kind:effect}
-param gain: pct = 1.0 (0.0..1.0)
-fn process(l:f32,r:f32)->(f32,f32){(l*gain,r*gain)}"#;
-    let mut bundle = pact::lang::compile(src).unwrap().bundle;
+    let mut bundle: PluginBundle =
+        serde_json::from_slice(include_bytes!("../../../tests/fixtures/pact/seek.pact")).unwrap();
     bundle.default_state = Some(json!({"params":{"gain":0.25}}));
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -1235,7 +918,10 @@ fn process(l:f32,r:f32)->(f32,f32){(l*gain,r*gain)}"#;
     let mut cache = State::default();
     let pin = pact::spec::bundle::sha256_hex(&serde_json::to_vec(&bundle).unwrap());
     assert!(cache.load(dir.path(), "gain.pact", "wrong").is_err());
-    let manifest = &cache.load(dir.path(), "gain.pact", &pin).unwrap().manifest;
+    let cached = cache.load(dir.path(), "gain.pact", &pin).unwrap();
+    assert!(!cached.has_faceplate);
+    assert_eq!(cached.ui, auto_view(&bundle.manifest).ui);
+    let manifest = &cached.manifest;
     assert_eq!(current_params(manifest, &json!({}))["gain"], 0.25);
     assert_eq!(
         current_params(manifest, &json!({"state":{"params":{"gain":0.5}}}))["gain"],

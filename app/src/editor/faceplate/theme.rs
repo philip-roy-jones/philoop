@@ -1,28 +1,23 @@
-use egui::Color32;
-use oac_spec::{ControlSkin, Emphasis, ThemeSpec};
+use eframe::egui::Color32;
+use philoop_engine::pact::spec::{ControlSkin, ThemeSpec};
 
 /// Parse `#RRGGBB` or `#RRGGBBAA` into an `egui::Color32`.
-pub fn parse_hex_color(hex: &str) -> Option<Color32> {
+fn parse_hex_color(hex: &str) -> Option<Color32> {
     let s = hex.strip_prefix('#').unwrap_or(hex);
-    match s.len() {
-        6 => {
-            let r = u8::from_str_radix(&s[0..2], 16).ok()?;
-            let g = u8::from_str_radix(&s[2..4], 16).ok()?;
-            let b = u8::from_str_radix(&s[4..6], 16).ok()?;
-            Some(Color32::from_rgb(r, g, b))
-        }
-        8 => {
-            let r = u8::from_str_radix(&s[0..2], 16).ok()?;
-            let g = u8::from_str_radix(&s[2..4], 16).ok()?;
-            let b = u8::from_str_radix(&s[4..6], 16).ok()?;
-            let a = u8::from_str_radix(&s[6..8], 16).ok()?;
-            Some(Color32::from_rgba_unmultiplied(r, g, b, a))
-        }
-        _ => None,
+    if !matches!(s.len(), 6 | 8) || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
     }
+    let value = u32::from_str_radix(s, 16).ok()?;
+    let rgba = if s.len() == 6 {
+        (value << 8) | 0xff
+    } else {
+        value
+    };
+    let [r, g, b, a] = rgba.to_be_bytes();
+    Some(Color32::from_rgba_unmultiplied(r, g, b, a))
 }
 
-/// Pre-parsed color palette and layout metrics derived from an OAC [`ThemeSpec`].
+/// Pre-parsed color palette and layout metrics for a PACT plugin.
 #[derive(Debug, Clone)]
 pub struct ResolvedTheme {
     pub spec: ThemeSpec,
@@ -35,7 +30,6 @@ pub struct ResolvedTheme {
     pub accent_secondary: Color32,
     pub text: Color32,
     pub muted: Color32,
-    pub warn: Color32,
     pub meter_low: Color32,
     pub meter_mid: Color32,
     pub meter_high: Color32,
@@ -65,7 +59,6 @@ impl ResolvedTheme {
                 .unwrap_or(Color32::from_rgb(0x5e, 0xc4, 0x7a)),
             text: parse_hex_color(&p.text).unwrap_or(Color32::from_rgb(0xec, 0xee, 0xf2)),
             muted: parse_hex_color(&p.muted).unwrap_or(Color32::from_rgb(0x8f, 0x94, 0xa3)),
-            warn: parse_hex_color(&p.warn).unwrap_or(Color32::from_rgb(0xe2, 0x5d, 0x5d)),
             meter_low: parse_hex_color(&p.meter_low).unwrap_or(Color32::from_rgb(0x4e, 0xc2, 0x6b)),
             meter_mid: parse_hex_color(&p.meter_mid).unwrap_or(Color32::from_rgb(0xe5, 0xb8, 0x3b)),
             meter_high: parse_hex_color(&p.meter_high)
@@ -77,34 +70,21 @@ impl ResolvedTheme {
         }
     }
 
-    pub fn skin(&self, slot: Option<&str>) -> &ControlSkin {
-        self.spec.skin_for(slot)
+    pub fn resolve_color(&self, hex: Option<&str>, fallback: Color32) -> Color32 {
+        hex.and_then(parse_hex_color).unwrap_or(fallback)
     }
 
-    pub fn skin_for_control(&self, slot: Option<&str>, param: Option<&str>) -> &ControlSkin {
-        self.spec.skin_for_control(slot, param)
+    pub fn control_accent(&self, skin: &ControlSkin, color: Option<&str>) -> Color32 {
+        self.resolve_color(color.or(skin.accent_override.as_deref()), self.accent)
     }
 
-    pub fn accent_for(&self, emphasis: Emphasis, skin: &ControlSkin) -> Color32 {
-        if let Some(hex) = skin.accent_override.as_deref() {
-            if let Some(c) = parse_hex_color(hex) {
-                return c;
-            }
-        }
-        match emphasis {
-            Emphasis::Normal => self.accent,
-            Emphasis::Accent => self.accent_secondary,
-            Emphasis::Muted => self.muted,
-            Emphasis::Warn => self.warn,
-        }
-    }
-
-    pub fn text_for(&self, emphasis: Emphasis) -> Color32 {
-        match emphasis {
-            Emphasis::Normal => self.text,
-            Emphasis::Accent => self.accent,
-            Emphasis::Muted => self.muted,
-            Emphasis::Warn => self.warn,
+    pub fn meter_color(&self, level: f32) -> Color32 {
+        if level > 0.9 {
+            self.meter_high
+        } else if level > 0.65 {
+            self.meter_mid
+        } else {
+            self.meter_low
         }
     }
 }
@@ -116,10 +96,29 @@ pub fn blend(a: Color32, b: Color32, t: f32) -> Color32 {
             .round()
             .clamp(0.0, 255.0) as u8
     };
-    Color32::from_rgba_unmultiplied(
+    Color32::from_rgba_premultiplied(
         mix(a.r(), b.r()),
         mix(a.g(), b.g()),
         mix(a.b(), b.b()),
         mix(a.a(), b.a()),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_rgb_and_rgba_and_rejects_non_ascii_hex() {
+        assert_eq!(
+            parse_hex_color("#ff8011"),
+            Some(Color32::from_rgb(255, 128, 17))
+        );
+        assert_eq!(
+            parse_hex_color("4ec26b80"),
+            Some(Color32::from_rgba_unmultiplied(78, 194, 107, 128))
+        );
+        assert_eq!(parse_hex_color("#a☀00"), None);
+        assert_eq!(parse_hex_color("#+a00ff"), None);
+    }
 }

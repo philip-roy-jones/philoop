@@ -1,60 +1,25 @@
 use anyhow::{bail, Result};
 use philoop_engine::{
-    batch, oac, pact,
+    batch, pact,
     plugin::{
         AudioPortInfo, ParamInfo, PluginCapabilities, PluginCategory as NativeCategory,
         PluginDescriptor, PluginFormat,
     },
+    plugin_ui,
     session::{Edit, Output, Session, Stop},
 };
 use serde_json::json;
 use std::{fs, path::Path};
 
-const TEST_SYNTH: &str = r#"
-plugin "Parity Synth" {
-    id: "org.pact.test.parity-synth",
-    kind: instrument,
-    voices: 4,
+const TEST_SYNTH: &[u8] = include_bytes!("../../tests/fixtures/pact/parity-synth.pact");
+const TEST_FX: &[u8] = include_bytes!("../../tests/fixtures/pact/parity-sat.pact");
+
+fn parity_synth() -> pact::spec::PluginBundle {
+    serde_json::from_slice(TEST_SYNTH).unwrap()
 }
-
-param cutoff: hz = 1600.0 (40.0..18000.0, log, group: "Filter")
-param rel:    ms = 40.0   (5.0..1000.0, log, group: "Env")
-
-voice {
-    let phase: f32 = 0.0;
-    let env: Adsr;
-    let filt: Svf;
-
-    fn render(note: Note) -> (f32, f32) {
-        let dt = note.hz * inv_sample_rate;
-        phase = wrap(phase + dt);
-        let osc = saw_blep(phase, dt) * 0.6 + sine(phase * 0.5) * 0.3;
-        let g = env.tick(note.gate, 4.0, 20.0, 0.8, rel);
-        let y = filt.lowpass(osc, cutoff, 0.2) * g * note.velocity * 0.5;
-        (y, y)
-    }
-}
-"#;
-
-const TEST_FX: &str = r#"
-plugin "Parity Sat" {
-    id: "org.pact.test.parity-sat",
-    kind: effect,
-}
-
-param drive: db = 6.0 (0.0..24.0, group: "Drive")
-
-fn process(l: f32, r: f32) -> (f32, f32) {
-    let g = db_to_lin(drive);
-    (tanh(l * g), tanh(r * g))
-}
-"#;
 
 #[test]
 fn pact_session_and_batch_are_bit_identical_for_instrument_plus_effect() -> Result<()> {
-    let synth_out = pact_lang::compile(TEST_SYNTH).expect("compile synth");
-    let fx_out = pact_lang::compile(TEST_FX).expect("compile fx");
-
     let dir = tempfile::tempdir()?;
     let proj_dir = dir.path().join("song");
     let plugins_dir = proj_dir.join("Plugins");
@@ -63,8 +28,8 @@ fn pact_session_and_batch_are_bit_identical_for_instrument_plus_effect() -> Resu
 
     let synth_path = plugins_dir.join("parity-synth.pact");
     let fx_path = plugins_dir.join("parity-sat.pact");
-    fs::write(&synth_path, serde_json::to_vec(&synth_out.bundle)?)?;
-    fs::write(&fx_path, serde_json::to_vec(&fx_out.bundle)?)?;
+    fs::write(&synth_path, TEST_SYNTH)?;
+    fs::write(&fx_path, TEST_FX)?;
 
     let rate = 48_000u32;
     let frames = 2048usize;
@@ -228,37 +193,11 @@ fn pact_session_and_batch_are_bit_identical_for_instrument_plus_effect() -> Resu
     Ok(())
 }
 
-const TEMPO_SYNTH: &str = r#"
-plugin "Tempo Synth" {
-    id: "org.pact.test.tempo-synth",
-    kind: instrument,
-    voices: 2,
-}
-
-voice {
-    fn render(note: Note) -> (f32, f32) {
-        let y = note.gate * tempo / 1000.0;
-        (y, y)
-    }
-}
-"#;
-
-const TEMPO_FX: &str = r#"
-plugin "Tempo Fx" {
-    id: "org.pact.test.tempo-fx",
-    kind: effect,
-}
-
-fn process(l: f32, r: f32) -> (f32, f32) {
-    let g = tempo / 240.0;
-    (l * g, r * g)
-}
-"#;
+const TEMPO_SYNTH: &[u8] = include_bytes!("../../tests/fixtures/pact/tempo-synth.pact");
+const TEMPO_FX: &[u8] = include_bytes!("../../tests/fixtures/pact/tempo-fx.pact");
 
 #[test]
 fn pact_plugins_hear_each_tempo_from_its_frame_live_and_offline() -> Result<()> {
-    let synth_out = pact_lang::compile(TEMPO_SYNTH).expect("compile synth");
-    let fx_out = pact_lang::compile(TEMPO_FX).expect("compile fx");
     let dir = tempfile::tempdir()?;
     let proj_dir = dir.path().join("song");
     let plugins_dir = proj_dir.join("Plugins");
@@ -266,8 +205,8 @@ fn pact_plugins_hear_each_tempo_from_its_frame_live_and_offline() -> Result<()> 
     fs::create_dir_all(&plugins_dir)?;
     let synth_path = plugins_dir.join("tempo-synth.pact");
     let fx_path = plugins_dir.join("tempo-fx.pact");
-    fs::write(&synth_path, serde_json::to_vec(&synth_out.bundle)?)?;
-    fs::write(&fx_path, serde_json::to_vec(&fx_out.bundle)?)?;
+    fs::write(&synth_path, TEMPO_SYNTH)?;
+    fs::write(&fx_path, TEMPO_FX)?;
     let rate = 48_000u32;
     let frames = 512usize;
     let tempo = json!([
@@ -388,10 +327,9 @@ fn pact_plugins_hear_each_tempo_from_its_frame_live_and_offline() -> Result<()> 
 
 #[test]
 fn a_jump_ends_held_notes_and_strikes_the_ones_sounding_where_it_lands() -> Result<()> {
-    let synth = pact_lang::compile(TEST_SYNTH).expect("compile synth");
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("parity-synth.pact");
-    fs::write(&path, serde_json::to_vec(&synth.bundle)?)?;
+    fs::write(&path, TEST_SYNTH)?;
     let bundle = pact::load_bundle(&path)?;
     let rate = 48_000u32;
     let events = json!([
@@ -452,7 +390,7 @@ fn a_jump_ends_held_notes_and_strikes_the_ones_sounding_where_it_lands() -> Resu
 }
 
 #[test]
-fn oac_bridges_native_clap_and_vst3_descriptors_into_validated_views() -> Result<()> {
+fn bridge_converts_native_clap_and_vst3_descriptors_into_validated_views() -> Result<()> {
     let desc = PluginDescriptor {
         format: PluginFormat::Vst3,
         id: "com.xfer.serum".into(),
@@ -546,20 +484,120 @@ fn oac_bridges_native_clap_and_vst3_descriptors_into_validated_views() -> Result
         binary_sha256: None,
     };
 
-    let manifest = oac::manifest_from_plugin(&desc);
-    manifest.validate().expect("OAC manifest valid");
+    let manifest = plugin_ui::manifest_from_plugin(&desc);
+    manifest.validate().expect("manifest valid");
     assert_eq!(manifest.params.len(), 3);
     assert!(manifest.param_by_key("filter/cutoff").is_some());
     assert!(manifest.param_by_key("filter/res").is_some());
     assert!(manifest.param_by_key("bypass").is_some());
 
-    let view = oac::auto_view(&manifest);
-    oac::validate_view(&manifest, &view)?;
+    let view = plugin_ui::auto_view(&manifest);
+    view.validate(&manifest)?;
     Ok(())
 }
 
+#[test]
+fn generated_faceplates_follow_manifest_order_and_explain_empty_plugins() -> Result<()> {
+    let mut manifest = parity_synth().manifest;
+    let view = plugin_ui::auto_view(&manifest);
+    view.validate(&manifest)?;
+    let body = serde_json::to_value(&view.ui.body)?;
+    assert_eq!(body["children"][0]["title"], "Filter");
+    assert_eq!(body["children"][1]["title"], "Env");
+    manifest.params.clear();
+    let empty = plugin_ui::auto_view(&manifest);
+    empty.validate(&manifest)?;
+    let body = serde_json::to_value(&empty.ui.body)?;
+    assert_eq!(body["children"][0]["type"], "text");
+    assert!(body["children"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("no adjustable parameters"));
+    Ok(())
+}
+
+#[test]
+fn saved_controls_keep_bindings_and_serialize_as_a_faceplate() -> Result<()> {
+    let manifest = parity_synth().manifest;
+    let old = json!({"view":{
+        "id":"tone","title":"Tone","preferred_width":345.5,
+        "root":{"node":"layout","kind":"tabs","children":[
+            {"node":"layout","kind":"group","title":"Filter","children":[
+                {"node":"control","kind":"xy_pad","skin":"pad","params":["filter/cutoff","env/rel"]},
+                {"node":"control","kind":"knob","param":"filter/cutoff","skin":"dial"}
+            ]},
+            {"node":"control","kind":"eq_curve","param":"filter/cutoff","params":["env/rel"]},
+            {"node":"control","kind":"envelope","params":["env/rel"]},
+            {"node":"label","text":"Warning","emphasis":"warn"}
+        ]}
+    }});
+    let mut theme = pact_spec::ThemeSpec::default();
+    theme.palette.warn = "#cc1122".into();
+    let focused = plugin_ui::FocusedView::from_saved(&old, &manifest, &theme).unwrap();
+    assert_eq!(focused.ui.width, Some(345.5));
+    let mut canonical = serde_json::to_value(&focused)?;
+    assert!(canonical.get("root").is_none());
+    let pages = &canonical["body"]["children"];
+    let controls = &pages[0]["children"][0]["children"];
+    assert_eq!(controls[0]["skin"], "pad");
+    assert_eq!(pages[2]["children"][0]["kind"], "adsr");
+    assert_eq!(pages[3]["color"], "#cc1122");
+    assert_eq!(controls[0]["x_param"], "filter/cutoff");
+    assert_eq!(controls[0]["y_param"], "env/rel");
+    assert_eq!(controls[1]["skin"], "dial");
+    assert_eq!(pages[1]["children"][0]["kind"], "filter");
+    assert_eq!(pages[1]["children"][1]["children"][1]["param"], "env/rel");
+    assert_eq!(
+        plugin_ui::FocusedView::try_from(canonical.clone())?,
+        focused
+    );
+    let fields = canonical.as_object_mut().unwrap();
+    fields.remove("id");
+    fields.remove("title");
+    assert_eq!(
+        serde_json::from_value::<pact_spec::FaceplateSpec>(canonical)?,
+        focused.ui
+    );
+    Ok(())
+}
+
+#[test]
+fn nested_saved_groups_allow_room_for_converted_controls() -> Result<()> {
+    let manifest = parity_synth().manifest;
+    let mut root = json!({"node":"control","kind":"envelope","params":["env/rel"]});
+    for _ in 0..32 {
+        root = json!({"node":"layout","kind":"group","children":[root,{"node":"spacer"}]});
+    }
+    let view = json!({"id":"deep","title":"Deep","root":root});
+    let focused = plugin_ui::FocusedView::try_from(view)?;
+    focused.validate(&manifest)?;
+    let too_deep = json!({"id":"deep","title":"Deep","root":{
+        "node":"layout","kind":"row","children":[root]
+    }});
+    assert!(plugin_ui::FocusedView::try_from(too_deep).is_err());
+    Ok(())
+}
+
+#[test]
+fn invalid_saved_views_fall_back_to_plugin_controls() {
+    let manifest = parity_synth().manifest;
+    for view in [
+        json!({"id":"x","title":"X","root":{"node":"control","kind":"button"}}),
+        json!({"id":"x","title":"X","body":{"type":"knob","param":"missing"}}),
+        json!({"id":"x","title":"X","body":{"type":"text","text":"hi"},"root":{"node":"spacer"}}),
+        json!({"id":"x","title":"X","body":{"type":"spacer"},"header":{"title":"X","meter":"missing"}}),
+    ] {
+        assert!(plugin_ui::FocusedView::from_saved(
+            &json!({"view":view}),
+            &manifest,
+            &Default::default()
+        )
+        .is_none());
+    }
+}
+
 fn visit_synth(events: serde_json::Value) -> Result<(Session, u64)> {
-    let bundle = pact_lang::compile(TEST_SYNTH).unwrap().bundle;
+    let bundle = parity_synth();
     let stop = Stop::default();
     let epoch = stop.epoch();
     let mut s = Session::with_stop(48000, 128, Output::Manual, stop)?;
@@ -612,7 +650,7 @@ fn loop_never_triggers_a_note_beyond_its_end() -> Result<()> {
 
 #[test]
 fn saved_pact_defaults_match_live_then_score_then_explicit() -> Result<()> {
-    let mut bundle = pact_lang::compile(TEST_SYNTH).unwrap().bundle;
+    let mut bundle = parity_synth();
     let key = "filter/cutoff";
     bundle.default_state = Some(json!({"params":{key:240.}}));
     let dir = tempfile::tempdir()?;

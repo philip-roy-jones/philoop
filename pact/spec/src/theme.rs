@@ -1,10 +1,4 @@
-//! Layer 3: Modular Themes & Control Skins (`ThemeSpec`).
-//!
-//! Styling is decoupled from both DSP (`.wasm`) and layout (`ViewSpec`).
-//! PACT v1 plugins MUST ship a valid modular `ThemeSpec` so any OAC-compatible
-//! host can render agent-composed dynamic Views (`ViewSpec`) in the plugin's
-//! own visual identity, while hosts can also supply a fallback DAW theme or
-//! user theme pack.
+//! Shared styling for plugin faceplates and focused controls.
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -153,10 +147,10 @@ impl Default for ControlSkin {
 }
 
 fn default_theme_id() -> String {
-    "oac.default".into()
+    "pact.default".into()
 }
 fn default_theme_name() -> String {
-    "OAC Neutral Dark".into()
+    "PACT Neutral Dark".into()
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -188,8 +182,8 @@ fn default_font_scale() -> f32 {
 impl Default for ThemeSpec {
     fn default() -> Self {
         Self {
-            id: "oac.default".into(),
-            name: "OAC Neutral Dark".into(),
+            id: default_theme_id(),
+            name: default_theme_name(),
             palette: Palette::default(),
             spacing: default_spacing(),
             font_scale: default_font_scale(),
@@ -221,7 +215,7 @@ impl ThemeSpec {
         &self.default_control
     }
 
-    /// Validate that this modular OAC Layer 3 theme has well-formed hex colors
+    /// Validate that this theme has well-formed hex colors
     /// and bounded layout/control metrics.
     pub fn validate(&self) -> Result<(), String> {
         if self.id.trim().is_empty() {

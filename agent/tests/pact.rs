@@ -1,62 +1,21 @@
 use anyhow::Result;
 use philoop_agent::Desk;
+use philoop_engine::pact;
 use serde_json::{json, Value};
+use std::{fs, path::Path};
 
-const SYNTH_SRC: &str = r#"
-plugin "Acid Sub" {
-    id: "org.pact.test.acid-sub",
-    kind: instrument,
-    voices: 6,
-    tail: 4800,
-}
-
-param cutoff:  hz = 500.0  (40.0..18000.0, log, group: "Filter")
-param res:     pct = 0.25  (0.0..0.9, group: "Filter")
-param drive:   db = 2.0    (0.0..24.0, group: "Tone")
-param release: ms = 60.0   (5.0..2000.0, log, group: "Env")
-
-telemetry peak: meter[2] ("Peak")
-
-voice {
-    let phase: f32 = 0.0;
-    let env: Adsr;
-    let filt: Svf;
-
-    fn render(note: Note) -> (f32, f32) {
-        let dt = note.hz * inv_sample_rate;
-        phase = wrap(phase + dt);
-        let osc = saw_blep(phase, dt) * 0.7 + sine(phase * 0.5) * 0.35;
-        let g = env.tick(note.gate, 3.0, 25.0, 0.8, release);
-        let y = filt.lowpass(tanh(osc * db_to_lin(drive)), cutoff, res) * g * note.velocity * 0.45;
-        (y, y)
-    }
-}
-
-fn process(l: f32, r: f32) -> (f32, f32) {
-    emit(peak, l, r);
-    (l, r)
-}
-
-tool "brighten" ("Raise filter cutoff and add drive") {
-    let mult = arg("multiplier", 4.0);
-    cutoff = clamp(cutoff * mult, 40.0, 18000.0);
-    drive = clamp(drive + arg("drive_db", 6.0), 0.0, 24.0);
-}
-"#;
-
-const FX_SRC: &str = r#"
-plugin "Gain Drive" {
-    id: "org.pact.test.gain-drive",
-    kind: effect,
-}
-
-param boost: db = 6.0 (-12.0..24.0, group: "Drive")
-
-fn process(l: f32, r: f32) -> (f32, f32) {
-    let g = db_to_lin(boost);
-    (tanh(l * g), tanh(r * g))
-}
-"#;
+const SYNTH: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../tests/fixtures/pact/acid-sub.pact"
+);
+const FX: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../tests/fixtures/pact/gain-drive.pact"
+);
+const WARM_SUB: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../tests/fixtures/pact/warm-sub.pact"
+);
 
 fn rms(frames: &[[f32; 2]]) -> f32 {
     let sum: f64 = frames
@@ -78,7 +37,7 @@ fn a_plugin_knob_saves_without_rendering_the_song() -> Result<()> {
     let mut view = desk.request(&json!({"op": "new", "path": song, "bpm": 120}), false)?;
     view = desk.request(
         &json!({"op": "add_track", "token": tok(&view), "kind": "instrument",
-            "pact_source": SYNTH_SRC, "name": "Acid Sub"}),
+            "pact_file": SYNTH, "name": "Acid Sub"}),
         false,
     )?;
     let track = view["id"].as_str().unwrap().to_owned();
@@ -106,113 +65,162 @@ fn a_plugin_knob_saves_without_rendering_the_song() -> Result<()> {
 }
 
 #[test]
-fn headless_agent_compiles_plays_edits_tools_views_undoes_and_transfers_pact_song() -> Result<()> {
+fn pack_wasm_without_a_song_and_import_the_bundle() -> Result<()> {
     let mut desk = Desk::default();
-
-    let bad = desk.request(
-        &json!({
-            "op": "pact_compile",
-            "source": "plugin \"Broken\" { kind: effect }\nfn process(l: f32, r: f32) -> (f32, f32) { (l * oops, r) }"
-        }),
-        false,
-    )?;
-    assert_eq!(bad["ok"], false);
-    assert_eq!(bad["diagnostics"][0]["line"], 2);
-    assert!(bad["diagnostics"][0]["message"]
-        .as_str()
-        .unwrap()
-        .contains("oops"));
-
-    let good = desk.request(&json!({"op": "pact_compile", "source": SYNTH_SRC}), false)?;
-    assert_eq!(good["ok"], true);
-    assert_eq!(good["manifest"]["id"], "org.pact.test.acid-sub");
-    assert!(good["wasm_bytes"].as_u64().unwrap() < 10_000);
+    let dir = tempfile::tempdir()?;
+    let wasm = dir.path().join("sub.wasm");
+    let out = dir.path().join("sub.pact");
+    let fixture = pact::load_bundle(Path::new(WARM_SUB))?;
+    let bytes = fixture.decode_wasm().unwrap();
+    fs::write(&wasm, &bytes)?;
 
     let described = desk.request(&json!({"op": "describe"}), false)?;
-    assert!(described["pact_language"]["oac_view_schema"].is_string());
-    let inst_src = described["pact_language"]["example_instrument"]
-        .as_str()
-        .expect("describe example_instrument");
-    let inst_ui = &described["pact_language"]["example_faceplate"];
-    let inst_theme = &described["pact_language"]["example_theme"];
-    let inst_res = desk.request(
-        &json!({"op": "pact_compile", "source": inst_src, "pact_ui": inst_ui, "pact_theme": inst_theme}),
-        false,
-    )?;
+    let pack_help = desk.request(&json!({"op":"describe","operation":"pact_pack"}), false)?;
+    let focused_help = desk.request(&json!({"op":"describe","operation":"plugin_view"}), false)?;
+    let spec = &described["pact"];
+    assert_eq!(spec["abi_version"], 1);
+    assert!(spec["ui_schema"].is_string());
+    assert_eq!(pack_help["ui_schema"], spec["ui_schema"]);
+    assert_eq!(focused_help["ui_schema"], spec["ui_schema"]);
     assert_eq!(
-        inst_res["ok"], true,
-        "example_instrument+faceplate failed: {inst_res}"
+        focused_help["example"]["view"],
+        spec["example_focused_view"]
     );
-    assert_eq!(inst_res["has_monolithic_ui"], true);
-    assert_eq!(inst_res["theme"]["palette"]["accent"], "#ff6b2b");
-    assert_eq!(inst_res["theme"]["palette"]["background_top"], "#0f1219");
-    assert_eq!(
-        inst_res["theme"]["control_skins"]["param:tone/drive"]["cap"],
-        "ring_only"
-    );
-    let inst_manifest: philoop_engine::pact::spec::Manifest =
-        serde_json::from_value(inst_res["manifest"].clone())?;
-    let example_oac: philoop_engine::pact::spec::ViewSpec =
-        serde_json::from_value(described["pact_language"]["example_oac_view"].clone())?;
-    philoop_engine::oac::validate_view(&inst_manifest, &example_oac)?;
-
-    let fx_src = described["pact_language"]["example_effect"]
-        .as_str()
-        .expect("describe example_effect");
-    let fx_res = desk.request(&json!({"op": "pact_compile", "source": fx_src}), false)?;
-    assert_eq!(fx_res["ok"], true, "example_effect failed: {fx_res}");
-    assert_eq!(fx_res["has_monolithic_ui"], false);
-    assert!(fx_res["theme"]["id"].is_string());
-
-    let host = described["pact_language"]["host"]
-        .as_str()
-        .expect("describe host");
+    assert!(pack_help.get("token").is_none());
+    assert_eq!(pack_help["host"], spec["host"]);
+    let host = spec["host"].as_str().unwrap();
     for name in [
-        "beat_phase",
-        "track_changed",
-        "has_tempo",
-        "on_return",
-        "offline",
+        "pact_describe",
+        "pact_process",
+        "pact_set_transport",
+        "pact_set_track_info",
+        "pact_set_render_mode",
     ] {
         assert!(host.contains(name), "{name} missing from {host}");
     }
-    let pulse_src = described["pact_language"]["example_tempo_effect"]
-        .as_str()
-        .expect("describe example_tempo_effect");
-    let pulse_res = desk.request(&json!({"op": "pact_compile", "source": pulse_src}), false)?;
+    let mut cmd = json!({
+        "op": "pact_pack", "wasm_file": wasm, "out": out,
+        "pact_ui": spec["example_faceplate"], "pact_theme": spec["example_theme"]
+    });
+    let packed = desk.request(&cmd, false)?;
+    assert_eq!(packed["ok"], true);
+    assert_eq!(packed["path"], json!(out));
+    assert_eq!(packed["wasm_bytes"], bytes.len());
+    assert_eq!(packed["wasm_sha256"], fixture.wasm_sha256);
+    assert_eq!(packed["manifest"], serde_json::to_value(&fixture.manifest)?);
+    assert_eq!(packed["has_monolithic_ui"], true);
+    assert_eq!(packed["theme"]["id"], "org.pact.warm-sub.theme");
+    assert_eq!(packed["theme"]["name"], "Warm Sub");
+    assert_eq!(packed["theme"]["palette"]["accent"], "#ff6b2b");
+    assert_eq!(packed["theme"]["palette"]["background_top"], "#0f1219");
     assert_eq!(
-        pulse_res["ok"], true,
-        "example_tempo_effect failed: {pulse_res}"
+        packed["theme"]["control_skins"]["param:tone/drive"]["cap"],
+        "ring_only"
     );
+    let bundle = pact::load_bundle(&out)?;
+    assert_eq!(serde_json::to_value(&bundle)?, packed["bundle"]);
+    assert_eq!(bundle.decode_wasm().unwrap(), bytes);
+    assert!(bundle.source.is_none() && bundle.source_language.is_none());
+    let example_view: philoop_engine::plugin_ui::FocusedView =
+        serde_json::from_value(focused_help["example"]["view"].clone())?;
+    example_view.validate(&bundle.manifest)?;
+    let before = fs::read(&out)?;
+    cmd.as_object_mut().unwrap().remove("pact_ui");
+    assert!(desk.request(&cmd, false).is_err());
+    assert_eq!(fs::read(&out)?, before);
+    fs::remove_file(wasm)?;
 
-    assert!(desk
-        .request(
-            &json!({
-                "op": "pact_compile",
-                "source": fx_src,
-                "pact_theme": {
-                    "id": "bad.theme",
-                    "name": "Bad",
-                    "palette": {
-                        "background": "nope",
-                        "panel": "#25272d",
-                        "border": "#383b44",
-                        "accent": "#f39c3d",
-                        "accent_secondary": "#5ec47a",
-                        "text": "#eceef2",
-                        "muted": "#8f94a3",
-                        "warn": "#e25d5d",
-                        "meter_low": "#4ec26b",
-                        "meter_mid": "#e5b83b",
-                        "meter_high": "#e25050"
-                    }
-                }
-            }),
-            false
-        )
-        .is_err());
+    let new = desk.request(
+        &json!({"op":"new","path":dir.path().join("song.phlp")}),
+        false,
+    )?;
+    let track = desk.request(
+        &json!({
+            "op":"add_track","token":tok(&new),"kind":"instrument","pact_file":out
+        }),
+        false,
+    )?;
+    assert_eq!(track["manifest"], packed["manifest"]);
+    let info = desk.request(&json!({"op":"plugin_inspect","track":track["id"]}), false)?;
+    assert_eq!(info["has_source"], false);
+    assert_eq!(info["ui_mode"], "monolithic");
+    Ok(())
+}
 
+#[test]
+fn pack_validates_wasm_and_presentation_before_publishing() -> Result<()> {
+    let mut desk = Desk::default();
     let dir = tempfile::tempdir()?;
+    let wasm = dir.path().join("effect.wasm");
+    let out = dir.path().join("effect.pact");
+    let fx = pact::load_bundle(Path::new(FX))?;
+    fs::write(&wasm, fx.decode_wasm().unwrap())?;
+    let packed = desk.request(&json!({"op":"pact_pack","wasm_file":wasm}), false)?;
+    assert_eq!(packed["manifest"]["category"], "effect");
+    assert_eq!(packed["has_monolithic_ui"], false);
+    assert!(packed["theme"]["id"].is_string());
+    assert!(packed["path"].is_null());
+    assert!(!out.exists());
+    let pack = json!({"op":"pact_pack","wasm_file":wasm,"out":out});
+    for (field, value) in [
+        ("pact_theme", json!({"palette":{"background":"nope"}})),
+        ("pact_ui", json!({"body":{"type":"knob","param":"unknown"}})),
+        ("source", json!("unsupported")),
+        ("wasm_file", json!("effect.wasm")),
+    ] {
+        let mut bad = pack.clone();
+        bad[field] = value;
+        assert!(desk.request(&bad, false).is_err(), "{field}");
+        assert!(!out.exists());
+    }
+    for invalid in [b"invalid".as_slice(), b"\0asm\x01\0\0\0".as_slice()] {
+        fs::write(&wasm, invalid)?;
+        assert!(desk.request(&pack, false).is_err());
+        assert!(!out.exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn removed_source_commands_cannot_create_an_empty_sampler_or_alter_a_song() -> Result<()> {
+    let mut desk = Desk::default();
+    let dir = tempfile::tempdir()?;
+    let song = dir.path().join("song.phlp");
+    let described = desk.request(&json!({"op":"describe"}), false)?;
+    assert!(described.get("pact_language").is_none());
+    assert!(desk
+        .request(&json!({"op":"describe","operation":"pact_compile"}), false)
+        .is_err());
+    let new = desk.request(&json!({"op":"new","path":song}), false)?;
+    let before = fs::read(&song)?;
+    assert!(desk
+        .request(&json!({"op":"pact_compile","source":"unsupported"}), false)
+        .is_err());
+    for mut cmd in [
+        json!({"op":"add_track","kind":"instrument"}),
+        json!({"op":"instrument","track":"sampler","pact_file":SYNTH}),
+        json!({"op":"add_effect","track":"sampler","slot":1}),
+        json!({"op":"replace_effect","track":"sampler","slot":1}),
+    ] {
+        cmd["token"] = new["token"].clone();
+        cmd["pact_source"] = json!("unsupported");
+        let err = desk.request(&cmd, false).unwrap_err();
+        assert!(format!("{err:#}").contains("pact_source"), "{cmd}: {err:#}");
+        assert_eq!(fs::read(&song)?, before);
+    }
+    assert!(!dir.path().join("Plugins").exists());
+    Ok(())
+}
+
+#[test]
+fn headless_agent_plays_edits_tools_views_undoes_and_transfers_pact_song() -> Result<()> {
+    let mut desk = Desk::default();
+    let dir = tempfile::tempdir()?;
+    let legacy = dir.path().join("legacy.pact");
+    let mut compiled = pact::load_bundle(Path::new(SYNTH))?;
+    compiled.source_language = Some("pact".into());
+    compiled.source = Some("Archived source need not be compilable".into());
+    fs::write(&legacy, serde_json::to_vec(&compiled)?)?;
     let song_a = dir.path().join("StudioA").join("track.phlp");
     std::fs::create_dir_all(song_a.parent().unwrap())?;
     let mut view = desk.request(&json!({"op": "new", "path": song_a, "bpm": 120}), false)?;
@@ -239,7 +247,7 @@ fn headless_agent_compiles_plays_edits_tools_views_undoes_and_transfers_pact_son
             "op": "add_track",
             "token": tok(&view),
             "kind": "instrument",
-            "pact_source": SYNTH_SRC,
+            "pact_file": legacy,
             "pact_ui": faceplate,
             "name": "Acid Sub",
         }),
@@ -256,7 +264,10 @@ fn headless_agent_compiles_plays_edits_tools_views_undoes_and_transfers_pact_son
         .unwrap()
         .to_owned();
     assert!(bundle_rel.starts_with("Plugins/"));
-    assert!(song_a.parent().unwrap().join(&bundle_rel).is_file());
+    let imported = pact::load_bundle(&song_a.parent().unwrap().join(&bundle_rel))?;
+    assert_eq!(imported.source_language, compiled.source_language);
+    assert_eq!(imported.source, compiled.source);
+    assert_eq!(imported.wasm_sha256, compiled.wasm_sha256);
 
     view = desk.request(
         &json!({
@@ -293,6 +304,7 @@ fn headless_agent_compiles_plays_edits_tools_views_undoes_and_transfers_pact_son
         false,
     )?;
     assert_eq!(info["format"], "pact");
+    assert_eq!(info["has_source"], true);
     assert_eq!(info["manifest"]["id"], "org.pact.test.acid-sub");
     assert_eq!(info["params"]["filter/cutoff"]["value"], 500.0);
     assert_eq!(info["has_monolithic_ui"], true);
@@ -349,7 +361,20 @@ fn headless_agent_compiles_plays_edits_tools_views_undoes_and_transfers_pact_son
     assert!((tool_res["state"]["params"]["tone/drive"].as_f64().unwrap() - 10.0).abs() < 1e-3);
     view = tool_res;
 
-    let jit_view = json!({
+    let focused_view = json!({
+        "id": "filter",
+        "title": "Filter",
+        "body": faceplate["body"]["children"][1]
+    });
+    view = desk.request(
+        &json!({"op": "plugin_view", "token": tok(&view), "track": ch_id, "view": focused_view}),
+        false,
+    )?;
+    let pinned = &view["score"]["instruments"][&ch_id]["view"];
+    assert_eq!(pinned["body"]["children"][2]["tool"], "brighten");
+    assert_eq!(pinned["body"]["children"][0]["style"], "hardware");
+    assert_eq!(pinned["body"]["children"][1]["param"], "tone/drive");
+    let legacy_view = json!({
         "id": "agent-bass-punch",
         "title": "Bass Punch",
         "root": {
@@ -361,21 +386,38 @@ fn headless_agent_compiles_plays_edits_tools_views_undoes_and_transfers_pact_son
             ]
         }
     });
+    let mut old_song = philoop_agent::snapshot(&song_a, Some(tok(&view)))?;
+    old_song["score"]["instruments"][&ch_id]["view"] = legacy_view.clone();
+    let old_report = philoop_agent::pact::inspect_op(
+        Some(&song_a.parent().unwrap().canonicalize()?),
+        Some(&old_song),
+        &json!({"track": ch_id}),
+    )?;
+    assert_eq!(old_report["ui_mode"], "focused");
     view = desk.request(
         &json!({
             "op": "plugin_view",
             "token": tok(&view),
             "track": ch_id,
-            "view": jit_view
+            "view": legacy_view
         }),
         false,
     )?;
-    let inspected_jit = desk.request(
+    let inspected = desk.request(
         &json!({"op": "plugin_inspect", "token": tok(&view), "track": ch_id}),
         false,
     )?;
-    assert_eq!(inspected_jit["active_view"]["id"], "agent-bass-punch");
-    assert_eq!(inspected_jit["stock_ui"], false);
+    assert_eq!(inspected["active_view"]["id"], "agent-bass-punch");
+    assert_eq!(inspected["ui_mode"], "focused");
+    assert_eq!(inspected["stock_ui"], false);
+    let saved = &view["score"]["instruments"][&ch_id]["view"];
+    assert!(saved.get("root").is_none());
+    assert_eq!(saved["body"]["type"], "row");
+    assert_eq!(saved["body"]["children"][0]["type"], "knob");
+    assert_eq!(saved["body"]["children"][1]["param"], "tone/drive");
+    assert_eq!(&inspected["active_view"], saved);
+    assert_eq!(&old_report["active_view"], saved);
+    assert!(inspected["auto_view"]["body"]["type"].is_string());
 
     assert!(desk
         .request(
@@ -386,7 +428,7 @@ fn headless_agent_compiles_plays_edits_tools_views_undoes_and_transfers_pact_son
                 "view": {
                     "id": "bad",
                     "title": "Bad",
-                    "root": {"node": "control", "kind": "knob", "param": "nope/missing"}
+                    "body": {"type": "knob", "param": "nope/missing"}
                 }
             }),
             false
@@ -416,7 +458,7 @@ fn headless_agent_compiles_plays_edits_tools_views_undoes_and_transfers_pact_son
             "op": "add_effect",
             "token": tok(&view),
             "track": "master",
-            "pact_source": FX_SRC,
+            "pact_file": FX,
             "params": {"drive/boost": 12.0}
         }),
         false,
@@ -490,7 +532,7 @@ fn built_in_effects_replace_or_precede_pact_effects_on_mono_audio_tracks() -> Re
     let track = imported["track"].as_str().unwrap().to_owned();
 
     let with_pact = desk.request(
-        &json!({"op": "add_effect", "token": tok(&imported), "track": track, "slot": 1, "pact_source": FX_SRC}),
+        &json!({"op": "add_effect", "token": tok(&imported), "track": track, "slot": 1, "pact_file": FX}),
         false,
     )?;
     let replaced = desk.request(
@@ -504,7 +546,7 @@ fn built_in_effects_replace_or_precede_pact_effects_on_mono_audio_tracks() -> Re
         false,
     )?;
     let slot2 = desk.request(
-        &json!({"op": "add_effect", "token": tok(&cleared), "track": track, "slot": 2, "pact_source": FX_SRC}),
+        &json!({"op": "add_effect", "token": tok(&cleared), "track": track, "slot": 2, "pact_file": FX}),
         false,
     )?;
     let slot1 = desk.request(
@@ -520,8 +562,7 @@ mod readonly;
 
 #[test]
 fn readonly_snapshots_are_not_writes() -> Result<()> {
-    use philoop_engine::pact;
-    let bundle = readonly::bundle(SYNTH_SRC, "filter/res");
+    let bundle = readonly::bundle(pact::load_bundle(Path::new(SYNTH))?, "filter/res");
     let mut inst = pact::shared_engine()?
         .compile_bundle(&bundle)?
         .instantiate(48000., 128, None, None)?;
@@ -550,7 +591,7 @@ fn readonly_sibling_survives_edit_undo_tool_and_reopen() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let song = dir.path().join("music.phlp");
     let file = dir.path().join("acid.pact");
-    let bundle = readonly::bundle(SYNTH_SRC, "filter/res");
+    let bundle = readonly::bundle(pact::load_bundle(Path::new(SYNTH))?, "filter/res");
     std::fs::write(&file, serde_json::to_vec(&bundle)?)?;
     let mut desk = Desk::default();
     let new = desk.request(&json!({"op":"new","path":song,"bpm":120}), false)?;
@@ -632,7 +673,7 @@ fn readonly_sibling_survives_edit_undo_tool_and_reopen() -> Result<()> {
 fn readonly_sibling_stays_out_of_writable_edits() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let file = dir.path().join("acid.pact");
-    let bundle = readonly::bundle(SYNTH_SRC, "filter/res");
+    let bundle = readonly::bundle(pact::load_bundle(Path::new(SYNTH))?, "filter/res");
     std::fs::write(&file, serde_json::to_vec(&bundle)?)?;
     let view = json!({"files":{"acid.pact":philoop_agent::hash(&file)?},
         "score":{"instruments":{"acid":{"op":"pact","files":{"bundle":"acid.pact"},
@@ -693,7 +734,7 @@ fn save_plugin_bakes_tweaked_state_into_user_library_and_reloads_bit_identically
             "op": "add_track",
             "token": tok(&view_a),
             "kind": "instrument",
-            "pact_source": SYNTH_SRC,
+            "pact_file": SYNTH,
             "pact_ui": faceplate,
             "name": "Acid Sub",
         }),
@@ -844,7 +885,7 @@ fn save_plugin_bakes_tweaked_state_into_user_library_and_reloads_bit_identically
 fn preset_song(path: &std::path::Path) -> Result<(Desk, Value)> {
     let mut desk = Desk::default();
     let new = desk.request(&json!({"op":"new","path":path}), false)?;
-    let track=desk.request(&json!({"op":"add_track","token":tok(&new),"kind":"instrument","name":"Acid Sub","pact_source":SYNTH_SRC}),false)?;
+    let track=desk.request(&json!({"op":"add_track","token":tok(&new),"kind":"instrument","name":"Acid Sub","pact_file":SYNTH}),false)?;
     Ok((desk, track))
 }
 
@@ -933,7 +974,10 @@ fn preset_protects_working_saved_and_retained_inputs() -> Result<()> {
     reject(&mut cli, saved, false)?;
     let fresh = cli.request(&json!({"op":"open","path":song}), false)?;
     assert_eq!(pcm, cli.preview(tok(&fresh), &json!([0, 24000]))?);
-    let changed=cli.request(&json!({"op":"instrument","track":id,"token":tok(&fresh),"pact_source":SYNTH_SRC.replace("Acid Sub","Other Sub")}),false)?;
+    let changed = cli.request(
+        &json!({"op":"instrument","track":id,"token":tok(&fresh),"pact_file":WARM_SUB}),
+        false,
+    )?;
     assert!(changed["files"].get(pin).is_none());
     reject(&mut cli, saved, false)?;
     let undo = cli.request(

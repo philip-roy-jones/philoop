@@ -1,8 +1,8 @@
 //! Flat `wasm32` C-ABI v1 constants and limits for PACT (Portable Audio Core
 //! Technology) headless DSP modules.
 //!
-//! Any language targeting `wasm32-unknown-unknown` (the embedded `pact-lang`
-//! compiler, Rust, C, C++, Zig, or Faust) can emit a compliant `.wasm` binary.
+//! Any toolchain that can implement these exports and use only the permitted
+//! imports can target this ABI.
 
 /// Current PACT binary ABI version returned by `pact_abi_version`.
 pub const ABI_VERSION: u32 = 1;
@@ -19,12 +19,12 @@ pub const MAX_STATE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_TOOL_BYTES: usize = 1024 * 1024;
 /// Maximum formatted parameter string size in bytes.
 pub const MAX_FORMAT_BYTES: usize = 256;
-/// Maximum telemetry floats per readout call, matching OAC.
-pub use oac_spec::MAX_TELEMETRY_FLOATS;
+/// Maximum telemetry floats per readout call.
+pub use crate::manifest::MAX_TELEMETRY_FLOATS;
 /// Maximum frames per `pact_process` block.
 pub const MAX_BLOCK_FRAMES: u32 = 4096;
-/// Maximum audio channels per direction (in or out), matching OAC.
-pub use oac_spec::MAX_CHANNELS;
+/// Maximum audio channels per direction (in or out).
+pub use crate::manifest::MAX_CHANNELS;
 /// Maximum packed events per `pact_process` call.
 pub const MAX_EVENTS_PER_BLOCK: usize = 4096;
 /// Bytes of the transport record `pact_set_transport` receives.

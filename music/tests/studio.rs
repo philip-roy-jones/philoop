@@ -2030,39 +2030,14 @@ fn every_master_field_writes_on_a_new_song_and_undo_takes_the_row_away() -> Resu
     Ok(())
 }
 
-const TEMPO_GAIN: &str = r#"
-plugin "Tempo Gain" {
-    id: "org.philoop.test.tempo-gain",
-    kind: effect,
-}
-
-fn process(l: f32, r: f32) -> (f32, f32) {
-    let g = tempo / 240.0;
-    (l * g, r * g)
-}
-"#;
-
-const TEMPO_TONE: &str = r#"
-plugin "Tempo Tone" {
-    id: "org.philoop.test.tempo-tone",
-    kind: instrument,
-    voices: 2,
-}
-
-voice {
-    fn render(note: Note) -> (f32, f32) {
-        let y = note.gate * tempo / 1000.0;
-        (y, y)
-    }
-}
-"#;
-
-fn pact(dir: &Path, name: &str, source: &str) -> Result<(String, String)> {
-    let out = philoop_engine::pact::lang::compile(source).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+fn pact(dir: &Path, name: &str, fixture: &str) -> Result<(String, String)> {
+    let input = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../tests/fixtures/pact")
+        .join(format!("{fixture}.pact"));
     std::fs::create_dir_all(dir.join("Plugins"))?;
     let file = format!("Plugins/{name}.pact");
     let path = dir.join(&file);
-    std::fs::write(&path, serde_json::to_vec(&out.bundle)?)?;
+    std::fs::copy(input, &path)?;
     let pin = philoop_engine::batch::sha(&path)?;
     Ok((file, pin))
 }
@@ -2071,8 +2046,8 @@ fn pact(dir: &Path, name: &str, source: &str) -> Result<(String, String)> {
 fn pact_plugins_follow_the_songs_tempo_map() -> Result<()> {
     use philoop_music::playlist::Note;
     let dir = tempfile::tempdir()?;
-    let (gain, gain_pin) = pact(dir.path(), "tempo-gain", TEMPO_GAIN)?;
-    let (tone, tone_pin) = pact(dir.path(), "tempo-tone", TEMPO_TONE)?;
+    let (gain, gain_pin) = pact(dir.path(), "tempo-gain", "tempo-fx")?;
+    let (tone, tone_pin) = pact(dir.path(), "tempo-tone", "tempo-synth")?;
     let mut files = json!({"level.wav":wav(dir.path(), "level.wav", vec![0.25; 55200])?});
     files[gain.as_str()] = json!(gain_pin);
     files[tone.as_str()] = json!(tone_pin);
@@ -2153,8 +2128,8 @@ fn pact_plugins_follow_the_songs_tempo_map() -> Result<()> {
 fn plugin_song(dir: &Path, plugins: &[(&str, &str)], end_beat: u64, extra: Value) -> Result<Value> {
     let mut files = json!({});
     let mut effects = json!({});
-    for (name, source) in plugins {
-        let (bundle, pin) = pact(dir, name, source)?;
+    for (name, fixture) in plugins {
+        let (bundle, pin) = pact(dir, name, fixture)?;
         files[bundle.as_str()] = json!(pin);
         effects[*name] = json!({"op":"pact","files":{"bundle":bundle}});
     }
@@ -2178,23 +2153,12 @@ fn read_wav(path: &Path) -> Result<Vec<[f32; 2]>> {
     Ok(samples.as_chunks::<2>().0.to_vec())
 }
 
-const BAR_METER: &str = r#"
-plugin "Bar Meter" {
-    id: "org.philoop.test.bar-meter",
-    kind: effect,
-}
-
-fn process(l: f32, r: f32) -> (f32, f32) {
-    (bar * 0.01 + time_sig_num * 0.001 + bar_start * 0.0001, beat_phase(1.0))
-}
-"#;
-
 #[test]
 fn a_pact_plugin_hears_the_bar_meter_and_beat_of_every_frame() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let song = plugin_song(
         dir.path(),
-        &[("bars", BAR_METER)],
+        &[("bars", "bar-meter")],
         9,
         json!({"tempo":[[0,120],[4,60]],"meter":[3,4]}),
     )?;
@@ -2233,7 +2197,7 @@ fn a_pact_plugin_hears_the_bar_meter_and_beat_of_every_frame() -> Result<()> {
 #[test]
 fn a_new_meter_reaches_a_pact_plugin_in_loaded_playback() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let song = plugin_song(dir.path(), &[("bars", BAR_METER)], 12, json!({}))?;
+    let song = plugin_song(dir.path(), &[("bars", "bar-meter")], 12, json!({}))?;
     let db = dir.path().join("song.phlp");
     let v = create(&db, &song)?;
     let mut s = Session::open_native(&db, "musician", Stop::default())?;
@@ -2263,21 +2227,10 @@ fn hear_range(db: &Path, v: &Value, frames: u64) -> Result<Vec<[f32; 2]>> {
     )
 }
 
-const LOOP_METER: &str = r#"
-plugin "Loop Meter" {
-    id: "org.philoop.test.loop-meter",
-    kind: effect,
-}
-
-fn process(l: f32, r: f32) -> (f32, f32) {
-    (looping * 0.5, (loop_end - loop_start) * 0.01)
-}
-"#;
-
 #[test]
 fn a_pact_plugin_hears_the_loop_repeat_plays() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let song = plugin_song(dir.path(), &[("loops", LOOP_METER)], 8, json!({}))?;
+    let song = plugin_song(dir.path(), &[("loops", "loop-meter")], 8, json!({}))?;
     let db = dir.path().join("song.phlp");
     let v = create(&db, &song)?;
     assert_eq!(v["frames"], SONG);
@@ -2295,21 +2248,10 @@ fn a_pact_plugin_hears_the_loop_repeat_plays() -> Result<()> {
     Ok(())
 }
 
-const RENDER_MODE: &str = r#"
-plugin "Render Mode" {
-    id: "org.philoop.test.render-mode",
-    kind: effect,
-}
-
-fn process(l: f32, r: f32) -> (f32, f32) {
-    (offline * 0.25 + 0.125, playing * 0.5)
-}
-"#;
-
 #[test]
 fn an_export_renders_offline_and_playback_in_real_time() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let song = plugin_song(dir.path(), &[("mode", RENDER_MODE)], 4, json!({}))?;
+    let song = plugin_song(dir.path(), &[("mode", "render-mode")], 4, json!({}))?;
     let db = dir.path().join("song.phlp");
     let v = create(&db, &song)?;
     let wav = dir.path().join("export.wav");
@@ -2330,30 +2272,10 @@ fn an_export_renders_offline_and_playback_in_real_time() -> Result<()> {
     Ok(())
 }
 
-const TRACK_METER: &str = r#"
-plugin "Track Meter" {
-    id: "org.philoop.test.track-meter",
-    kind: effect,
-}
-
-state {
-    let told: f32 = 0.0;
-}
-
-fn track_changed() {
-    told = told + 1.0;
-}
-
-fn process(l: f32, r: f32) -> (f32, f32) {
-    let kind = on_audio * 0.0625 + on_instrument * 0.03125 + on_bus * 0.25 + on_return * 0.5 + on_master * 0.125;
-    (track_red + told * 0.001, kind + has_track_color * 0.002 + track_channels * 0.0001)
-}
-"#;
-
 #[test]
 fn a_pact_plugin_hears_its_track() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let (bundle, pin) = pact(dir.path(), "track-meter", TRACK_METER)?;
+    let (bundle, pin) = pact(dir.path(), "track-meter", "track-meter")?;
     let mut files = json!({});
     files[bundle.as_str()] = json!(pin);
     let fx = |id: &str| json!([id]);
@@ -2400,7 +2322,7 @@ fn a_pact_plugin_hears_its_track() -> Result<()> {
 #[test]
 fn a_track_rename_or_colour_reaches_a_playing_plugin() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let mut song = plugin_song(dir.path(), &[("track", TRACK_METER)], 8, json!({}))?;
+    let mut song = plugin_song(dir.path(), &[("track", "track-meter")], 8, json!({}))?;
     song["score"]["tracks"]["lead"]["color"] = json!("#336699");
     let db = dir.path().join("song.phlp");
     let v = create(&db, &song)?;
@@ -2431,21 +2353,8 @@ fn a_track_rename_or_colour_reaches_a_playing_plugin() -> Result<()> {
 fn steps_on_instruments_and_effects_reach_every_render_path() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let db = dir.path().join("steps.phlp");
-    let param = "param gain: pct = 0.5 (0.0..1.0)\n";
-    let (tone, pin) = pact(
-        dir.path(),
-        "tone",
-        &TEMPO_TONE
-            .replace("voice {", &format!("{param}voice {{"))
-            .replace("tempo / 1000.0", "gain"),
-    )?;
-    let (fx, fxpin) = pact(
-        dir.path(),
-        "g",
-        &TEMPO_GAIN
-            .replace("fn process", &format!("{param}fn process"))
-            .replace("tempo / 240.0", "gain"),
-    )?;
+    let (tone, pin) = pact(dir.path(), "tone", "step-tone")?;
+    let (fx, fxpin) = pact(dir.path(), "g", "gain")?;
     let song = json!({"files":{tone.clone():pin,fx.clone():fxpin},"score":{
         "tempo":[[0,120]],"tracks":{"keys":{"kind":"instrument","position":0,"name":"keys","effects":["amp"]}},
         "instruments":{"keys":{"op":"pact","files":{"bundle":tone},"automation":{"gain":{"mode":"step","points":[[0,0.25],[129,0.75]]}}}},
