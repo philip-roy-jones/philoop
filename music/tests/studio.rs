@@ -9,8 +9,7 @@ use std::path::Path;
 
 #[path = "../../tests/fixtures/pact_render.rs"]
 mod pact_render;
-static RENDERS: pact_render::RenderGate =
-    pact_render::RenderGate::new(pact_render::INTEL_MAC || cfg!(windows));
+use pact_render::RENDERS;
 
 const RATE: u32 = 48000;
 const SONG: u64 = 192000;

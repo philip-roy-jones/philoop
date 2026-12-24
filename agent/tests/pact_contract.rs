@@ -13,7 +13,7 @@ use std::{collections::BTreeMap, fs};
 
 #[path = "../../tests/fixtures/pact_render.rs"]
 mod pact_render;
-static RENDERS: pact_render::RenderGate = pact_render::RenderGate::new(pact_render::INTEL_MAC);
+use pact_render::RENDERS;
 #[path = "../../tests/fixtures/readonly.rs"]
 mod readonly;
 

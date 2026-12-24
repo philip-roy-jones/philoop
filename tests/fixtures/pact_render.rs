@@ -1,11 +1,14 @@
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
 
-pub const INTEL_MAC: bool = cfg!(all(target_os = "macos", target_arch = "x86_64"));
+pub static RENDERS: RenderGate = RenderGate::new(cfg!(any(
+    windows,
+    all(target_os = "macos", target_arch = "x86_64")
+)));
 
 pub struct RenderGate(Option<RwLock<()>>);
 
 impl RenderGate {
-    pub const fn new(isolate: bool) -> Self {
+    const fn new(isolate: bool) -> Self {
         Self(if isolate { Some(RwLock::new(())) } else { None })
     }
 
