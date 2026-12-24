@@ -1114,6 +1114,27 @@ fn gain_stage_matches_the_track_width() {
     }
 }
 
+fn queue_bypass_pairs(d: &mut Desktop, track: &str, light: &str) {
+    let chain = effects(d, track);
+    let prior = token(d);
+    let (_hold, deferred) = std::sync::mpsc::channel();
+    let replies = std::mem::replace(&mut d.app.bridge.events, deferred);
+    for _ in 0..2 {
+        click(d, light);
+        assert_ne!(effects(d, track), chain);
+        click(d, light);
+        assert_eq!(effects(d, track), chain);
+        assert!(d.app.pages.saves.active() && d.app.bridge.unsettled());
+    }
+    d.app.bridge.events = replies;
+    settle(d, &prior);
+    let (id, seq) = prior.rsplit_once('.').unwrap();
+    assert_eq!(
+        token(d),
+        format!("{id}.{}", seq.parse::<u64>().unwrap() + 4)
+    );
+}
+
 #[test]
 fn patch_moves_and_automation_keep_the_running_mix() {
     let mut d = open();
@@ -1130,17 +1151,7 @@ fn patch_moves_and_automation_keep_the_running_mix() {
     compare(&d.pull(1024), &first[256..1280]);
     let chain = effects(&d, "keys");
     assert_eq!(chain[0], "colour");
-    let prior = token(&d);
-    let db = lock_writer(&d);
-    for _ in 0..2 {
-        pause(&mut d);
-        click(&mut d, "mixer-slot-light-1");
-        pause(&mut d);
-        click(&mut d, "mixer-slot-light-1");
-        assert_eq!(effects(&d, "keys"), chain);
-    }
-    drop(db);
-    settle(&mut d, &prior);
+    queue_bypass_pairs(&mut d, "keys", "mixer-slot-light-1");
     assert_eq!(effects(&d, "keys"), chain);
     eprintln!("Rapid reroute state {}", d.status());
     assert_eq!(epoch, d.status()["epoch"]);
@@ -1558,15 +1569,7 @@ fn lab_automate() {
     settle(&mut d, &t);
     a.extend(d.pull(1024));
     lab_clock(&d, &e, 2048);
-    let lock = lock_writer(&d);
-    for _ in 0..2 {
-        pause(&mut d);
-        click(&mut d, "mixer-slot-light-2");
-        pause(&mut d);
-        click(&mut d, "mixer-slot-light-2");
-    }
-    drop(lock);
-    saved(&mut d);
+    queue_bypass_pairs(&mut d, "probe", "mixer-slot-light-2");
     eprintln!(
         "4 rapid edits epoch {} token {} rack {}",
         e,
