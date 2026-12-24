@@ -165,10 +165,10 @@ fn a_playlist_song_shows_its_tracks_and_clips() {
     let strip = &s.tracks[d.app.track(s)];
     assert_eq!((strip.id.as_str(), strip.name.as_str()), ("keys", "Keys"));
     assert_eq!(strip.instrument, None);
-    let reference = d.reference();
+    let reference = d.prefix(9600);
     d.space();
     d.wait(|s| s.playing());
-    compare(&d.pull(9600), &reference[..9600]);
+    compare(&d.pull(9600), &reference);
     d.space();
     assert!(!d.app.playing());
 }
@@ -243,7 +243,7 @@ fn project_settings_regroup_bars_until_undo() {
 #[test]
 fn a_new_meter_keeps_playback_running() {
     let mut d = open();
-    let reference = d.reference();
+    let reference = d.prefix(9600);
     d.space();
     compare(&d.pull(4800), &reference[..4800]);
     let t = token(&d);

@@ -527,14 +527,6 @@ fn undo(d: &mut Desktop) {
     super::pages::settle(d, &t);
 }
 
-fn hear(d: &mut Desktop) {
-    let expected = d.reference();
-    d.space();
-    d.wait(|a| a.playing() && !a.pending());
-    compare(&d.pull(4800), &expected[..4800]);
-    d.space();
-}
-
 #[test]
 fn instruments_and_effects_load_by_double_click_or_a_drag_onto_a_window() {
     let mut d = super::untitled::launch();
@@ -824,14 +816,14 @@ fn preview_cannot_replace_a_song_and_stop_cancels_its_deferred_start() {
 #[test]
 fn stop_and_play_replace_an_in_flight_song_start() {
     let mut d = super::pages::open();
-    let expected = d.reference();
+    let expected = d.prefix(4800);
     interrupt_start(&mut d, Desktop::space, |d| {
         d.space();
         d.space();
     });
     d.check();
     assert!(d.app.playing() && !d.app.playing_file());
-    compare(&d.pull(4800), &expected[..4800]);
+    compare(&d.pull(4800), &expected);
 }
 
 #[test]

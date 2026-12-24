@@ -115,21 +115,36 @@ pub fn fader(gain: f64) -> f64 {
     gain * philoop_music::mixer::fl_volume_gain(100. / 128.) * std::f64::consts::FRAC_1_SQRT_2
 }
 
-fn bars(list: &mut Playlist, track: &str, name: &str, events: &BTreeMap<String, Note>) {
+#[derive(Clone, Copy)]
+pub enum Patterns {
+    Independent,
+    Linked,
+}
+
+fn bars(
+    list: &mut Playlist,
+    track: &str,
+    name: &str,
+    events: &BTreeMap<String, Note>,
+    patterns: Patterns,
+) {
     for bar in 0..8 {
         let id = format!("{track}.{}", bar + 1);
-        list.patterns.insert(
-            id.clone(),
-            Pattern {
+        let pattern = match patterns {
+            Patterns::Independent => id.clone(),
+            Patterns::Linked => format!("{track}.1"),
+        };
+        list.patterns
+            .entry(pattern.clone())
+            .or_insert_with(|| Pattern {
                 name: name.into(),
                 events: events.clone(),
                 color: None,
-            },
-        );
+            });
         list.placements.insert(
-            id.clone(),
+            id,
             Placement {
-                pattern: id,
+                pattern,
                 tick: bar * BAR,
                 track: track.into(),
                 ..Default::default()
@@ -139,6 +154,10 @@ fn bars(list: &mut Playlist, track: &str, name: &str, events: &BTreeMap<String, 
 }
 
 pub fn score(root: &Path, media: &str) -> Result<(Value, Value)> {
+    score_with_drums(root, media, Patterns::Independent)
+}
+
+fn score_with_drums(root: &Path, media: &str, drums: Patterns) -> Result<(Value, Value)> {
     let dir = root.join(media);
     fs::create_dir_all(&dir)?;
     let mut score = json!({"tempo":[[0,BPM]],"tracks":{},"takes":{},"clips":{},
@@ -195,7 +214,7 @@ pub fn score(root: &Path, media: &str) -> Result<(Value, Value)> {
                 (format!("{id}-{step}"), note)
             })
             .collect();
-        bars(&mut list, &id, name, &events);
+        bars(&mut list, &id, name, &events, drums);
     }
     score["tracks"]["keys"]["effects"] = json!(["colour"]);
     score["effects"]["colour"] = json!({"op":"patch","graph":{"nodes":{
@@ -218,7 +237,7 @@ pub fn score(root: &Path, media: &str) -> Result<(Value, Value)> {
             (format!("key{i}"), note)
         })
         .collect();
-    bars(&mut list, "keys", "Keys", &chord);
+    bars(&mut list, "keys", "Keys", &chord, Patterns::Independent);
     list.markers.insert("Opening".into(), 0);
     list.markers.insert("Turn".into(), 4 * BAR);
     score["playlist"] = serde_json::to_value(list)?;
@@ -226,11 +245,15 @@ pub fn score(root: &Path, media: &str) -> Result<(Value, Value)> {
 }
 
 pub fn create(path: &Path) -> Result<()> {
+    create_with_drums(path, Patterns::Independent)
+}
+
+pub fn create_with_drums(path: &Path, drums: Patterns) -> Result<()> {
     let root = path
         .parent()
         .ok_or_else(|| anyhow::anyhow!("Missing folder"))?;
     let media = format!("philoop-{}", uuid::Uuid::new_v4().simple());
-    let (score, files) = score(root, &media)?;
+    let (score, files) = score_with_drums(root, &media, drums)?;
     philoop_music::project(
         path,
         json!({"op":"create","rate":RATE,"score":score,"files":files,"shared":true}),
