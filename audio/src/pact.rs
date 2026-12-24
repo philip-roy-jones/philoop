@@ -3,7 +3,7 @@
 //!
 //! Live `Session` playback and offline `Batch` rendering share the same
 //! processing path and sample-accurate event timing.
-use crate::session::{Controls, Effect, Playhead, MIX_FRAMES};
+use crate::session::{Controls, Effect, Fault, Playhead, MIX_FRAMES};
 use anyhow::{ensure, Context, Result};
 use pact_host::{HostConfig, PactEngine, PactInstance};
 use pact_spec::{
@@ -768,13 +768,22 @@ impl PactEffect {
         len as usize
     }
 
-    fn render(&mut self, mut position: u64, mut frames: &mut [[f32; 2]], tail: bool) {
-        if self.bypassed || self.inst.fault().is_some() {
-            return;
+    fn render(
+        &mut self,
+        mut position: u64,
+        mut frames: &mut [[f32; 2]],
+        tail: bool,
+    ) -> Result<(), (usize, Fault)> {
+        if self.bypassed {
+            return Ok(());
+        }
+        if self.inst.fault().is_some() {
+            return Err((0, Fault::Plugin));
         }
         if let Some(port) = &mut self.feedback {
             port.apply(&mut self.inst);
         }
+        let mut valid = 0;
         while !frames.is_empty() {
             let limit = frames.len().min(MIX_FRAMES);
             let len = if tail {
@@ -808,13 +817,15 @@ impl PactEffect {
             }
             self.pending.clear();
             if result.is_err() {
-                return;
+                return Err((valid, Fault::Plugin));
             }
+            valid += len;
             if !tail {
                 position = position.saturating_add(len as u64);
             }
             frames = rest;
         }
+        Ok(())
     }
 }
 
@@ -823,30 +834,48 @@ impl Controls for PactEffect {
         self.control_names.clone()
     }
 
-    fn set(&mut self, index: usize, value: f32, _ramp: u32) {
+    fn set(&mut self, index: usize, value: f64, _ramp: u32) {
         if let Some(&id) = self.control_ids.get(index) {
-            if let (Ok(()), Some(port)) = (
-                self.inst.set_param(id, f64::from(value)),
-                &mut self.feedback,
-            ) {
-                port.set(id, f64::from(value));
+            if let (Ok(()), Some(port)) = (self.inst.set_param(id, value), &mut self.feedback) {
+                port.set(id, value);
             }
         }
     }
 }
 
 impl Effect for PactEffect {
+    fn latency_samples(&self) -> u32 {
+        if self.bypassed {
+            0
+        } else {
+            self.inst.manifest().latency_samples
+        }
+    }
+
     fn tick(&mut self, position: u64, mut input: [f32; 2]) -> [f32; 2] {
-        self.process_block(position, std::slice::from_mut(&mut input));
+        if self
+            .process_block(position, std::slice::from_mut(&mut input))
+            .is_err()
+        {
+            return [0.; 2];
+        }
         input
     }
 
-    fn process_block(&mut self, position: u64, frames: &mut [[f32; 2]]) {
-        self.render(position, frames, false);
+    fn process_block(
+        &mut self,
+        position: u64,
+        frames: &mut [[f32; 2]],
+    ) -> Result<(), (usize, Fault)> {
+        self.render(position, frames, false)
     }
 
-    fn process_tail(&mut self, position: u64, frames: &mut [[f32; 2]]) {
-        self.render(position, frames, true);
+    fn process_tail(
+        &mut self,
+        position: u64,
+        frames: &mut [[f32; 2]],
+    ) -> Result<(), (usize, Fault)> {
+        self.render(position, frames, true)
     }
 
     fn relocate(&mut self, position: u64) {
@@ -1085,19 +1114,20 @@ impl Controls for PactInstrument {
         self.control_names.clone()
     }
 
-    fn set(&mut self, index: usize, value: f32, _ramp: u32) {
+    fn set(&mut self, index: usize, value: f64, _ramp: u32) {
         if let Some(&id) = self.control_ids.get(index) {
-            if let (Ok(()), Some(port)) = (
-                self.inst.set_param(id, f64::from(value)),
-                &mut self.feedback,
-            ) {
-                port.set(id, f64::from(value));
+            if let (Ok(()), Some(port)) = (self.inst.set_param(id, value), &mut self.feedback) {
+                port.set(id, value);
             }
         }
     }
 }
 
 impl Effect for PactInstrument {
+    fn latency_samples(&self) -> u32 {
+        self.inst.manifest().latency_samples
+    }
+
     fn tick(&mut self, position: u64, input: [f32; 2]) -> [f32; 2] {
         self.tick_span(position, input, 1)
     }
@@ -1111,8 +1141,21 @@ impl Effect for PactInstrument {
         [input[0] + out[0], input[1] + out[1]]
     }
 
-    fn process_block(&mut self, mut position: u64, mut frames: &mut [[f32; 2]]) {
-        while !frames.is_empty() && self.ensure_chunk(position, frames.len()) {
+    fn process_block(
+        &mut self,
+        mut position: u64,
+        mut frames: &mut [[f32; 2]],
+    ) -> Result<(), (usize, Fault)> {
+        let total = frames.len();
+        while !frames.is_empty() {
+            let remaining = if self.ringing {
+                frames.len().min(INSTRUMENT_LOOKAHEAD)
+            } else {
+                frames.len()
+            };
+            if !self.ensure_chunk(position, remaining) {
+                return Err((total - frames.len(), Fault::Plugin));
+            }
             let len = frames.len().min(self.buf_len - self.buf_pos);
             let (chunk, rest) = frames.split_at_mut(len);
             let range = self.buf_pos..self.buf_pos + len;
@@ -1123,9 +1166,20 @@ impl Effect for PactInstrument {
                 frame[1] += right[i];
             }
             self.buf_pos += len;
-            position = position.saturating_add(len as u64);
+            if !self.ringing {
+                position = position.saturating_add(len as u64);
+            }
             frames = rest;
         }
+        Ok(())
+    }
+
+    fn process_tail(
+        &mut self,
+        position: u64,
+        frames: &mut [[f32; 2]],
+    ) -> Result<(), (usize, Fault)> {
+        self.process_block(position, frames)
     }
 
     fn reset(&mut self) {
@@ -1287,8 +1341,8 @@ fn instrument_blocks_match_spans_across_buffered_audio_and_tempo_changes() -> Re
     }
     crate::callback_tests::assert_no_alloc(|| {
         actual[0] = synth.tick_span(0, actual[0], 17);
-        synth.process_block(1, &mut actual[1..4]);
-        synth.process_block(4, &mut actual[4..]);
+        synth.process_block(1, &mut actual[1..4]).unwrap();
+        synth.process_block(4, &mut actual[4..]).unwrap();
     });
     assert_ne!(actual, input);
     assert_eq!(
@@ -1326,9 +1380,9 @@ fn one_instrument_call_spans_the_mixer_block_without_shifting_notes() -> Result<
     let mut reference = open()?;
     let mut output = [[0.; 2]; MIX_FRAMES];
     let mut split = output;
-    reference.process_block(0, &mut split[..64]);
-    reference.process_block(64, &mut split[64..]);
-    crate::callback_tests::assert_no_alloc(|| synth.process_block(0, &mut output));
+    reference.process_block(0, &mut split[..64]).unwrap();
+    reference.process_block(64, &mut split[64..]).unwrap();
+    crate::callback_tests::assert_no_alloc(|| synth.process_block(0, &mut output).unwrap());
     assert_eq!((synth.buf_start, synth.buf_len), (0, MIX_FRAMES));
     assert_eq!(synth.cursor, events.len());
     assert!(synth.held.is_empty());
@@ -1362,7 +1416,7 @@ fn instrument_splits_before_events_would_overflow_after_a_seek() -> Result<()> {
     let mut output = [[0.; 2]; MIX_FRAMES];
     synth.relocate(1);
     assert_eq!(synth.frame_events.len(), 1);
-    crate::callback_tests::assert_no_alloc(|| synth.process_block(1, &mut output));
+    crate::callback_tests::assert_no_alloc(|| synth.process_block(1, &mut output).unwrap());
     assert_eq!((synth.buf_start, synth.buf_len), (65, MIX_FRAMES - 64));
     assert_eq!(synth.cursor, MAX_EVENTS_PER_BLOCK + 1);
     assert!(output[..64].iter().flatten().all(|&s| s == 0.));
@@ -1371,6 +1425,43 @@ fn instrument_splits_before_events_would_overflow_after_a_seek() -> Result<()> {
     assert!(
         PactInstrument::open(&bundle, 48000, excessive, None, None, HostInfo::default()).is_err()
     );
+    Ok(())
+}
+
+#[test]
+fn plugin_faults_report_the_first_failed_chunk_and_latch_until_reset() -> Result<()> {
+    let fx = serde_json::from_slice(include_bytes!(
+        "../../tests/fixtures/pact/error-effect.pact"
+    ))?;
+    let synth = serde_json::from_slice(include_bytes!(
+        "../../tests/fixtures/pact/error-instrument.pact"
+    ))?;
+    let host = HostInfo {
+        time: Tempo::new([(0, 120., 0.), (37, 60., 37. / 24000.)])?,
+        ..HostInfo::default()
+    };
+    let mut fx = PactEffect::open(&fx, 48000, None, None, host.clone(), false)?;
+    let mut synth = PactInstrument::open(&synth, 48000, vec![], None, None, host)?;
+    for processor in [&mut fx as &mut dyn Effect, &mut synth] {
+        let mut audio = [[0.25; 2]; MIX_FRAMES];
+        assert_eq!(
+            processor.process_block(0, &mut audio),
+            Err((37, Fault::Plugin))
+        );
+        crate::callback_tests::assert_no_alloc(|| {
+            assert_eq!(
+                processor.process_block(128, &mut audio),
+                Err((0, Fault::Plugin))
+            );
+        });
+        processor.reset();
+        processor.process_block(0, &mut audio[..12]).unwrap();
+        processor.ring_out();
+        assert_eq!(
+            processor.process_tail(11, &mut audio),
+            Err((0, Fault::Plugin))
+        );
+    }
     Ok(())
 }
 
@@ -1390,7 +1481,7 @@ fn effect_batches_stereo_and_steps_until_tempo_and_block_boundaries() -> Result<
     let mut frames = input;
     crate::callback_tests::assert_no_alloc(|| {
         fx.relocate(11);
-        fx.process_block(11, &mut frames);
+        fx.process_block(11, &mut frames).unwrap();
     });
     assert_eq!(fx.process_calls, 3, "24, 128, then 7 frames");
     for (i, frame) in frames.iter().enumerate() {
@@ -1405,7 +1496,7 @@ fn effect_batches_stereo_and_steps_until_tempo_and_block_boundaries() -> Result<
     }
     fx.ring_out();
     let mut tail = [[0.5, -0.25]; 3];
-    fx.process_tail(169, &mut tail);
+    fx.process_tail(169, &mut tail).unwrap();
     assert_eq!(tail, [[0.5, -0.25]; 3]);
     assert_eq!(fx.process_calls, 6, "the transport holds at frame 169");
     assert_eq!(fx.tick(170, [1.; 2]), [0.5; 2]);
@@ -1421,7 +1512,7 @@ fn effect_keeps_a_full_frame_of_steps_together_after_relocation() -> Result<()> 
         .with_automation(&json!({"gain":{"points":points}}))?;
     fx.relocate(0);
     let mut frames = [[1.; 2]; 8];
-    fx.process_block(0, &mut frames);
+    fx.process_block(0, &mut frames).unwrap();
     assert_eq!(fx.process_calls, 2);
     assert_eq!(frames[..4], [[0.5; 2]; 4]);
     assert_eq!(frames[4..], [[0.25; 2]; 4]);

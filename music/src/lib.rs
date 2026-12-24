@@ -164,7 +164,7 @@ impl Session {
             return Ok(());
         };
         audio
-            .update(&self.score, keys, solo_changed, version)
+            .update(&self.score, keys, solo_changed, version, None)
             .or_else(|_| audio.rebuild(&self.score, version))
     }
     fn audio(&mut self) -> Result<&mut Audio> {
@@ -746,6 +746,7 @@ impl Session {
                                             keys,
                                             self.score.silenced != score.silenced,
                                             next,
+                                            Some(&self.score),
                                         )
                                         .or_else(|_| audio.rebuild(&score, next)),
                                     None => audio.rebuild(&score, next),
@@ -792,10 +793,7 @@ impl Session {
             self.stop.stop();
             self.release();
             v["kind"] = json!("error");
-            v["error"] = json!(format!(
-                "audio execution failed at {}: {:?}",
-                status.fault_at, status.fault
-            ));
+            v["error"] = json!(audio::playback_error(&status));
             out.push(v)
         }
         out

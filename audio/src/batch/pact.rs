@@ -10,7 +10,13 @@ use store::Product;
 pub(super) fn load(job: &Job, node: &Value, root: &Path) -> Result<pact_spec::PluginBundle> {
     let rel = text(&node["files"], "bundle");
     let path = store::input(&root.canonicalize()?, rel)?;
-    runtime::load_pinned(&path, job.hashes[rel].as_str().context("missing PACT pin")?)
+    let bundle =
+        runtime::load_pinned(&path, job.hashes[rel].as_str().context("missing PACT pin")?)?;
+    ensure!(
+        bundle.manifest.latency_samples as usize <= crate::session::MAX_PLUGIN_LATENCY,
+        "PACT latency exceeds the mixer limit"
+    );
+    Ok(bundle)
 }
 
 pub(super) fn process(
@@ -25,6 +31,10 @@ pub(super) fn process(
     let in_ch = if is_instrument { 0u32 } else { 2u32 };
     let out_ch = 2u32;
     let frames = job.frames;
+    let latency = bundle.manifest.latency_samples as usize;
+    let total = frames
+        .checked_add(latency)
+        .context("PACT render too long")?;
     let block_size = 128usize;
 
     let compiled = runtime::shared_engine()?.compile_bundle(&bundle)?;
@@ -55,7 +65,7 @@ pub(super) fn process(
     runtime::sort_timeline_events(&mut events);
 
     let mut out = Signal::new(2, frames)?;
-    let mut zero_in = vec![0.0f32; block_size];
+    let zero_in = vec![0.0f32; block_size];
     let mut out_l = vec![0.0f32; block_size];
     let mut out_r = vec![0.0f32; block_size];
     let mut block_events = Vec::new();
@@ -63,20 +73,31 @@ pub(super) fn process(
     let time = runtime::Tempo::read(node.get("tempo"), node.get("meter"))?;
 
     let mut start = 0usize;
-    while start < frames {
-        let (_, count) = time.run(start as u64, (frames - start).min(block_size));
-        let count = runtime::event_span(&events[ev_idx..], 0, start as u64, count);
-        let transport = time.transport_for(&inst, start as u64, job.rate as f64, true, None);
-        let end = (start + count) as u64;
+    while start < total {
+        let draining = start >= frames;
+        let position = start.min(frames - 1) as u64;
         block_events.clear();
-        while let Some(te) = events.get(ev_idx) {
-            if te.frame >= end {
-                break;
+        let count = if draining {
+            if inst.receives_transport() {
+                1
+            } else {
+                (total - start).min(block_size)
             }
-            let local_frame = (te.frame - start as u64) as u32;
-            block_events.push(runtime::with_event_frame(te.event, local_frame));
-            ev_idx += 1;
-        }
+        } else {
+            let (_, count) = time.run(position, (frames - start).min(block_size));
+            let count = runtime::event_span(&events[ev_idx..], 0, position, count);
+            let end = (start + count) as u64;
+            while let Some(te) = events.get(ev_idx) {
+                if te.frame >= end {
+                    break;
+                }
+                let local_frame = (te.frame - position) as u32;
+                block_events.push(runtime::with_event_frame(te.event, local_frame));
+                ev_idx += 1;
+            }
+            count
+        };
+        let transport = time.transport_for(&inst, position, job.rate as f64, true, None);
 
         if is_instrument {
             inst.process(
@@ -87,7 +108,7 @@ pub(super) fn process(
                 &transport,
             )?;
         } else {
-            let (in_l, in_r): (&[f32], &[f32]) = match input {
+            let (in_l, in_r): (&[f32], &[f32]) = match input.filter(|_| !draining) {
                 Some(sig) if sig.channels >= 2 => (
                     &sig.row(0)[start..start + count],
                     &sig.row(1)[start..start + count],
@@ -96,10 +117,7 @@ pub(super) fn process(
                     &sig.row(0)[start..start + count],
                     &sig.row(0)[start..start + count],
                 ),
-                _ => {
-                    zero_in[..count].fill(0.0);
-                    (&zero_in[..count], &zero_in[..count])
-                }
+                _ => (&zero_in[..count], &zero_in[..count]),
             };
             inst.process(
                 &[in_l, in_r],
@@ -110,8 +128,12 @@ pub(super) fn process(
             )?;
         }
 
-        out.row_mut(0)[start..start + count].copy_from_slice(&out_l[..count]);
-        out.row_mut(1)[start..start + count].copy_from_slice(&out_r[..count]);
+        if start + count > latency {
+            let skip = latency.saturating_sub(start);
+            let range = start + skip - latency..start + count - latency;
+            out.row_mut(0)[range.clone()].copy_from_slice(&out_l[skip..count]);
+            out.row_mut(1)[range].copy_from_slice(&out_r[skip..count]);
+        }
         start += count;
     }
 

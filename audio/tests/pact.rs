@@ -19,6 +19,56 @@ fn parity_synth() -> pact::spec::PluginBundle {
 }
 
 #[test]
+fn pact_batch_aligns_delayed_inserts_through_the_last_frame() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("song");
+    let store = dir.path().join("store");
+    fs::create_dir(&root)?;
+    fs::write(
+        root.join("source.pact"),
+        include_bytes!("../../tests/fixtures/pact/bar-meter.pact"),
+    )?;
+    fs::write(
+        root.join("delay.pact"),
+        include_bytes!("../../tests/fixtures/pact/delay.pact"),
+    )?;
+    for frames in [31, 411] {
+        let project = json!({
+            "format":"philoop.graph/1","rate":48000,"frames":frames,"output":"second",
+            "nodes":{
+                "source":{"op":"pact","files":{"bundle":"source.pact"}},
+                "first":{"op":"pact","files":{"bundle":"delay.pact"},"inputs":{"audio":"source"}},
+                "second":{"op":"pact","files":{"bundle":"delay.pact"},"inputs":{"audio":"first"}}
+            }
+        });
+        let (rendered, _) = batch::local::run(
+            &json!({"action":"render","project":project,"root":root,"store":store}),
+            |_| bail!("unexpected kernel"),
+        )?;
+        let manifest = Path::new(rendered["manifest"].as_str().unwrap());
+        let source = batch::local::audio(manifest, "source", [0, frames])?;
+        assert_ne!(source.row(0)[0], 0.);
+        assert_ne!(source.row(1)[0], source.row(1)[frames - 1]);
+        for target in ["first", "second"] {
+            let delayed = batch::local::audio(manifest, target, [0, frames])?;
+            assert_eq!(delayed.data, source.data, "{target} at {frames} frames");
+        }
+        let (_, preview) = batch::local::run(
+            &json!({
+                "action":"preview","fresh":true,"project":project,"root":root,"store":store,
+                "targets":["second"],"windows":[[frames-9,frames]]
+            }),
+            |_| bail!("unexpected kernel"),
+        )?;
+        assert_eq!(
+            preview["second"].data,
+            source.slice([frames - 9, frames])?.data
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn pact_session_and_batch_are_bit_identical_for_instrument_plus_effect() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let proj_dir = dir.path().join("song");

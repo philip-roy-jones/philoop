@@ -238,7 +238,7 @@ fn subscribed_streams_use_the_playing_instance_without_audio_heap_calls() -> any
     assert!(reader.poll("peak").is_none());
     assert!(reader.poll("peak").is_none());
     assert!(reader.preview("filter/cutoff", 1100.));
-    crate::callback_tests::assert_no_alloc(|| instrument.process_block(0, &mut samples));
+    crate::callback_tests::assert_no_alloc(|| instrument.process_block(0, &mut samples).unwrap());
     let levels = reader.poll("peak").expect("plugin telemetry");
     assert_eq!(levels.len(), 2);
     assert!(levels.iter().all(|sample| sample.is_finite()));
@@ -261,7 +261,7 @@ fn drag_previews_coalesce_and_are_discarded_on_restart() -> anyhow::Result<()> {
         assert!(editor.preview("gain", i as f64 / 1000.));
     }
     let mut block = [[1.; 2]; 128];
-    crate::callback_tests::assert_no_alloc(|| effect.process_block(1, &mut block));
+    crate::callback_tests::assert_no_alloc(|| effect.process_block(1, &mut block).unwrap());
     assert_eq!(block, [[0.75; 2]; 128]);
     assert_eq!(editor.parameter("gain"), Some(0.75));
     editor.cancel_preview("gain");

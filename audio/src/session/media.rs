@@ -687,7 +687,7 @@ impl Bank {
         if !e.state.playing {
             return Ok(());
         }
-        self.sync_at(e.state.position, e.route.solo.as_ref(), &|| false)
+        self.sync_at(e.input().position, e.route.solo.as_ref(), &|| false)
     }
     pub fn sync_at(
         &self,

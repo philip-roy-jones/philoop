@@ -7,7 +7,7 @@ pub(super) enum Change {
     Mix(usize, f32, u32),
     Sends(usize, Option<Vec<(usize, f32)>>),
     Insert(usize, Option<Box<dyn Effect>>, Option<usize>),
-    Control(usize, usize, f32, u32),
+    Control(usize, usize, f64, u32),
     Meter(usize),
     /// The info rides back with the retired command, never freed here.
     Track(usize, Box<crate::pact::spec::TrackInfo>),
@@ -123,6 +123,9 @@ impl Bus {
         self.sum[offset][0] += x[0] as f64;
         self.sum[offset][1] += x[1] as f64;
     }
+    pub fn delay_hits(&mut self, delays: &mut latency::Delays, len: usize) {
+        delays.local(&mut self.sum[..len]);
+    }
     pub fn reset(&mut self) {
         if let Some(e) = &mut self.effect {
             e.reset();
@@ -155,39 +158,55 @@ impl Bus {
         }
     }
     /// Render the finite prefix. Keep the original sums for the dry path.
-    pub fn process(&mut self, pos: u64, tail: bool, frames: &mut [Stereo]) -> usize {
+    pub fn process(
+        &mut self,
+        pos: u64,
+        tail: bool,
+        frames: &mut [Stereo],
+        mut delays: Option<&mut latency::Delays>,
+        clock: &latency::Clock,
+    ) -> Result<(), (usize, Fault)> {
         // SAFETY: Casting a finite f64 sum to stereo f32 can overflow. An insert
         //   may discard its input entirely, so validate before calling it.
         let mut len = frames.len();
+        let mut result = Ok(());
         for (i, frame) in frames.iter_mut().enumerate() {
             *frame = self.sum[i].map(|v| v as f32);
             if !finite(*frame) {
                 len = i;
+                result = Err((i, Fault::NonFinite));
                 break;
             }
         }
         if len == 0 {
-            return 0;
+            return result;
         }
-        let frames = &mut frames[..len];
         if let Some(effect) = &mut self.effect {
-            if tail {
-                effect.process_tail(pos, frames);
+            let lag = delays.as_ref().map_or(0, |d| d.lag());
+            let processed = if lag != 0 {
+                clock.process(lag, effect.as_mut(), &mut frames[..len])
+            } else if tail {
+                effect.process_tail(pos, &mut frames[..len])
             } else {
-                effect.process_block(pos, frames);
+                effect.process_block(pos, &mut frames[..len])
+            };
+            if let Err((valid, cause)) = processed {
+                len = if valid < len { valid } else { 0 };
+                result = Err((len, cause));
             }
         }
-        for (i, frame) in frames.iter_mut().enumerate() {
+        for (i, frame) in frames[..len].iter_mut().enumerate() {
             if !finite(*frame) {
-                return i;
+                return Err((i, Fault::NonFinite));
             }
             let dry = std::mem::take(&mut self.sum[i]);
+            let dry = delays.as_mut().map_or(dry, |d| d.dry(dry));
             *frame = self.trim(dry, *frame);
             if !finite(*frame) {
-                return i;
+                return Err((i, Fault::NonFinite));
             }
         }
-        len
+        result
     }
     fn trim(&mut self, dry: [f64; 2], mut x: Stereo) -> Stereo {
         if self.wet_elapsed < self.wet_length {
@@ -337,8 +356,8 @@ impl Controls for Patch {
             .filter_map(|name| self.graph.control(name).map(|i| (name.clone(), i)))
             .collect()
     }
-    fn set(&mut self, index: usize, value: f32, ramp: u32) {
-        self.graph.set(index, value, ramp.into());
+    fn set(&mut self, index: usize, value: f64, ramp: u32) {
+        self.graph.set(index, value as f32, ramp.into());
     }
 }
 
@@ -395,7 +414,7 @@ fn child_patch_failure_silences_the_first_invalid_frame_before_parent_can_mask_i
         vec![Edit::Control {
             id: 2,
             name: "x".into(),
-            value: 2. * f32::MAX.sqrt(),
+            value: f64::from(2. * f32::MAX.sqrt()),
             ramp: 8,
         }],
     )?;

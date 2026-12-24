@@ -124,7 +124,11 @@ fn insert_blocks_follow_sends_mix_ramps_and_transport_boundaries() -> Result<()>
         fn tick(&mut self, _: u64, _: [f32; 2]) -> [f32; 2] {
             unreachable!("the mixer should dispatch whole blocks")
         }
-        fn process_block(&mut self, position: u64, frames: &mut [[f32; 2]]) {
+        fn process_block(
+            &mut self,
+            position: u64,
+            frames: &mut [[f32; 2]],
+        ) -> Result<(), (usize, Fault)> {
             assert!(matches!(
                 (position, frames.len()),
                 (10, 5) | (15, 3) | (10, 4) | (14, 4)
@@ -132,6 +136,7 @@ fn insert_blocks_follow_sends_mix_ramps_and_transport_boundaries() -> Result<()>
             for frame in frames {
                 frame.swap(0, 1);
             }
+            Ok(())
         }
         fn reset(&mut self) {}
     }

@@ -71,7 +71,9 @@ impl Run {
             .zip(self.samples.chunks_exact_mut(frames))
         {
             for processor in track {
-                processor.process_block(self.position, samples);
+                processor
+                    .process_block(self.position, samples)
+                    .expect("benchmark processor failed");
             }
         }
         let ns = start.elapsed().as_nanos() as u64;
@@ -187,9 +189,11 @@ fn check_packed(reference: &Pair, packed: &Pair) -> Result<()> {
             let mut expected = input(n, reference.instrument());
             let mut a = expected.clone();
             let mut b = expected.clone();
-            scalar.process_block(position, &mut expected);
-            native.process_block(position, &mut a);
-            pact.process_block(position, &mut b);
+            scalar
+                .process_block(position, &mut expected)
+                .expect("scalar");
+            native.process_block(position, &mut a).expect("native");
+            pact.process_block(position, &mut b).expect("PACT");
             for (i, sample) in expected.iter().enumerate() {
                 let bits = sample.map(f32::to_bits);
                 ensure!(

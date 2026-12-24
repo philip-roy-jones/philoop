@@ -9,6 +9,7 @@ default-run = "philoop"
 [features]
 default = ["devices"]
 devices = ["philoop-music/devices"]
+device-bench = ["devices", "philoop-engine/device-bench"]
 
 [dependencies]
 anyhow = "1"

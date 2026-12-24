@@ -2,7 +2,7 @@ use crate::fixture::{Cpu, Fixture, Kernel};
 use anyhow::Result;
 use philoop_engine::{
     pact::{self, spec::PluginBundle, HostInfo, PactEffect, PactInstrument},
-    session::Effect,
+    session::{Effect, Fault},
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -14,18 +14,24 @@ pub enum Runtime {
 struct Native {
     cpu: Cpu,
     synth: bool,
+    latency: u32,
 }
 impl Effect for Native {
+    fn latency_samples(&self) -> u32 {
+        self.latency
+    }
+
     fn reset(&mut self) {
         self.cpu.reset();
     }
 
     fn tick(&mut self, position: u64, mut frame: [f32; 2]) -> [f32; 2] {
-        self.process_block(position, std::slice::from_mut(&mut frame));
+        self.process_block(position, std::slice::from_mut(&mut frame))
+            .expect("native fixture");
         frame
     }
 
-    fn process_block(&mut self, _: u64, audio: &mut [[f32; 2]]) {
+    fn process_block(&mut self, _: u64, audio: &mut [[f32; 2]]) -> Result<(), (usize, Fault)> {
         for block in audio.chunks_mut(128) {
             let n = block.len();
             let mut input = [0.; 256];
@@ -46,6 +52,7 @@ impl Effect for Native {
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -84,6 +91,7 @@ impl Pair {
             Runtime::Native => Ok(Box::new(Native {
                 cpu: self.fixture.cpu(rate),
                 synth,
+                latency: self.bundle.manifest.latency_samples,
             })),
             Runtime::Pact if synth => Ok(Box::new(PactInstrument::open(
                 &self.bundle,

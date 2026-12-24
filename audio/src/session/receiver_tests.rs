@@ -231,6 +231,14 @@ fn large_first_measurement_before_and_after_play_with_delayed_pages() -> Result<
         if !play_first {
             d.callback(12288, 12288, |_| 0.)?;
         }
+        #[cfg(feature = "device-bench")]
+        assert!(d
+            .writer
+            .stop_handle()
+            .device_timings()
+            .unwrap()
+            .1
+            .is_empty());
         let start = d.written();
         assert_eq!(start, if play_first { 2048 } else { 12544 });
         d.play_at(4095)?;
@@ -257,6 +265,12 @@ fn large_first_measurement_before_and_after_play_with_delayed_pages() -> Result<
             d.callback(12288, 12288, expected)?;
         }
         assert_eq!(d.writer.status().position, 50000 + d.read - start);
+        #[cfg(feature = "device-bench")]
+        {
+            let (request, samples) = d.writer.stop_handle().device_timings().unwrap();
+            assert_eq!(request, 12288);
+            assert_eq!(samples.len() as u64, (d.written() - start) / 128);
+        }
     }
     Ok(())
 }

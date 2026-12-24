@@ -37,6 +37,7 @@ test = true
 default = ["devices"]
 preserve-order = ["serde_json/preserve_order"]
 devices = ["dep:cpal", "dep:audio_thread_priority"]
+device-bench = ["devices"]
 
 [dependencies]
 pact-spec.workspace = true

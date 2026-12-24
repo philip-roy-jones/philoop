@@ -87,8 +87,9 @@ impl Horizon {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Jump {
+    #[default]
     None,
     /// The next visit of a play order.
     Visit,

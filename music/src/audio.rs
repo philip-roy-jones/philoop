@@ -5,10 +5,11 @@ use crate::{
 };
 use anyhow::{bail, ensure, Context, Result};
 use philoop_engine::pact::{
-    spec::{TrackInfo, TrackKind, TrackLocation},
-    EditorFeedback, HostInfo,
+    self,
+    spec::{PluginBundle, TrackInfo, TrackKind, TrackLocation},
+    EditorFeedback, HostInfo, PactEffect, PactInstrument,
 };
-use philoop_engine::session::{Edit, Hit, Patch, Session as Engine, Source};
+use philoop_engine::session::{Edit, Fault, Hit, Patch, Session as Engine, Source, Status};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -18,6 +19,15 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+
+pub(crate) fn playback_error(status: &Status) -> String {
+    let at = status.fault_at;
+    match status.fault {
+        Some(Fault::Plugin) => format!("A plugin failed to process audio at frame {at}"),
+        Some(fault) => format!("Audio processing failed at frame {at} ({fault:?})"),
+        None => format!("Audio processing failed at frame {at}"),
+    }
+}
 
 /// Trusted native implementation of a specific authoring source. Validate
 /// the complete declaration for each role, even for an empty instrument.
@@ -67,12 +77,86 @@ pub struct Levels {
     pub tracks: BTreeMap<String, [f32; 2]>,
 }
 
-type Editors = BTreeMap<String, (String, EditorFeedback)>;
+type Editors = BTreeMap<String, (String, Arc<EditorFeedback>)>;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct PluginPorts {
     instruments: Editors,
     effects: Editors,
+}
+
+#[derive(Clone)]
+struct PactSlot {
+    bus: u64,
+    location: TrackLocation,
+    key: String,
+}
+
+impl PactSlot {
+    fn kind(&self) -> &'static str {
+        if self.location == TrackLocation::Instrument {
+            "instruments"
+        } else {
+            "effects"
+        }
+    }
+    fn connect(&self, ports: &mut Arc<PluginPorts>, pin: &str, port: EditorFeedback) {
+        let ports = Arc::make_mut(ports);
+        let map = if self.location == TrackLocation::Instrument {
+            &mut ports.instruments
+        } else {
+            &mut ports.effects
+        };
+        map.insert(self.key.clone(), (pin.into(), Arc::new(port)));
+    }
+
+    /// Preserve the playing processor for ordinary knob edits. Resolve both
+    /// snapshots on the writer so undo can restore implicit and baked defaults
+    /// without reading from a playing instance or committing a drag preview.
+    fn controls(
+        &self,
+        bundle: &PluginBundle,
+        rate: u32,
+        before: &Value,
+        after: &Value,
+    ) -> Result<Option<Vec<Edit>>> {
+        let core = pact::shared_engine()?.compile_bundle(bundle)?;
+        if core.has_state_setter() && before["state"] != after["state"] {
+            return Ok(None);
+        }
+        let values = |spec: &Value| {
+            let mut inst = core.instantiate(f64::from(rate), 128, None, None)?;
+            pact::apply_bundle_and_spec_state(
+                &mut inst,
+                bundle,
+                spec.get("state"),
+                spec.get("params"),
+            )?;
+            inst.writable_params()
+        };
+        let was = values(before)?;
+        let mut controls = vec![];
+        for (name, v) in values(after)? {
+            if was.get(&name) == Some(&v) {
+                continue;
+            }
+            if after["automation"].as_object().is_some_and(|curves| {
+                curves.keys().any(|key| {
+                    pact::parameter(&bundle.manifest, key).is_some_and(|p| p.key == name)
+                })
+            }) {
+                return Ok(None);
+            }
+            let value = v.as_f64().context("expected numeric PACT parameter")?;
+            controls.push(Edit::Control {
+                id: self.bus,
+                name,
+                value,
+                ramp: 0,
+            });
+        }
+        Ok(Some(controls))
+    }
 }
 
 /// Connection to instances in one playback graph. A replaced bundle or
@@ -163,7 +247,7 @@ pub struct Audio {
     instruments: BTreeMap<String, (u64, Arc<dyn Processor>)>,
     pact_instruments: BTreeSet<String>,
     pact_notes: BTreeSet<String>,
-    pact_buses: BTreeMap<String, Vec<(u64, TrackLocation)>>,
+    pact_buses: BTreeMap<String, Vec<PactSlot>>,
     plugin_ports: Arc<PluginPorts>,
     told: BTreeMap<String, TrackInfo>,
     offline: bool,
@@ -291,32 +375,68 @@ pub(crate) fn patch(spec: &Value, score: &Score) -> Result<Box<Patch>> {
 }
 
 impl Audio {
-    fn host(
+    fn insert_pact(
         &mut self,
         score: &Score,
-        id: &str,
+        track: &str,
+        key: &str,
         bus: u64,
         location: TrackLocation,
-    ) -> Result<HostInfo> {
-        let track = track_info(score, id);
-        self.told.insert(id.to_owned(), track.clone());
-        self.pact_buses
-            .entry(id.to_owned())
-            .or_default()
-            .push((bus, location));
-        Ok(HostInfo {
+    ) -> Result<Box<dyn Effect>> {
+        let slot = PactSlot {
+            key: key.into(),
+            bus,
+            location,
+        };
+        let (bundle, pin) = self.load_pact_bundle(score, &score.raw[slot.kind()][key])?;
+        let info = track_info(score, track);
+        let (effect, port) = self.open_pact(score, &slot, &bundle, info.clone())?;
+        if let Some(port) = port {
+            slot.connect(&mut self.plugin_ports, pin, port);
+        }
+        self.told.insert(track.into(), info);
+        self.pact_buses.entry(track.into()).or_default().push(slot);
+        Ok(effect)
+    }
+
+    fn open_pact(
+        &mut self,
+        score: &Score,
+        slot: &PactSlot,
+        bundle: &PluginBundle,
+        track: TrackInfo,
+    ) -> Result<(Box<dyn Effect>, Option<EditorFeedback>)> {
+        let host = HostInfo {
             time: pact_time(score)?,
             offline: self.offline,
             playing: true,
-            track: Some(TrackInfo { location, ..track }),
-        })
+            track: Some(TrackInfo {
+                location: slot.location,
+                ..track
+            }),
+        };
+        let editor = !self.offline && bundle.editor.is_some();
+        let spec = &score.raw[slot.kind()][&slot.key];
+        let (state, params) = (spec.get("state"), spec.get("params"));
+        if slot.location == TrackLocation::Instrument {
+            let mut events = self.pact_timeline_events(score, &slot.key, spec)?;
+            events.extend(pact::step_events(&bundle.manifest, &spec["automation"])?);
+            let mut inst = PactInstrument::open(bundle, score.rate, events, state, params, host)?;
+            let port = editor.then(|| inst.connect_editor());
+            Ok((Box::new(inst), port))
+        } else {
+            let mut fx = PactEffect::open(bundle, score.rate, state, params, host, false)?
+                .with_automation(&spec["automation"])?;
+            let port = editor.then(|| fx.connect_editor());
+            Ok((Box::new(fx), port))
+        }
     }
 
     fn load_pact_bundle<'a>(
         &self,
         score: &'a Score,
         spec: &Value,
-    ) -> Result<(philoop_engine::pact::spec::PluginBundle, &'a str)> {
+    ) -> Result<(PluginBundle, &'a str)> {
         let name = spec["files"]["bundle"]
             .as_str()
             .context("expected PACT bundle path")?;
@@ -992,28 +1112,9 @@ impl Audio {
                     }
                     p
                 }
-                Some("pact") => {
-                    let (bundle, pin) = self
-                        .load_pact_bundle(score, spec)
-                        .with_context(|| format!("effect {key}"))?;
-                    let mut effect = philoop_engine::pact::PactEffect::open(
-                        &bundle,
-                        score.rate,
-                        spec.get("state"),
-                        spec.get("params"),
-                        self.host(score, id, bus, TrackLocation::PreFader)?,
-                        !fx_on,
-                    )
-                    .with_context(|| format!("effect {key}"))?
-                    .with_automation(&spec["automation"])?;
-                    if !self.offline && bundle.editor.is_some() {
-                        Arc::get_mut(&mut self.plugin_ports)
-                            .context("shared graph during preparation")?
-                            .effects
-                            .insert(key.into(), (pin.into(), effect.connect_editor()));
-                    }
-                    Box::new(effect)
-                }
+                Some("pact") => self
+                    .insert_pact(score, id, key, bus, TrackLocation::PreFader)
+                    .with_context(|| format!("effect {key}"))?,
                 _ => bail!("effect {key}: unsupported {}", spec["op"]),
             };
             edits.push(Edit::Insert { id: bus, effect });
@@ -1112,35 +1213,10 @@ impl Audio {
                 .sample(score, spec, dest, 1., edits)
                 .with_context(|| format!("instrument {key}"))?,
             Some("pact") => {
-                let (bundle, pin) = self
-                    .load_pact_bundle(score, spec)
+                let effect = self
+                    .insert_pact(score, track, key, dest, TrackLocation::Instrument)
                     .with_context(|| format!("instrument {key}"))?;
-                let mut events = self
-                    .pact_timeline_events(score, key, spec)
-                    .with_context(|| format!("instrument {key}"))?;
-                events.extend(philoop_engine::pact::step_events(
-                    &bundle.manifest,
-                    &spec["automation"],
-                )?);
-                let mut inst = philoop_engine::pact::PactInstrument::open(
-                    &bundle,
-                    score.rate,
-                    events,
-                    spec.get("state"),
-                    spec.get("params"),
-                    self.host(score, track, dest, TrackLocation::Instrument)?,
-                )
-                .with_context(|| format!("instrument {key}"))?;
-                if !self.offline && bundle.editor.is_some() {
-                    Arc::get_mut(&mut self.plugin_ports)
-                        .context("shared graph during preparation")?
-                        .instruments
-                        .insert(key.into(), (pin.into(), inst.connect_editor()));
-                }
-                edits.push(Edit::Insert {
-                    id: dest,
-                    effect: Box::new(inst),
-                });
+                edits.push(Edit::Insert { id: dest, effect });
                 self.pact_instruments.insert(key.into());
             }
             _ => bail!("instrument {key}: unsupported {}", spec["op"]),
@@ -1262,12 +1338,65 @@ impl Audio {
         })
     }
 
+    /// Prepare all changes on the writer. Publish replacement editor ports
+    /// only if the corresponding revision makes it into the engine queue.
+    fn update_pact(
+        &mut self,
+        old: &Score,
+        score: &Score,
+        keys: &Keys,
+        edits: &mut Vec<Edit>,
+    ) -> Result<Arc<PluginPorts>> {
+        let mut ports = self.plugin_ports.clone();
+        for (kind, id) in keys
+            .iter()
+            .filter(|(kind, _)| matches!(kind.as_str(), "instruments" | "effects"))
+        {
+            let before = &old.raw[kind][id];
+            let after = &score.raw[kind][id];
+            if before["params"] == after["params"] && before["state"] == after["state"] {
+                continue;
+            }
+            let slots = self
+                .pact_buses
+                .iter()
+                .flat_map(|(track, slots)| {
+                    slots
+                        .iter()
+                        .filter(|s| s.kind() == kind && s.key == *id)
+                        .map(|slot| (track.clone(), slot.clone()))
+                })
+                .collect::<Vec<_>>();
+            if slots.is_empty() {
+                continue;
+            }
+            let (bundle, pin) = self.load_pact_bundle(score, after)?;
+            for (track, slot) in slots {
+                if let Some(changes) = slot.controls(&bundle, score.rate, before, after)? {
+                    edits.extend(changes);
+                } else {
+                    let (effect, port) =
+                        self.open_pact(score, &slot, &bundle, track_info(score, &track))?;
+                    if let Some(port) = port {
+                        slot.connect(&mut ports, pin, port);
+                    }
+                    edits.push(Edit::Insert {
+                        id: slot.bus,
+                        effect,
+                    });
+                }
+            }
+        }
+        Ok(ports)
+    }
+
     pub fn update(
         &mut self,
         score: &Score,
         keys: &Keys,
         solo_changed: bool,
         version: u64,
+        previous: Option<&Score>,
     ) -> Result<()> {
         if !self.prepared() {
             return Ok(());
@@ -1278,6 +1407,9 @@ impl Audio {
             "This routing requires a new playback graph"
         );
         let mut edits = vec![];
+        let ports = previous
+            .map(|old| self.update_pact(old, score, keys, &mut edits))
+            .transpose()?;
         let mut active = vec![];
         let faders: BTreeSet<String> = if solo_changed {
             self.tracks.keys().cloned().collect()
@@ -1311,11 +1443,11 @@ impl Audio {
             if kind != "tracks" || now == *was {
                 continue;
             }
-            for &(bus, location) in buses {
+            for slot in buses {
                 edits.push(Edit::Track {
-                    id: bus,
+                    id: slot.bus,
                     info: Box::new(TrackInfo {
-                        location,
+                        location: slot.location,
                         ..now.clone()
                     }),
                 });
@@ -1484,7 +1616,7 @@ impl Audio {
                                 edits.push(Edit::Control {
                                     id: *dsp_bus,
                                     name: name.clone(),
-                                    value: val as f32,
+                                    value: val,
                                     ramp: 64,
                                 });
                             }
@@ -1531,6 +1663,9 @@ impl Audio {
             }
         }
         self.engine.submit(self.revision, version, edits)?;
+        if let Some(ports) = ports {
+            self.plugin_ports = ports;
+        }
         self.levels.extend(changed);
         self.told.extend(retold);
         for (key, level) in leveled {
@@ -1750,10 +1885,20 @@ impl Audio {
                 },
             )?;
             inst.relocate(start);
-            let mut samples = Vec::with_capacity(total);
-            for frame in start..start + total as u64 {
-                samples.push(inst.tick(frame, [0.0, 0.0]));
-            }
+            let latency = inst.latency_samples() as usize;
+            ensure!(
+                latency <= philoop_engine::session::MAX_PLUGIN_LATENCY,
+                "PACT latency exceeds the mixer limit"
+            );
+            let mut samples = vec![[0.; 2]; total + latency];
+            inst.process_block(start, &mut samples)
+                .map_err(|(offset, _)| {
+                    anyhow::anyhow!(
+                        "instrument {track} failed at frame {}",
+                        start + offset as u64
+                    )
+                })?;
+            samples.drain(..latency);
             struct RenderedVoice(Vec<[f32; 2]>);
             impl Voice for RenderedVoice {
                 fn sample(&self, age: u64) -> [f32; 2] {
