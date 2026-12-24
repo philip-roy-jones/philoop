@@ -62,6 +62,26 @@ pub(super) fn double_click(d: &mut Desktop, key: &str) {
 pub(super) fn token(d: &Desktop) -> String {
     d.app.song.as_ref().unwrap().token.clone()
 }
+pub(super) fn queue_edits<T>(
+    d: &mut Desktop,
+    count: u64,
+    edit: impl FnOnce(&mut Desktop) -> T,
+) -> T {
+    let prior = token(d);
+    let (_hold, deferred) = std::sync::mpsc::channel();
+    let replies = std::mem::replace(&mut d.app.bridge.events, deferred);
+    let result = edit(d);
+    assert!(d.app.pages.saves.active() && d.app.bridge.unsettled());
+    d.app.bridge.events = replies;
+    settle(d, &prior);
+    let (id, seq) = prior.rsplit_once('.').unwrap();
+    assert_eq!(
+        token(d),
+        format!("{id}.{}", seq.parse::<u64>().unwrap() + count)
+    );
+    result
+}
+#[track_caller]
 pub(super) fn settle(d: &mut Desktop, old: &str) {
     d.wait(|s| {
         !s.bridge.unsettled()
@@ -165,10 +185,10 @@ fn a_playlist_song_shows_its_tracks_and_clips() {
     let strip = &s.tracks[d.app.track(s)];
     assert_eq!((strip.id.as_str(), strip.name.as_str()), ("keys", "Keys"));
     assert_eq!(strip.instrument, None);
-    let reference = d.reference();
+    let reference = d.prefix(9600);
     d.space();
     d.wait(|s| s.playing());
-    compare(&d.pull(9600), &reference[..9600]);
+    compare(&d.pull(9600), &reference);
     d.space();
     assert!(!d.app.playing());
 }
@@ -243,7 +263,7 @@ fn project_settings_regroup_bars_until_undo() {
 #[test]
 fn a_new_meter_keeps_playback_running() {
     let mut d = open();
-    let reference = d.reference();
+    let reference = d.prefix(9600);
     d.space();
     compare(&d.pull(4800), &reference[..4800]);
     let t = token(&d);

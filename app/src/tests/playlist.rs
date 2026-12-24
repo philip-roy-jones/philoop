@@ -126,12 +126,9 @@ fn undo(d: &mut Desktop) {
     settle(d, &old);
 }
 
-fn hear(d: &mut Desktop) -> Vec<[f32; 2]> {
+fn hear_song(d: &mut Desktop) -> Vec<[f32; 2]> {
     let expected = d.reference();
-    d.space();
-    playing(d);
-    compare(&d.pull(4800), &expected[..4800]);
-    d.space();
+    d.check_playback(&expected[..4800]);
     expected
 }
 
@@ -168,6 +165,7 @@ fn duplicate_and_shift_drag_copy_the_notes_and_only_linked_copies_follow_edits()
     let from = spot(&d, 1, TICKS / 2.);
     let to = spot(&d, 5, TICKS / 2.);
     let initial = d.reference();
+    assert_eq!(d.prefix(4800), initial[..4800]);
     let t = token(&d);
     d.sweep(from, to, Modifiers::SHIFT);
     settle(&mut d, &t);
@@ -182,7 +180,7 @@ fn duplicate_and_shift_drag_copy_the_notes_and_only_linked_copies_follow_edits()
         .clone();
     assert_eq!(d.app.editor.focus, Focus::Clip(copy.clone()));
     assert_eq!(d.app.editor.track, "pad");
-    assert_ne!(initial, hear(&mut d));
+    assert_ne!(initial, hear_song(&mut d));
     remove_note(&mut d, &copy);
     assert_eq!(notes(&d, "kick.1"), 3);
     hear(&mut d);
@@ -739,7 +737,7 @@ fn nested_folds_leave_draw_and_file_drops_on_the_visible_lanes() {
 #[test]
 fn nested_master_and_delete_keep_sibling_order_and_undo_restores_the_route() {
     let mut d = nested_drums();
-    let original = d.reference();
+    let original = d.prefix(4800);
     output_menu(&mut d, "kick");
     click(&mut d, "track-menu-output-backing");
     pages::saved(&mut d);
@@ -755,7 +753,7 @@ fn nested_master_and_delete_keep_sibling_order_and_undo_restores_the_route() {
         ],
     );
     assert_eq!(data(&d).view.tracks[4].output, "backing");
-    assert_ne!(original[..4800], hear(&mut d)[..4800]);
+    assert_ne!(original, hear(&mut d));
     undo(&mut d);
     fold(&mut d, "kit");
     d.right_click(at(&d, "track-kit"));
@@ -776,7 +774,7 @@ fn nested_master_and_delete_keep_sibling_order_and_undo_restores_the_route() {
     undo(&mut d);
     assert!(data(&d).view.tracks[1].folded);
     assert_eq!(data(&d).view.tracks[2].output, "kit");
-    assert_eq!(original[..4800], hear(&mut d)[..4800]);
+    assert_eq!(original, hear(&mut d));
 }
 
 #[test]
@@ -992,7 +990,7 @@ fn header_instrument_menu_keeps_clips_and_effects() {
     assert!(track.instrument.as_ref().unwrap().sample.is_none());
     assert_eq!(track.strip.effects[0].0, "colour");
     assert_eq!(on_track(&d, 4).len(), 8);
-    assert_ne!(original, hear(&mut d));
+    assert_ne!(original, hear_song(&mut d));
     undo(&mut d);
     assert_eq!(original, d.reference());
 }
@@ -1035,7 +1033,7 @@ fn header_mute_and_solo_are_independent_and_reversible() {
     d.tap(at(&d, "track-mute-kick"));
     settle(&mut d, &t);
     assert!(data(&d).view.tracks[0].strip.mute);
-    assert_ne!(hear(&mut d), before);
+    assert_ne!(hear_song(&mut d), before);
     for (id, mods, expected) in [
         ("snare", Modifiers::NONE, vec!["snare"]),
         ("hat", Modifiers::COMMAND, vec!["snare", "hat"]),
@@ -1283,7 +1281,7 @@ fn the_playlist_ruler_clips_and_stop_work_like_fl_studio() {
 fn dragging_the_ruler_while_playing_moves_the_song_as_it_goes() {
     let mut d = Desktop::open("basic", Output::Manual);
     front(&mut d);
-    let r = d.reference();
+    let r = d.prefix(19000);
     d.space();
     playing(&mut d);
     compare(&d.pull(1000), &r[..1000]);
@@ -1335,7 +1333,7 @@ fn a_sample_dropped_while_playing_plays_on_from_where_the_song_is() {
     d.caught_up();
     assert!(d.app.playing());
     assert_eq!(d.status()["frame"], at);
-    let r = d.reference();
+    let r = d.prefix(at + 48000);
     let heard = d.pull(48000);
     compare(&heard[64..], &r[at as usize + 64..][..48000 - 64]);
     let clip = data(&d)
@@ -1651,7 +1649,7 @@ fn drop_audio_on_a_track() {
     d.sweep(from, spot(&d, 1, TICKS / 2.), Modifiers::NONE);
     pages::saved(&mut d);
     assert_eq!(token(&d), t);
-    let reference = d.reference();
+    let reference = d.prefix(BAR + 9600);
     d.tap(ruler(&d, 0.));
     d.space();
     playing(&mut d);
@@ -1719,24 +1717,24 @@ fn audio_moves_close_and_reopen() {
         .edit(json!({"op":"add_track","kind":"audio","id":"target"}));
     settle(&mut d, &t);
     let bar = ruler(&d, TICKS).x - ruler(&d, 0.).x;
-    let lock = lock_writer(&d);
-    let from = at(&d, "audio-sound");
-    d.sweep(from, from + vec2(bar, 54.), Modifiers::NONE);
-    assert_eq!(data(&d).score["clips"]["sound"]["track"], "target");
-    let first = at(&d, "audio-sound");
-    let end = first + vec2(bar, 0.);
-    d.pause();
-    d.motion(first);
-    d.button(first, true);
-    d.motion(end);
-    assert!(d.close_and_release(end));
-    assert!(d.app.closing);
-    assert!(d.draw_frame(vec![], true));
-    let before = at(&d, "audio-sound");
-    assert!(before.x > first.x);
-    drop(lock);
-    d.saved();
-    let expected = d.reference();
+    let before = pages::queue_edits(&mut d, 2, |d| {
+        let from = at(d, "audio-sound");
+        d.sweep(from, from + vec2(bar, 54.), Modifiers::NONE);
+        assert_eq!(data(d).score["clips"]["sound"]["track"], "target");
+        let first = at(d, "audio-sound");
+        let end = first + vec2(bar, 0.);
+        d.pause();
+        d.motion(first);
+        d.button(first, true);
+        d.motion(end);
+        assert!(d.close_and_release(end));
+        assert!(d.app.closing);
+        assert!(d.draw_frame(vec![], true));
+        let before = at(d, "audio-sound");
+        assert!(before.x > first.x);
+        before
+    });
+    let expected = d.prefix(240000);
     assert!(d.draw_frame(vec![], true));
     assert!(d.app.dialog == Dialog::Unsaved(Next::Close));
     (0..3).for_each(|_| d.frame(vec![]));
@@ -1758,7 +1756,7 @@ fn audio_moves_close_and_reopen() {
     assert_eq!((moved.track.as_str(), moved.start), ("target", 2 * BAR));
     d.space();
     playing(&mut d);
-    compare(&d.pull(240000), &expected[..240000]);
+    compare(&d.pull(240000), &expected);
 }
 
 #[test]
@@ -1928,7 +1926,7 @@ fn film_the_playlist() {
 #[test]
 fn mute_slip_slice_zoom_and_playback_tools_work_like_fl_studio() {
     let mut d = open();
-    let original = d.reference();
+    let original = d.prefix(9600);
     let beat_px = ruler(&d, 960.).x - ruler(&d, 0.).x;
     for (key, name) in [
         (Key::T, "Mute"),
@@ -1947,11 +1945,11 @@ fn mute_slip_slice_zoom_and_playback_tools_work_like_fl_studio() {
     d.tap(spot(&d, 1, TICKS / 2.));
     settle(&mut d, &t);
     assert!(data(&d).playlist.placements["kick.1"].mute);
-    let muted_ref = d.reference();
-    assert_ne!(muted_ref[..9600], original[..9600]);
+    let muted_ref = d.prefix(9600);
+    assert_ne!(muted_ref, original);
     d.space();
     playing(&mut d);
-    compare(&d.pull(9600), &muted_ref[..9600]);
+    compare(&d.pull(9600), &muted_ref);
     d.space();
     let t = token(&d);
     d.tap(spot(&d, 1, TICKS / 2.));
@@ -2357,7 +2355,7 @@ fn drop_native_rate_audio_on_playlist_and_edit_it() {
     assert_eq!((clip.start, clip.end), (BAR, BAR + 24_000));
     assert_eq!((clip.source_frames, clip.source_rate), (22_050, 44_100));
 
-    let reference = d.reference();
+    let reference = d.prefix(BAR + 9600);
     d.tap(ruler(&d, 0.));
     d.space();
     playing(&mut d);

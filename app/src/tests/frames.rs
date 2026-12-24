@@ -60,6 +60,7 @@ impl Desktop {
         });
     }
 
+    #[track_caller]
     pub(super) fn wait(&mut self, mut ready: impl FnMut(&Studio) -> bool) {
         let start = Instant::now();
         while !ready(&self.app) {

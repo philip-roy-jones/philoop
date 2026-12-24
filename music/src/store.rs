@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, Sender},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 #[derive(Clone, Debug)]
@@ -159,6 +159,7 @@ pub enum Event {
 }
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(6);
+const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 struct Db {
     playlist: bool,
@@ -168,7 +169,7 @@ struct Db {
     identity: String,
     seq: u64,
     generation: u64,
-    busy_since: Option<Instant>,
+    busy_wait: Duration,
 }
 
 // EXTERNAL: SQLite's read-only connection can observe a rollback journal during
@@ -330,7 +331,7 @@ impl Db {
             identity: String::new(),
             seq: 0,
             generation: 0,
-            busy_since: None,
+            busy_wait: Duration::ZERO,
         }
     }
 
@@ -471,13 +472,13 @@ impl Db {
         match retry_journal(|| self.follow()) {
             Err(e)
                 if sqlite_code(&e) == Some(rusqlite::ffi::SQLITE_BUSY)
-                    && self.busy_since.get_or_insert_with(Instant::now).elapsed()
-                        < BUSY_TIMEOUT =>
+                    && self.busy_wait < BUSY_TIMEOUT =>
             {
+                self.busy_wait += POLL_INTERVAL;
                 Ok(None)
             }
             result => {
-                self.busy_since = None;
+                self.busy_wait = Duration::ZERO;
                 result
             }
         }
@@ -541,7 +542,7 @@ impl Db {
     fn run(&mut self, rx: Receiver<Work>, tx: &Sender<Event>) -> Result<()> {
         let mut verified = self.seq;
         loop {
-            let event = match rx.recv_timeout(Duration::from_millis(50)) {
+            let event = match rx.recv_timeout(POLL_INTERVAL) {
                 Ok(Work::Reload(seq)) => {
                     if verified >= seq {
                         continue;
@@ -578,7 +579,7 @@ impl Db {
                     event
                 }
             };
-            self.busy_since = None;
+            self.busy_wait = Duration::ZERO;
             if matches!(event, Event::Reset(..)) {
                 verified = self.seq;
             }
@@ -598,7 +599,9 @@ fn follower_defers_a_busy_read_but_reports_a_persistent_lock() -> Result<()> {
     let mut writer = Connection::open(&path)?;
     let lock = writer.transaction_with_behavior(TransactionBehavior::Exclusive)?;
     assert!(observer.poll()?.is_none());
-    assert!(observer.busy_since.is_some());
+    assert_eq!(observer.busy_wait, POLL_INTERVAL);
+    assert!(observer.poll()?.is_none());
+    assert_eq!(observer.busy_wait, 2 * POLL_INTERVAL);
     assert_eq!(observer.seq, 0);
     lock.rollback()?;
     let saved = crate::project(
@@ -611,11 +614,19 @@ fn follower_defers_a_busy_read_but_reports_a_persistent_lock() -> Result<()> {
         saved["token"],
         format!("{}.{}", observer.identity, observer.seq)
     );
-    assert!(observer.busy_since.is_none());
+    assert_eq!(observer.busy_wait, Duration::ZERO);
     assert!(observer.poll()?.is_none());
 
+    let lock = writer.transaction_with_behavior(TransactionBehavior::Exclusive)?;
+    observer.busy_wait = BUSY_TIMEOUT - POLL_INTERVAL;
+    assert!(observer.poll()?.is_none());
+    assert_eq!(observer.busy_wait, BUSY_TIMEOUT);
+    lock.rollback()?;
+    assert!(observer.poll()?.is_none());
+    assert_eq!(observer.busy_wait, Duration::ZERO);
+
     let _lock = writer.transaction_with_behavior(TransactionBehavior::Exclusive)?;
-    observer.busy_since = Some(Instant::now() - BUSY_TIMEOUT);
+    observer.busy_wait = BUSY_TIMEOUT;
     let Err(error) = observer.poll() else {
         bail!("persistent lock was ignored");
     };

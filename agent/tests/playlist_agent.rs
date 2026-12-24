@@ -1745,7 +1745,7 @@ fn every_track_and_clip_operation_works_through_cli_and_mcp() -> Result<()> {
         &wav,
         philoop_agent::listen::wav(48000, &[[0.4, 0.2]; 2400], false)?,
     )?;
-    fixture::create(&path)?;
+    fixture::create_with_drums(&path, fixture::Patterns::Linked)?;
     let mut cli = Caller::start(false)?;
     let mcp = Caller::start(true)?;
     let created = cli.call(json!({"op":"open","path":path}))?;
@@ -1756,6 +1756,15 @@ fn every_track_and_clip_operation_works_through_cli_and_mcp() -> Result<()> {
     };
     t.clients[0].call(json!({"op":"open","path":path}))?;
     let original = t.fresh(&path, &created, 8 * BAR)?;
+    let unlinked = dir.path().join("unlinked.phlp");
+    fixture::create(&unlinked)?;
+    let reference = philoop_agent::snapshot(&unlinked, None)?;
+    for (song, patterns) in [(&created, 11), (&reference, 32)] {
+        let list = &song["score"]["playlist"];
+        assert_eq!(list["placements"].as_object().unwrap().len(), 32);
+        assert_eq!(list["patterns"].as_object().unwrap().len(), patterns);
+    }
+    assert!(render(&unlinked, &reference, 8 * BAR)? == original);
     let tracks = |v: &Value| v["score"]["tracks"].clone();
     let v = t.go(json!({"op":"solo","tracks":["keys"]}), &created)?;
     assert_eq!(tracks(&v)["keys"]["solo"], true);

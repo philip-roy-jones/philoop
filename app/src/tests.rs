@@ -89,9 +89,14 @@ impl Desktop {
         self.frame(vec![]);
         self.check();
     }
+    #[track_caller]
     fn check(&self) {
         if let Dialog::Error(ref message) = self.app.dialog {
-            panic!("{message}")
+            let blocked = self.app.control.as_ref().map(|control| control.blocked);
+            panic!(
+                "{message} (session blocked: {blocked:?}, status: {}, edit error: {})",
+                self.app.status, self.app.pages.failed
+            )
         }
     }
     fn frame(&mut self, events: Vec<Input>) {
@@ -184,7 +189,20 @@ impl Desktop {
         }
     }
     fn reference(&self) -> Vec<[f32; 2]> {
-        self.render_song(None)
+        let v = philoop::snapshot(&self.workspace(), None).unwrap();
+        self.render_song(v["token"].as_str().unwrap(), v["frames"].as_u64().unwrap())
+    }
+    fn prefix(&self, stop: u64) -> Vec<[f32; 2]> {
+        assert!(stop <= self.app.song.as_ref().unwrap().frames);
+        let frames = self.render(stop);
+        assert_eq!(frames.len() as u64, stop);
+        frames
+    }
+    fn check_playback(&mut self, expected: &[[f32; 2]]) {
+        self.space();
+        self.wait(|s| s.playing() && !s.pending());
+        compare(&self.pull(expected.len()), expected);
+        self.space();
     }
     fn export_wav(&mut self, path: PathBuf) {
         self.app.probes.wav_path = Some(path);
@@ -241,20 +259,23 @@ impl Desktop {
         s.pull(frames).unwrap()
     }
     fn render(&self, stop: u64) -> Vec<[f32; 2]> {
-        self.render_song(Some(stop))
+        self.render_song(&self.app.song.as_ref().unwrap().token, stop)
     }
-    fn render_song(&self, stop: Option<u64>) -> Vec<[f32; 2]> {
-        let path = self.workspace();
-        let v = philoop::snapshot(&path, None).unwrap();
+    fn render_song(&self, token: &str, stop: u64) -> Vec<[f32; 2]> {
         philoop_music::render(
-            &path,
-            v["token"].as_str().unwrap(),
+            &self.workspace(),
+            token,
             0,
-            stop.unwrap_or_else(|| v["frames"].as_u64().unwrap()),
+            stop,
             philoop_music::Registry::default(),
         )
         .unwrap()
     }
+}
+fn hear(d: &mut Desktop) -> Vec<[f32; 2]> {
+    let expected = d.prefix(4800);
+    d.check_playback(&expected);
+    expected
 }
 fn compare(actual: &[[f32; 2]], reference: &[[f32; 2]]) {
     assert_eq!(actual.len(), reference.len());
