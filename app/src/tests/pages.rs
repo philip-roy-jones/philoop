@@ -62,6 +62,25 @@ pub(super) fn double_click(d: &mut Desktop, key: &str) {
 pub(super) fn token(d: &Desktop) -> String {
     d.app.song.as_ref().unwrap().token.clone()
 }
+pub(super) fn queue_edits<T>(
+    d: &mut Desktop,
+    count: u64,
+    edit: impl FnOnce(&mut Desktop) -> T,
+) -> T {
+    let prior = token(d);
+    let (_hold, deferred) = std::sync::mpsc::channel();
+    let replies = std::mem::replace(&mut d.app.bridge.events, deferred);
+    let result = edit(d);
+    assert!(d.app.pages.saves.active() && d.app.bridge.unsettled());
+    d.app.bridge.events = replies;
+    settle(d, &prior);
+    let (id, seq) = prior.rsplit_once('.').unwrap();
+    assert_eq!(
+        token(d),
+        format!("{id}.{}", seq.parse::<u64>().unwrap() + count)
+    );
+    result
+}
 pub(super) fn settle(d: &mut Desktop, old: &str) {
     d.wait(|s| {
         !s.bridge.unsettled()

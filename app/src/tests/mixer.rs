@@ -1116,23 +1116,15 @@ fn gain_stage_matches_the_track_width() {
 
 fn queue_bypass_pairs(d: &mut Desktop, track: &str, light: &str) {
     let chain = effects(d, track);
-    let prior = token(d);
-    let (_hold, deferred) = std::sync::mpsc::channel();
-    let replies = std::mem::replace(&mut d.app.bridge.events, deferred);
-    for _ in 0..2 {
-        click(d, light);
-        assert_ne!(effects(d, track), chain);
-        click(d, light);
-        assert_eq!(effects(d, track), chain);
-        assert!(d.app.pages.saves.active() && d.app.bridge.unsettled());
-    }
-    d.app.bridge.events = replies;
-    settle(d, &prior);
-    let (id, seq) = prior.rsplit_once('.').unwrap();
-    assert_eq!(
-        token(d),
-        format!("{id}.{}", seq.parse::<u64>().unwrap() + 4)
-    );
+    pages::queue_edits(d, 4, |d| {
+        for _ in 0..2 {
+            click(d, light);
+            assert_ne!(effects(d, track), chain);
+            click(d, light);
+            assert_eq!(effects(d, track), chain);
+            assert!(d.app.pages.saves.active() && d.app.bridge.unsettled());
+        }
+    });
 }
 
 #[test]
