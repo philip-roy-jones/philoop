@@ -276,19 +276,28 @@ pub fn difference(before: &Value, after: &Value) -> Vec<Value> {
     edits
 }
 pub(crate) fn connect(path: &Path, write: bool) -> Result<Connection> {
-    let mut db = admission::open(path, write)?;
+    let mut db = admission::open(path, if write { Access::Write } else { Access::Read })?;
     admission::verify(&db.transaction()?, 0)?;
     Ok(db)
 }
-fn open_database(path: &Path, write: bool) -> Result<Connection> {
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Access {
+    Read,
+    Write,
+    Poll,
+}
+fn open_database(path: &Path, access: Access) -> Result<Connection> {
     let db = Connection::open_with_flags(
         path,
-        if write {
+        if access == Access::Write {
             OpenFlags::SQLITE_OPEN_READ_WRITE
         } else {
             OpenFlags::SQLITE_OPEN_READ_ONLY
         },
     )?;
+    if access == Access::Poll {
+        db.busy_timeout(std::time::Duration::ZERO)?;
+    }
     db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL;")?;
     Ok(db)
 }
@@ -322,7 +331,7 @@ fn read_base(path: &Path, shift: i64) -> Result<(Value, Value, Value)> {
 }
 
 fn read_checkpoint(path: &Path, shift: i64, actor: Option<&str>) -> Result<(Value, Value, Value)> {
-    let state = read_state(path, shift, actor, None)?;
+    let state = read_state(path, shift, actor, None, Access::Read)?;
     Ok((state.view, state.pins, state.base))
 }
 
@@ -334,7 +343,8 @@ pub fn inspect_history(
     actor: Option<&str>,
 ) -> Result<(Value, Option<[Vec<String>; 2]>)> {
     let path = path.canonicalize()?;
-    let state = store::retry_journal(|| read_state(&path, 0, Some("agent"), Some(actor)))?;
+    let state =
+        store::retry_journal(|| read_state(&path, 0, Some("agent"), Some(actor), Access::Read))?;
     Ok((state.view, state.history))
 }
 
@@ -343,8 +353,9 @@ fn read_state(
     shift: i64,
     actor: Option<&str>,
     history_actor: Option<Option<&str>>,
+    access: Access,
 ) -> Result<Checkpoint> {
-    let mut db = admission::open(path, false)?;
+    let mut db = admission::open(path, access)?;
     let tx = db.transaction()?;
     let admission::Verified {
         identity: id,
@@ -386,9 +397,11 @@ fn read_state(
         history,
     })
 }
-pub(crate) fn load(path: &Path) -> Result<Value> {
+pub(crate) fn load(path: &Path, access: Access) -> Result<Value> {
     let path = path.canonicalize()?;
-    let (mut v, _, base) = read_base(&path, 0)?;
+    let Checkpoint {
+        view: mut v, base, ..
+    } = store::retry_journal(|| read_state(&path, 0, None, None, access))?;
     import(&mut v, &root(&path)?)?;
     v["floor"] = json!(crate::length::floor(&base["project"])?);
     Ok(v)
@@ -463,7 +476,7 @@ fn new_workspace(path: &Path, v: &Value, shared: bool) -> Result<Value> {
     vacant_workspace(path)?;
     let dir = root(path)?;
     let staged = staged_file(&dir, shared)?;
-    let mut db = open_database(staged.path(), true)?;
+    let mut db = open_database(staged.path(), Access::Write)?;
     let tx = db.transaction()?;
     tx.execute_batch(admission::TABLES)?;
     tx.pragma_update(None, "application_id", store::APP_ID)?;
@@ -490,7 +503,7 @@ fn new_workspace(path: &Path, v: &Value, shared: bool) -> Result<Value> {
 
 /// All immutable input names, including inactive history retained for undo.
 pub fn retained_inputs(path: &Path) -> Result<Vec<String>> {
-    let mut db = admission::open(path, false)?;
+    let mut db = admission::open(path, Access::Read)?;
     let tx = db.transaction()?;
     Ok(object(&evidence::pins(&tx)?)?.keys().cloned().collect())
 }

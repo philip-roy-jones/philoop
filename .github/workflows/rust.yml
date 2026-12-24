@@ -27,8 +27,8 @@ jobs:
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: native-${{ matrix.suite }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: native-${{ matrix.suite == 'unit' && 'workspace' || matrix.suite }}
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.suite != 'unit' }}
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev libxkbcommon-dev libwayland-dev
       - if: runner.os == 'Windows'
@@ -42,15 +42,28 @@ jobs:
           if (Get-Command python,python3,py -ErrorAction SilentlyContinue) { throw 'Remove interpreters from PATH' }
           "PATH=$env:PATH" >> $env:GITHUB_ENV
       - name: Audit, format-check, lint, build and test the locked workspace
-        if: matrix.suite == 'workspace'
+        if: matrix.suite == 'workspace' && runner.os != 'Windows' && github.job != 'intel'
         run: cargo xtask check workspace
+      - name: Build and test the locked workspace
+        if: matrix.suite == 'workspace' && runner.os == 'Windows'
+        run: cargo xtask check build-test
+      - name: Audit, format-check and lint the locked workspace
+        if: (matrix.suite == 'packages' && runner.os == 'Windows') || (matrix.suite == 'workspace' && github.job == 'intel')
+        run: cargo xtask check lint
+      - name: Build workspace binaries and run integration tests
+        if: matrix.suite == 'workspace' && github.job == 'intel'
+        run: cargo xtask check integration
+      - name: Build helpers and examples and run unit tests and doctests
+        if: matrix.suite == 'unit'
+        run: cargo xtask check unit
       - name: Check the agent tools for parallel worktrees
         if: matrix.suite == 'packages'
+        timeout-minutes: 5
         shell: bash
         run: bash tests/agent-tools.sh
-      - name: Verify limited GitHub App access with offline fixtures
+      - name: Verify limited GitHub App access and runner recovery with offline fixtures
         if: runner.os == 'Linux' && matrix.suite == 'packages'
-        run: tools/run.sh "node --test tests/agent-access.cjs"
+        run: tools/run.sh "node --test tests/agent-access.cjs tests/recover-intel.cjs"
       - name: Check the standalone engine with both map orderings
         if: matrix.suite == 'packages'
         shell: bash
@@ -102,11 +115,16 @@ jobs:
 
   intel:
     runs-on: macos-26-intel
+    # A disconnected VM cannot enforce a step timeout. Allow for cold Cargo builds.
+    timeout-minutes: 40
     env: *fast-build
-    strategy: *suites
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [workspace, unit, packages]
     steps: *checks
 
-  # Each required check reports both suites for its own platform.
+  # Each required check reports every suite for its own platform.
   windows-result:
     name: native (windows-latest)
     needs: windows

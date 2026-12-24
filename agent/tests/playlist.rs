@@ -7,6 +7,27 @@ use std::path::Path;
 
 const BAR: usize = 96000;
 
+#[test]
+fn fixture_recordings_keep_their_samples_and_independent_files() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (_, files) = fixture::score(dir.path(), "media")?;
+    let sounds = fixture::sounds();
+    assert_eq!(files.as_object().unwrap().len(), sounds.len());
+    for (name, samples) in sounds {
+        let relative = format!("media/{name}.wav");
+        let original = dir.path().join(&relative);
+        let bytes = fixture::wav(&samples)?;
+        assert!(std::fs::read(&original)? == bytes);
+        assert_eq!(files[&relative], philoop_engine::batch::sha(&original)?);
+        std::fs::write(&original, b"edited")?;
+        let copy = dir.path().join(format!("{name}.wav"));
+        assert_eq!(fixture::write_sound(&copy, name)?, samples.len() as u64);
+        assert!(std::fs::read(&copy)? == bytes);
+        assert_eq!(std::fs::read(&original)?, b"edited");
+    }
+    Ok(())
+}
+
 fn song(dir: &Path) -> Result<(Desk, Value)> {
     let path = dir.join("song.phlp");
     fixture::create(&path)?;

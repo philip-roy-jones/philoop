@@ -126,12 +126,13 @@ fn undo(d: &mut Desktop) {
     settle(d, &old);
 }
 
-fn hear(d: &mut Desktop) {
+fn hear(d: &mut Desktop) -> Vec<[f32; 2]> {
     let expected = d.reference();
     d.space();
     playing(d);
     compare(&d.pull(4800), &expected[..4800]);
     d.space();
+    expected
 }
 
 fn double(d: &mut Desktop, at: Pos2) {
@@ -181,8 +182,7 @@ fn duplicate_and_shift_drag_copy_the_notes_and_only_linked_copies_follow_edits()
         .clone();
     assert_eq!(d.app.editor.focus, Focus::Clip(copy.clone()));
     assert_eq!(d.app.editor.track, "pad");
-    assert_ne!(initial, d.reference());
-    hear(&mut d);
+    assert_ne!(initial, hear(&mut d));
     remove_note(&mut d, &copy);
     assert_eq!(notes(&d, "kick.1"), 3);
     hear(&mut d);
@@ -755,8 +755,7 @@ fn nested_master_and_delete_keep_sibling_order_and_undo_restores_the_route() {
         ],
     );
     assert_eq!(data(&d).view.tracks[4].output, "backing");
-    assert_ne!(original[..4800], d.reference()[..4800]);
-    hear(&mut d);
+    assert_ne!(original[..4800], hear(&mut d)[..4800]);
     undo(&mut d);
     fold(&mut d, "kit");
     d.right_click(at(&d, "track-kit"));
@@ -777,8 +776,7 @@ fn nested_master_and_delete_keep_sibling_order_and_undo_restores_the_route() {
     undo(&mut d);
     assert!(data(&d).view.tracks[1].folded);
     assert_eq!(data(&d).view.tracks[2].output, "kit");
-    assert_eq!(original[..4800], d.reference()[..4800]);
-    hear(&mut d);
+    assert_eq!(original[..4800], hear(&mut d)[..4800]);
 }
 
 #[test]
@@ -994,8 +992,7 @@ fn header_instrument_menu_keeps_clips_and_effects() {
     assert!(track.instrument.as_ref().unwrap().sample.is_none());
     assert_eq!(track.strip.effects[0].0, "colour");
     assert_eq!(on_track(&d, 4).len(), 8);
-    assert_ne!(original, d.reference());
-    hear(&mut d);
+    assert_ne!(original, hear(&mut d));
     undo(&mut d);
     assert_eq!(original, d.reference());
 }
@@ -1038,8 +1035,7 @@ fn header_mute_and_solo_are_independent_and_reversible() {
     d.tap(at(&d, "track-mute-kick"));
     settle(&mut d, &t);
     assert!(data(&d).view.tracks[0].strip.mute);
-    assert_ne!(d.reference(), before);
-    hear(&mut d);
+    assert_ne!(hear(&mut d), before);
     for (id, mods, expected) in [
         ("snare", Modifiers::NONE, vec!["snare"]),
         ("hat", Modifiers::COMMAND, vec!["snare", "hat"]),

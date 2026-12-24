@@ -298,11 +298,14 @@ if ! windows; then
     ln -s "$scratch/names" "$dev/listed/.dev-window"
     ln -s "$scratch/elsewhere" "$dev/link"
     touch -t 202001010000 "$dev/idle" "$dev/busy" "$dev/extra" "$dev/home" "$dev/listed" "$scratch/elsewhere"
-    # It ends by itself, so nothing ever signals an ID that may be reused.
-    # The : keeps bash running rather than handing over to sleep.
-    "$dev/busy/philoop" -c 'sleep 20; :' &
+    # Keep the copy running through cleanup without signaling a potentially reused PID.
+    "$dev/busy/philoop" -c '
+        echo ready > "$1.ready"
+        while [ ! -e "$1.done" ] && (( SECONDS < 60 )); do sleep 0.2; done
+        [ -e "$1.done" ]
+    ' _ "$scratch/busy" &
     busy=$!
-    sleep 1
+    waitfor "$scratch/busy.ready" 10 || fail 'the busy window did not start'
     # dev-window.sh relies on Linux refusing to open a running program for writing.
     if [ "$(uname -s)" = Linux ] && (: >> "$dev/busy/philoop") 2>/dev/null; then
         fail 'Linux let a running program be opened for writing'
@@ -393,7 +396,8 @@ if ! windows; then
         fail "dev-window.sh used the programs in the caller's $stray"
     case $out in *"Missing $root/$stray/release/"*) ;; *) fail "dev-window.sh looked for programs outside the checkout: $out" ;; esac
     [ ! -e "$root/$stray" ] || fail "dev-window.sh made $root/$stray"
-    wait "$busy" 2>/dev/null
+    touch "$scratch/busy.done"
+    wait "$busy" || fail 'the busy window exited before the cleanup checks finished'
 fi
 rm -rf -- "$scratch"
 

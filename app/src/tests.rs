@@ -184,9 +184,7 @@ impl Desktop {
         }
     }
     fn reference(&self) -> Vec<[f32; 2]> {
-        let path = self.workspace();
-        let v = philoop::snapshot(&path, None).unwrap();
-        self.render(v["frames"].as_u64().unwrap())
+        self.render_song(None)
     }
     fn export_wav(&mut self, path: PathBuf) {
         self.app.probes.wav_path = Some(path);
@@ -243,13 +241,16 @@ impl Desktop {
         s.pull(frames).unwrap()
     }
     fn render(&self, stop: u64) -> Vec<[f32; 2]> {
+        self.render_song(Some(stop))
+    }
+    fn render_song(&self, stop: Option<u64>) -> Vec<[f32; 2]> {
         let path = self.workspace();
         let v = philoop::snapshot(&path, None).unwrap();
         philoop_music::render(
             &path,
             v["token"].as_str().unwrap(),
             0,
-            stop,
+            stop.unwrap_or_else(|| v["frames"].as_u64().unwrap()),
             philoop_music::Registry::default(),
         )
         .unwrap()

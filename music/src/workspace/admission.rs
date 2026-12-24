@@ -158,9 +158,9 @@ pub(crate) fn verify(tx: &Transaction, shift: i64) -> Result<Verified> {
     })
 }
 
-fn probe(path: &Path) -> Result<Connection> {
+fn probe(path: &Path, access: Access) -> Result<Connection> {
     store::check_header(path)?;
-    let db = open_database(path, false)?;
+    let db = open_database(path, access)?;
     store::check_schema(&db, "main")?;
     Ok(db)
 }
@@ -174,9 +174,13 @@ fn journal(path: &Path) -> PathBuf {
 // EXTERNAL: A read-only connection cannot roll back a hot journal. Validate the
 //   recovered copy first, resolving immutable inputs beside the original.
 //   Leave the original rollback to SQLite under its own locking protocol.
-pub(crate) fn open(path: &Path, write: bool) -> Result<Connection> {
+pub(crate) fn open(path: &Path, access: Access) -> Result<Connection> {
     graph::editable(path)?;
-    let read = match store::retry_journal(|| probe(path)) {
+    let read_access = match access {
+        Access::Write => Access::Read,
+        other => other,
+    };
+    let read = match store::retry_journal(|| probe(path, read_access)) {
         Ok(db) => db,
         Err(e) if store::needs_rollback(&e) => {
             use std::io::Read;
@@ -190,20 +194,20 @@ pub(crate) fn open(path: &Path, write: bool) -> Result<Connection> {
             let copy = temp.path().join("recovery.phlp");
             std::fs::copy(path, &copy)?;
             std::fs::copy(journal(path), journal(&copy))?;
-            let mut candidate = open_database(&copy, true)?;
+            let mut candidate = open_database(&copy, Access::Write)?;
             verify(&candidate.transaction()?, 0)?;
             store::check_header(path)?;
-            store::check_schema(&open_database(path, true)?, "main")?;
-            probe(path)?
+            store::check_schema(&open_database(path, Access::Write)?, "main")?;
+            probe(path, read_access)?
         }
         Err(e) => return Err(e),
     };
-    if !write {
+    if access != Access::Write {
         return Ok(read);
     }
     drop(read);
     store::check_header(path)?;
-    let db = open_database(path, true)?;
+    let db = open_database(path, Access::Write)?;
     store::check_schema(&db, "main")?;
     Ok(db)
 }
