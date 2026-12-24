@@ -4,7 +4,7 @@ use anyhow::{ensure, Context, Result};
 use std::{fs, path::Path, process::Command};
 use wasmtime::Module;
 
-fn disassemble(path: &Path, output: &Path) -> Result<()> {
+pub fn disassemble(path: &Path, output: &Path) -> Result<()> {
     let result = Command::new("llvm-objdump")
         .args(["-d", "--no-show-raw-insn"])
         .arg(path)

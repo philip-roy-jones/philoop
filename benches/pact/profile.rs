@@ -3,17 +3,24 @@
 //! Pass --heavy for convolution, FFT and oversampling. --dump DIR disassembles
 //! the timed native library, Wasm input and both non-canonicalizing Wasmtime
 //! probes with llvm-objdump. DIR must be new and its parent must exist.
-//! The raw Wasmtime probes accept no external module and never run application plugins.
+//! Add --wasmedge SDK and/or --wamr SDK for matched native, Wasmtime, PACT
+//! and LLVM AOT trials. Use trusted SDK paths. WasmEdge 0.19 uses its release
+//! layout. WAMR 2.4.6 needs bin/wamrc, include/wasm_export.h and lib/libiwasm.a
+//! built for AOT with SIMD. Only the built-in fixtures are compiled or run.
+//! Add --hardware-bounds only with a hardware bounds checking WAMR build
+//! to measure guard pages alongside explicit software memory checks.
 //! The raw_ns baseline keeps canonicalization and epoch checks enabled for
 //! comparison with earlier builds. The current host uses only epoch checks.
+mod aot;
 mod disasm;
 mod fixture;
+mod llvm;
+mod probe;
 use anyhow::{ensure, Result};
 use fixture::{Fixture, Kernel};
 use pact_host::{spec::Transport, HostConfig, PactEngine};
 use std::path::Path;
 use std::time::Instant;
-use wasmtime::{Config, Engine, Instance, Module, Store};
 
 const FRAMES: usize = 128;
 
@@ -39,48 +46,11 @@ fn raw(
     input: &[f32; FRAMES],
     dump: Option<&Path>,
 ) -> wasmtime::Result<(f64, Vec<u8>)> {
-    let mut cfg = Config::new();
-    cfg.cranelift_opt_level(wasmtime::OptLevel::Speed)
-        .cranelift_nan_canonicalization(canonical)
-        .wasm_simd(true)
-        .epoch_interruption(epochs);
-    let engine = Engine::new(&cfg)?;
-    let module = Module::new(&engine, wasm)?;
-    if let Some(dir) = dump {
-        disasm::compiled(dir, &module, epochs)
-            .map_err(|e| wasmtime::Error::msg(format!("{e:#}")))?;
-    }
-    let mut store = Store::new(&engine, ());
-    store.set_epoch_deadline(25);
-    let instance = Instance::new(&mut store, &module, &[])?;
-    let base = instance
-        .get_typed_func::<(), u32>(&mut store, "pact_io_base")?
-        .call(&mut store, ())?;
-    let init = instance.get_typed_func::<(f64, u32, u32, u32), i32>(&mut store, "pact_init")?;
-    let process =
-        instance.get_typed_func::<(u32, u32, u32, u32, u32), i32>(&mut store, "pact_process")?;
-    let memory = instance.get_memory(&mut store, "memory").unwrap();
-    memory.grow(&mut store, 1)?;
-    let stride = FRAMES as u32 * 4;
-    let out = base + stride * channels;
-    for i in 0..channels {
-        for (j, sample) in input.iter().enumerate() {
-            let addr = (base + i * stride) as usize + j * 4;
-            memory.data_mut(&mut store)[addr..addr + 4].copy_from_slice(&sample.to_le_bytes());
-        }
-    }
-    assert_eq!(
-        init.call(&mut store, (48_000., FRAMES as u32, channels, 2))?,
-        0
-    );
-    let ns = time(|| {
-        let status = process
-            .call(&mut store, (base, out, FRAMES as u32, 0, 0))
-            .unwrap();
-        assert_eq!(status, 0);
-    });
-    let samples = memory.data(&store)[out as usize..out as usize + 2 * FRAMES * 4].to_vec();
-    Ok((ns, samples))
+    let module = probe::compile(wasm, canonical, epochs, dump)?;
+    let mut instance = probe::Probe::new(&module, 48_000, FRAMES as u32, channels)?;
+    instance.input(&[input.as_slice(), input.as_slice()].concat());
+    let ns = time(|| instance.process().unwrap());
+    Ok((ns, instance.output().to_vec()))
 }
 
 fn main() -> Result<()> {
@@ -88,9 +58,24 @@ fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let mut heavy = false;
     let mut dump = None;
+    let mut sdks: Vec<aot::Sdk> = Vec::new();
+    let mut hardware = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--heavy" => heavy = true,
+            "--hardware-bounds" => hardware = true,
+            "--wasmedge" | "--wamr" => {
+                let path = args
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("expected SDK path"))?;
+                let kind = if arg == "--wasmedge" {
+                    aot::Kind::WasmEdge
+                } else {
+                    aot::Kind::Wamr
+                };
+                ensure!(!sdks.iter().any(|sdk| sdk.kind == kind), "duplicate {arg}");
+                sdks.push(aot::Sdk::load(Path::new(&path), kind)?);
+            }
             "--dump" => {
                 dump =
                     Some(std::path::PathBuf::from(args.next().ok_or_else(|| {
@@ -100,10 +85,17 @@ fn main() -> Result<()> {
             _ => anyhow::bail!("unknown option {arg}"),
         }
     }
+    ensure!(
+        !hardware || sdks.iter().any(|sdk| sdk.kind == aot::Kind::Wamr),
+        "--hardware-bounds requires --wamr"
+    );
     if let Some(dir) = &dump {
         std::fs::create_dir(dir)?;
     }
     let engine = PactEngine::new(HostConfig::default())?;
+    if !sdks.is_empty() {
+        return llvm::compare(&engine, &sdks, heavy, hardware, dump.as_deref());
+    }
     let input = std::array::from_fn(|i| ((i * 17) % 59) as f32 / 64.0 - 0.5);
     let kernels = if heavy {
         [
