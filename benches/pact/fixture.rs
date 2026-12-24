@@ -9,6 +9,9 @@ pub enum Kernel {
     Gain = 0,
     Eq = 1,
     Synth = 2,
+    Convolution = 3,
+    Spectral = 4,
+    Drive = 5,
 }
 
 type Init = unsafe extern "C" fn(*mut f32, f64);
@@ -19,28 +22,30 @@ struct NativeCode {
     _dir: TempDir,
     init: Init,
     process: Process,
+    state_floats: usize,
 }
 
 pub struct Fixture {
     code: Arc<NativeCode>,
     pub wasm: Vec<u8>,
+    pub native_path: std::path::PathBuf,
 }
 
 pub struct Cpu {
     code: Arc<NativeCode>,
-    state: [f32; 80],
+    state: Box<[f32]>,
     rate: u32,
 }
 
 impl Cpu {
     pub fn reset(&mut self) {
-        // SAFETY: dsp.cpp initializes exactly 80 floats. The Arc owns the library.
+        // SAFETY: The library supplies its state size and the Arc keeps it alive.
         unsafe { (self.code.init)(self.state.as_mut_ptr(), self.rate as f64) }
     }
 
     pub fn process(&mut self, input: &[f32; 256], output: &mut [f32; 256], frames: usize) {
         assert!(frames <= 128);
-        // SAFETY: The matched kernel accesses 80 state floats and at most
+        // SAFETY: The matched kernel accesses its declared state and at most
         //   2*frames planar samples per buffer. The Arc keeps the code alive.
         unsafe {
             (self.code.process)(
@@ -53,7 +58,13 @@ impl Cpu {
     }
 }
 
-fn compile(dir: &Path, kind: Kernel, wasm: bool, packed: bool) -> Result<std::path::PathBuf> {
+fn compile(
+    dir: &Path,
+    kind: Kernel,
+    wasm: bool,
+    packed: bool,
+    unroll: bool,
+) -> Result<std::path::PathBuf> {
     let file = dir.join(format!(
         "{kind:?}.{}",
         if wasm {
@@ -72,7 +83,8 @@ fn compile(dir: &Path, kind: Kernel, wasm: bool, packed: bool) -> Result<std::pa
             "-ffp-contract=off",
         ])
         .arg(format!("-DKERNEL={}", kind as u8))
-        .arg(format!("-DPACKED_DSP={}", u8::from(packed)));
+        .arg(format!("-DPACKED_DSP={}", u8::from(packed)))
+        .arg(format!("-DUNROLL_DSP={}", u8::from(unroll)));
     if wasm {
         cmd.args([
             "--target=wasm32",
@@ -102,25 +114,42 @@ fn compile(dir: &Path, kind: Kernel, wasm: bool, packed: bool) -> Result<std::pa
 }
 
 impl Fixture {
-    pub fn build(kind: Kernel, packed: bool) -> Result<Self> {
+    pub fn build(kind: Kernel, packed: bool, unroll: bool) -> Result<Self> {
         let temp = tempfile::tempdir()?;
         let root = temp.path().canonicalize()?;
         let dir = root.as_path();
         fs::write(dir.join("dsp.cpp"), include_bytes!("dsp.cpp"))?;
-        let file = compile(dir, kind, false, packed)?;
+        let header: Option<&[u8]> = match kind {
+            Kernel::Convolution => Some(include_bytes!("convolution.h")),
+            Kernel::Spectral => Some(include_bytes!("spectral.h")),
+            Kernel::Drive => Some(include_bytes!("drive.h")),
+            _ => None,
+        };
+        if let Some(source) = header {
+            fs::write(dir.join("kernel.h"), source)?;
+        }
+        let file = compile(dir, kind, false, packed, unroll)?;
         // SAFETY: Only load the library just built from the embedded dsp.cpp
         //   in this invocation's private temporary directory, with its exact ABI.
         let native = unsafe {
-            let library = Library::new(file)?;
+            let library = Library::new(&file)?;
+            let state_floats =
+                library.get::<unsafe extern "C" fn() -> u32>(b"native_state_floats")?() as usize;
+            if header.is_some() {
+                let validate = library.get::<unsafe extern "C" fn() -> i32>(b"native_validate")?;
+                ensure!(validate() == 1, "{kind:?} failed its signal test");
+            }
             Arc::new(NativeCode {
+                state_floats,
                 init: *library.get::<Init>(b"native_init")?,
                 process: *library.get::<Process>(b"native_process")?,
                 _library: library,
                 _dir: temp,
             })
         };
-        let bytes = fs::read(compile(dir, kind, true, packed)?)?;
+        let bytes = fs::read(compile(dir, kind, true, packed, unroll)?)?;
         Ok(Self {
+            native_path: file,
             code: native,
             wasm: bytes,
         })
@@ -129,7 +158,7 @@ impl Fixture {
     pub fn cpu(&self, rate: u32) -> Cpu {
         let mut cpu = Cpu {
             code: self.code.clone(),
-            state: [0.; 80],
+            state: vec![0.; self.code.state_floats].into_boxed_slice(),
             rate,
         };
         cpu.reset();

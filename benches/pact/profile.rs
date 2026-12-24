@@ -1,12 +1,17 @@
-//! Isolate code generation and boundary costs with the three built-in DSP kernels.
+//! Isolate code generation and boundary costs with the built-in DSP kernels.
 //! cargo run --locked --release -p pact-host --example pact_profile
+//! Pass --heavy for convolution, FFT and oversampling. --dump DIR disassembles
+//! the timed native library, Wasm input and both non-canonicalizing Wasmtime
+//! probes with llvm-objdump. DIR must be new and its parent must exist.
 //! The raw Wasmtime probes accept no external module and never run application plugins.
 //! The raw_ns baseline keeps canonicalization and epoch checks enabled for
 //! comparison with earlier builds. The current host uses only epoch checks.
+mod disasm;
 mod fixture;
 use anyhow::{ensure, Result};
 use fixture::{Fixture, Kernel};
 use pact_host::{spec::Transport, HostConfig, PactEngine};
+use std::path::Path;
 use std::time::Instant;
 use wasmtime::{Config, Engine, Instance, Module, Store};
 
@@ -32,6 +37,7 @@ fn raw(
     epochs: bool,
     channels: u32,
     input: &[f32; FRAMES],
+    dump: Option<&Path>,
 ) -> wasmtime::Result<(f64, Vec<u8>)> {
     let mut cfg = Config::new();
     cfg.cranelift_opt_level(wasmtime::OptLevel::Speed)
@@ -40,6 +46,10 @@ fn raw(
         .epoch_interruption(epochs);
     let engine = Engine::new(&cfg)?;
     let module = Module::new(&engine, wasm)?;
+    if let Some(dir) = dump {
+        disasm::compiled(dir, &module, epochs)
+            .map_err(|e| wasmtime::Error::msg(format!("{e:#}")))?;
+    }
     let mut store = Store::new(&engine, ());
     store.set_epoch_deadline(25);
     let instance = Instance::new(&mut store, &module, &[])?;
@@ -75,15 +85,48 @@ fn raw(
 
 fn main() -> Result<()> {
     ensure!(!cfg!(debug_assertions), "Use release optimization");
+    let mut args = std::env::args().skip(1);
+    let mut heavy = false;
+    let mut dump = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--heavy" => heavy = true,
+            "--dump" => {
+                dump =
+                    Some(std::path::PathBuf::from(args.next().ok_or_else(|| {
+                        anyhow::anyhow!("expected output directory")
+                    })?))
+            }
+            _ => anyhow::bail!("unknown option {arg}"),
+        }
+    }
+    if let Some(dir) = &dump {
+        std::fs::create_dir(dir)?;
+    }
     let engine = PactEngine::new(HostConfig::default())?;
     let input = std::array::from_fn(|i| ((i * 17) % 59) as f32 / 64.0 - 0.5);
-    for (kind, kernel) in [
-        ("gain", Kernel::Gain),
-        ("eq", Kernel::Eq),
-        ("synth", Kernel::Synth),
-    ] {
-        for packed in 0..=1 {
-            let fixture = Fixture::build(kernel, packed != 0)?;
+    let kernels = if heavy {
+        [
+            ("convolution", Kernel::Convolution),
+            ("spectral", Kernel::Spectral),
+            ("drive", Kernel::Drive),
+        ]
+    } else {
+        [
+            ("gain", Kernel::Gain),
+            ("eq", Kernel::Eq),
+            ("synth", Kernel::Synth),
+        ]
+    };
+    for (kind, kernel) in kernels {
+        for variant in 0..=if heavy { 2 } else { 1 } {
+            let packed = u8::from(variant > 0);
+            let unroll = variant == 2;
+            let fixture = Fixture::build(kernel, packed != 0, unroll)?;
+            let dir = dump.as_ref().map(|d| d.join(format!("{kind}-{variant}")));
+            if let Some(dir) = &dir {
+                disasm::inputs(dir, &fixture)?;
+            }
             let wasm = &fixture.wasm;
             let mut cpu = fixture.cpu(48_000);
             let mut stereo_input = [0.; FRAMES * 2];
@@ -122,8 +165,9 @@ fn main() -> Result<()> {
                     .eq(reference.iter().copied()),
                 "native {kind} differs from PACT"
             );
-            let probe = |canonical, epochs| -> Result<f64> {
-                let (ns, samples) = raw(wasm, canonical, epochs, channels as u32, &input)
+            let probe = |canonical: bool, epochs: bool| -> Result<f64> {
+                let path = if canonical { None } else { dir.as_deref() };
+                let (ns, samples) = raw(wasm, canonical, epochs, channels as u32, &input, path)
                     .map_err(|error| anyhow::anyhow!("{error:#}"))?;
                 ensure!(samples == reference, "raw {kind} differs from PACT");
                 Ok(ns)
@@ -131,7 +175,7 @@ fn main() -> Result<()> {
             println!(
                 "{}",
                 serde_json::json!({
-                    "kernel":kind,"packed":packed,"frames":FRAMES,"pact_ns":ns,"native_ns":native_ns,
+                    "kernel":kind,"packed":packed,"unroll":unroll,"frames":FRAMES,"pact_ns":ns,"native_ns":native_ns,
                     "raw_ns":probe(true,true)?,"no_nan_canonicalization_ns":probe(false,true)?,
                     "no_epoch_checks_ns":probe(true,false)?,"neither_ns":probe(false,false)?
                 })

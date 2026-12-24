@@ -4,7 +4,9 @@
 //! Compilation, instantiation, buffer preparation and parity checks are outside the DSP timers.
 //! --packed uses explicit SIMD on both targets. --dsp-only skips clocked playback.
 //! --quick runs just the 48 kHz, 128-frame DSP comparison.
-mod fixture;
+//! --heavy runs a synth through 8x drive, convolution and spectral EQ. Add --packed
+//! and optionally --unroll to compare the same optimizations on both targets.
+pub mod fixture;
 mod kernels;
 mod pace;
 use anyhow::{ensure, Result};
@@ -22,11 +24,16 @@ const MIX_TRACKS: usize = 32;
 struct Workload<'a> {
     name: &'static str,
     packed: bool,
+    unroll: bool,
     tracks: usize,
     chain: &'a [&'a Pair],
 }
 
 impl Workload<'_> {
+    fn latency(&self) -> usize {
+        self.chain.iter().map(|p| p.latency()).sum()
+    }
+
     fn create(&self, runtime: Runtime, rate: u32) -> Result<Chain> {
         self.chain
             .iter()
@@ -81,7 +88,7 @@ fn identical(a: &[[f32; 2]], b: &[[f32; 2]]) -> bool {
             .all(|(l, r)| l.map(f32::to_bits) == r.map(f32::to_bits))
 }
 
-fn verify(a: &Run, b: &Run) -> Result<()> {
+fn verify(a: &Run, b: &Run, latency: usize) -> Result<()> {
     ensure!(a.position == b.position, "unaligned audio");
     ensure!(
         identical(&a.samples, &b.samples),
@@ -91,7 +98,7 @@ fn verify(a: &Run, b: &Run) -> Result<()> {
     for block in a.samples.chunks_exact(a.samples.len() / a.chains.len()) {
         ensure!(
             block.iter().flatten().all(|x| x.is_finite())
-                && block.iter().flatten().any(|&x| x != 0.),
+                && (a.position <= latency as u64 || block.iter().flatten().any(|&x| x != 0.)),
             "silent or invalid block at frame {}",
             a.position
         );
@@ -104,10 +111,11 @@ fn percentile(sorted: &[u64], per_mille: usize) -> u64 {
 }
 
 fn summary(times: &mut [u64], budget_ns: f64) -> serde_json::Value {
+    let mean = times.iter().sum::<u64>() as f64 / times.len() as f64 / 1e3;
     times.sort_unstable();
     let us = |n| percentile(times, n) as f64 / 1e3;
     json!({
-        "p50_us":us(500),"p95_us":us(950),"p99_us":us(990),"p999_us":us(999),"max_us":us(1000),
+        "mean_us":mean,"p50_us":us(500),"p95_us":us(950),"p99_us":us(990),"p999_us":us(999),"max_us":us(1000),
         "p99_budget_percent":100. * percentile(times,990) as f64 / budget_ns,
         "over_budget":times.iter().filter(|&&ns| ns as f64 > budget_ns).count()
     })
@@ -134,7 +142,7 @@ fn compare(job: &Workload, rate: u32, frames: usize) -> Result<()> {
     for _ in 0..64 {
         native.block(&input);
         pact.block(&input);
-        verify(&native, &pact)?;
+        verify(&native, &pact, job.latency())?;
     }
     native.times.clear();
     pact.times.clear();
@@ -149,7 +157,7 @@ fn compare(job: &Workload, rate: u32, frames: usize) -> Result<()> {
                 run.block(&input);
             }
         }
-        verify(&native, &pact)?;
+        verify(&native, &pact, 0)?;
     }
     let budget = frames as f64 * 1e9 / rate as f64;
     let a = summary(&mut native.times, budget);
@@ -157,7 +165,7 @@ fn compare(job: &Workload, rate: u32, frames: usize) -> Result<()> {
     println!(
         "{}",
         json!({
-            "mode":"dsp","workload":job.name,"packed":job.packed,"rate":rate,"frames":frames,"tracks":job.tracks,
+            "mode":"dsp","workload":job.name,"packed":job.packed,"unroll":job.unroll,"rate":rate,"frames":frames,"tracks":job.tracks,
             "blocks":native.times.len(),"budget_us":budget/1e3,"native":a,"pact":b,
             "median_ratio":percentile(&pact.times,500) as f64/percentile(&native.times,500) as f64
         })
@@ -201,42 +209,72 @@ fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     for arg in &args {
         ensure!(
-            matches!(arg.as_str(), "--quick" | "--dsp-only" | "--packed"),
+            matches!(
+                arg.as_str(),
+                "--quick" | "--dsp-only" | "--packed" | "--heavy" | "--unroll"
+            ),
             "unknown option {arg}"
         );
     }
     let quick = args.iter().any(|arg| arg == "--quick");
     let packed = args.iter().any(|arg| arg == "--packed");
-    let gain = Pair::build(Kernel::Gain, packed)?;
-    let eq = Pair::build(Kernel::Eq, packed)?;
-    let synth = Pair::build(Kernel::Synth, packed)?;
-    if packed {
-        check_packed(&Pair::build(Kernel::Gain, false)?, &gain)?;
-        check_packed(&Pair::build(Kernel::Eq, false)?, &eq)?;
-        check_packed(&Pair::build(Kernel::Synth, false)?, &synth)?;
-    }
+    let heavy = args.iter().any(|arg| arg == "--heavy");
+    let unroll = args.iter().any(|arg| arg == "--unroll");
+    ensure!(
+        !unroll || (heavy && packed),
+        "--unroll requires --heavy --packed"
+    );
+    let kinds: &[Kernel] = if heavy {
+        &[
+            Kernel::Synth,
+            Kernel::Drive,
+            Kernel::Convolution,
+            Kernel::Spectral,
+        ]
+    } else {
+        &[Kernel::Synth, Kernel::Eq, Kernel::Gain]
+    };
+    let plugins = kinds
+        .iter()
+        .map(|&kind| {
+            let pair = Pair::build(kind, packed, unroll)?;
+            if packed {
+                check_packed(&Pair::build(kind, false, false)?, &pair)?;
+            }
+            Ok(pair)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let chain: Vec<_> = plugins.iter().collect();
     let mix = Workload {
-        name: "mix",
+        name: if heavy { "heavy" } else { "mix" },
         packed,
-        tracks: MIX_TRACKS,
-        chain: &[&synth, &eq, &gain],
+        unroll,
+        tracks: if heavy { 8 } else { MIX_TRACKS },
+        chain: &chain,
     };
     for rate in [48_000, 96_000] {
         for frames in [32, 64, 128] {
             if quick && (rate != 48_000 || frames != 128) {
                 continue;
             }
-            for (name, pair) in [("gain", &gain), ("eq", &eq), ("synth", &synth)] {
-                compare(
-                    &Workload {
-                        name,
-                        packed,
-                        tracks: 16,
-                        chain: &[pair],
-                    },
-                    rate,
-                    frames,
-                )?;
+            if !heavy {
+                for (name, pair) in [
+                    ("gain", &plugins[2]),
+                    ("eq", &plugins[1]),
+                    ("synth", &plugins[0]),
+                ] {
+                    compare(
+                        &Workload {
+                            name,
+                            packed,
+                            unroll,
+                            tracks: 16,
+                            chain: &[pair],
+                        },
+                        rate,
+                        frames,
+                    )?;
+                }
             }
             compare(&mix, rate, frames)?;
         }
@@ -247,17 +285,13 @@ fn main() -> Result<()> {
     let mut order = [Runtime::Native, Runtime::Pact];
     for round in 1..=ROUNDS {
         for (rate, frames, tracks) in [
-            (48_000, 128, 8),
-            (48_000, 128, MIX_TRACKS),
-            (48_000, 64, MIX_TRACKS),
-            (96_000, 128, MIX_TRACKS),
-            (96_000, 64, MIX_TRACKS),
+            (48_000, 128, if heavy { 4 } else { 8 }),
+            (48_000, 128, mix.tracks),
+            (48_000, 64, mix.tracks),
+            (96_000, 128, mix.tracks),
+            (96_000, 64, mix.tracks),
         ] {
-            let play = |runtime| {
-                pace::run(round, runtime, rate, frames, tracks, packed, || {
-                    mix.create(runtime, rate)
-                })
-            };
+            let play = |runtime| pace::run(round, runtime, rate, frames, tracks, &mix);
             let a = play(order[0])?;
             let b = play(order[1])?;
             ensure!(
@@ -286,26 +320,47 @@ mod tests {
             times: vec![],
             position: 1,
         };
-        assert!(verify(&run, &run).is_err());
+        assert!(verify(&run, &run, 0).is_err());
+        verify(&run, &run, 1).unwrap();
         run.samples[1][0] = 0.1;
-        verify(&run, &run).unwrap();
+        verify(&run, &run, 0).unwrap();
         let other = Run {
             samples: vec![[0.1, 0.3], [0.2, 0.]],
             chains: vec![vec![], vec![]],
             times: vec![],
             position: 1,
         };
-        assert!(verify(&run, &other).is_err());
+        assert!(verify(&run, &other, 0).is_err());
     }
 
     #[test]
     fn deadline_is_for_the_entire_block_and_equality_is_on_time() {
         let stats = summary(&mut [500, 400, 600, 100, 200, 300], 500.);
         assert_eq!(stats["over_budget"], 1);
+        assert_eq!(stats["mean_us"], 0.35);
         assert_eq!(stats["p50_us"], 0.3);
         assert_eq!(stats["p99_budget_percent"], 120.);
         let data: Vec<u64> = (1..=1000).collect();
         assert_eq!(percentile(&data, 990), 990);
         assert_eq!(percentile(&data, 999), 999);
+    }
+
+    #[test]
+    #[ignore = "requires clang++ and wasm-ld"]
+    fn heavy_effects_match_scalar_across_block_boundaries() -> Result<()> {
+        for (kind, latency) in [
+            (Kernel::Convolution, 0),
+            (Kernel::Drive, 31),
+            (Kernel::Spectral, 1024),
+        ] {
+            let reference = Pair::build(kind, false, false)?;
+            assert_eq!(reference.latency(), latency);
+            for unroll in [false, true] {
+                let packed = Pair::build(kind, true, unroll)?;
+                assert_eq!(packed.latency(), latency);
+                check_packed(&reference, &packed)?;
+            }
+        }
+        Ok(())
     }
 }

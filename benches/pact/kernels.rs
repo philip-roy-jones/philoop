@@ -60,8 +60,12 @@ impl Pair {
         self.kind == Kernel::Synth
     }
 
-    pub fn build(kind: Kernel, packed: bool) -> Result<Self> {
-        let fixture = Fixture::build(kind, packed)?;
+    pub fn latency(&self) -> usize {
+        self.bundle.manifest.latency_samples as usize
+    }
+
+    pub fn build(kind: Kernel, packed: bool, unroll: bool) -> Result<Self> {
+        let fixture = Fixture::build(kind, packed, unroll)?;
         let bytes = &fixture.wasm;
         let core = pact::shared_engine()?.compile(bytes)?;
         let probe = core.instantiate(48_000., 128, None, None)?;

@@ -7,6 +7,12 @@
 #define NAME "eq"
 #elif KERNEL == 2
 #define NAME "synth"
+#elif KERNEL == 3
+#define NAME "convolution"
+#elif KERNEL == 4
+#define NAME "spectral"
+#elif KERNEL == 5
+#define NAME "drive"
 #else
 #error Unknown kernel
 #endif
@@ -15,8 +21,12 @@
 using Pack = float __attribute__((ext_vector_type(4)));
 #endif
 
+#if KERNEL >= 3
+#include "kernel.h"
+#else
+static constexpr unsigned STATE_FLOATS = 80;
 static void init(float *s, double rate) {
-    for (unsigned i = 0; i < 80; ++i) s[i] = 0;
+    for (unsigned i = 0; i < STATE_FLOATS; ++i) s[i] = 0;
 #if KERNEL == 2
     for (unsigned v = 0; v < 16; ++v) {
         s[v] = v * 0.0625f;
@@ -196,9 +206,11 @@ static void process(float *s, const float *in, float *out, uint32_t n) {
 #endif
 }
 
+#endif
+
 #ifdef __wasm__
 #define EXPORT(name) extern "C" __attribute__((export_name(#name)))
-static float state[80];
+static float state[STATE_FLOATS];
 static double sample_rate;
 extern "C" unsigned char __heap_base;
 static const char manifest[] =
@@ -207,6 +219,11 @@ static const char manifest[] =
     R"("category":"instrument",)"
 #else
     R"("category":"effect","audio_inputs":[{"name":"In","channels":2,"main":true}],)"
+#if KERNEL == 4
+    R"("latency_samples":1024,)"
+#elif KERNEL == 5
+    R"("latency_samples":31,)"
+#endif
 #endif
     R"("audio_outputs":[{"name":"Out","channels":2,"main":true}]})";
 
@@ -235,6 +252,10 @@ EXPORT(pact_process) int pact_process(const float *in, float *out, uint32_t n,
 #define PUBLIC extern "C" __declspec(dllexport)
 #else
 #define PUBLIC extern "C" __attribute__((visibility("default")))
+#endif
+PUBLIC uint32_t native_state_floats() { return STATE_FLOATS; }
+#if KERNEL >= 3
+PUBLIC int native_validate() { return validate() ? 1 : 0; }
 #endif
 PUBLIC void native_init(float *state, double rate) { init(state, rate); }
 PUBLIC void native_process(float *state, const float *in, float *out, uint32_t n) {

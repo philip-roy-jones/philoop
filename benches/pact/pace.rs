@@ -1,5 +1,5 @@
 use anyhow::{ensure, Context, Result};
-use philoop_engine::session::{Edit, Effect, Output, Session};
+use philoop_engine::session::{Edit, Output, Session};
 use std::{
     thread,
     time::{Duration, Instant},
@@ -12,8 +12,7 @@ pub(super) fn run(
     rate: u32,
     frames: usize,
     tracks: usize,
-    packed: bool,
-    mut track: impl FnMut() -> Result<Vec<Box<dyn Effect>>>,
+    mix: &super::Workload<'_>,
 ) -> Result<Vec<[f32; 2]>> {
     ensure!(tracks > 0, "empty paced mix");
     let mut edits = vec![Edit::Bus {
@@ -24,8 +23,7 @@ pub(super) fn run(
     let mut id = 0;
     for _ in 0..tracks {
         let mut parent = 0;
-        let chain = track()?;
-        ensure!(chain.len() == 3, "expected synth, EQ and gain");
+        let chain = mix.create(runtime, rate)?;
         for effect in chain.into_iter().rev() {
             id += 1;
             edits.push(Edit::Bus {
@@ -77,10 +75,11 @@ pub(super) fn run(
     let audio = capture
         .get(offset..offset + length)
         .context("truncated paced mix")?;
+    let latency = mix.latency();
     for (i, block) in audio.chunks_exact(frames).enumerate() {
         ensure!(
             block.iter().flatten().all(|s| s.is_finite())
-                && block.iter().flatten().any(|s| *s != 0.),
+                && ((i + 1) * frames <= latency || block.iter().flatten().any(|s| *s != 0.)),
             "invalid or silent paced block {i}"
         );
     }
@@ -92,7 +91,7 @@ pub(super) fn run(
     println!(
         "{}",
         serde_json::json!({
-            "mode": "paced", "packed": packed, "round": round, "runtime": format!("{runtime:?}"), "rate": rate, "frames": frames, "tracks": tracks,
+            "mode": "paced", "workload":mix.name,"packed": mix.packed, "unroll":mix.unroll, "round": round, "runtime": format!("{runtime:?}"), "rate": rate, "frames": frames, "tracks": tracks,
             "audio_seconds": length as f64 / rate as f64, "wall_seconds": elapsed.as_secs_f64(),
             "budget_us": frames as f64 * 1e6 / rate as f64,
             "mean_process_us": timing.process_ns as f64 / blocks as f64 / 1e3,
