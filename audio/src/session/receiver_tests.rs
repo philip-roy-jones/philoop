@@ -587,7 +587,12 @@ fn large_float_and_split_startup_then_dropout_and_recovery() -> Result<()> {
             (4096, 0)
         );
         d.callback(4096, fragment, |_| 0.)?;
+        d.lease().pause_refill.store(true, SeqCst);
+        let queued = d.written() - d.read;
+        assert!(queued < 8192);
         d.dropout(8192)?;
+        assert_eq!(d.written() - d.read, queued);
+        d.lease().pause_refill.store(false, SeqCst);
         d.refilled();
         assert_eq!(d.link().size.load(SeqCst), 8192);
         for _ in 0..3 {
