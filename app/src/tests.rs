@@ -89,9 +89,14 @@ impl Desktop {
         self.frame(vec![]);
         self.check();
     }
+    #[track_caller]
     fn check(&self) {
         if let Dialog::Error(ref message) = self.app.dialog {
-            panic!("{message}")
+            let blocked = self.app.control.as_ref().map(|control| control.blocked);
+            panic!(
+                "{message} (session blocked: {blocked:?}, status: {}, edit error: {})",
+                self.app.status, self.app.pages.failed
+            )
         }
     }
     fn frame(&mut self, events: Vec<Input>) {

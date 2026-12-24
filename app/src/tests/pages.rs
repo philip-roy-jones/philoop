@@ -81,6 +81,7 @@ pub(super) fn queue_edits<T>(
     );
     result
 }
+#[track_caller]
 pub(super) fn settle(d: &mut Desktop, old: &str) {
     d.wait(|s| {
         !s.bridge.unsettled()
