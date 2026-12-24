@@ -292,6 +292,7 @@ fn stage(db: &Path, token: &Value, target: &str, [start, stop]: [u64; 2]) -> Res
 
 #[test]
 fn tracks_and_master_play_live_as_rendered() -> Result<()> {
+    let _render = pact_render::shared();
     let dir = tempfile::tempdir()?;
     let song = studio(dir.path())?;
     let db = dir.path().join("song.phlp");
@@ -365,6 +366,7 @@ fn tracks_and_master_play_live_as_rendered() -> Result<()> {
 
 #[test]
 fn the_graph_mirrors_each_tracks_instrument_fader_and_master() -> Result<()> {
+    let _render = pact_render::shared();
     let dir = tempfile::tempdir()?;
     let db = dir.path().join("song.phlp");
     let mut song = studio(dir.path())?;
@@ -443,6 +445,7 @@ fn the_graph_mirrors_each_tracks_instrument_fader_and_master() -> Result<()> {
 
 #[test]
 fn a_sampler_track_repitches_c4_c5_and_c6_like_fl_resample() -> Result<()> {
+    let _render = pact_render::shared();
     let dir = tempfile::tempdir()?;
     let take: Vec<f32> = (0..1024).map(|i| (i + 1) as f32 / 1024.).collect();
     let pin = wav(dir.path(), "ramp.wav", take.clone())?;
@@ -505,6 +508,7 @@ fn a_sampler_track_repitches_c4_c5_and_c6_like_fl_resample() -> Result<()> {
 
 #[test]
 fn routed_tracks_play_live_as_rendered_and_as_the_batch_graph() -> Result<()> {
+    let _render = pact_render::shared();
     let dir = tempfile::tempdir()?;
     let song = routed(dir.path())?;
     let db = dir.path().join("song.phlp");
@@ -559,6 +563,7 @@ fn routed_tracks_play_live_as_rendered_and_as_the_batch_graph() -> Result<()> {
 
 #[test]
 fn outputs_sends_and_solo_follow_each_tracks_path() -> Result<()> {
+    let _render = pact_render::shared();
     let dir = tempfile::tempdir()?;
     let song = routed(dir.path())?;
     let db = dir.path().join("song.phlp");
@@ -630,6 +635,7 @@ fn outputs_sends_and_solo_follow_each_tracks_path() -> Result<()> {
 
 #[test]
 fn a_feedback_loop_is_refused_untouched() -> Result<()> {
+    let _render = pact_render::shared();
     let dir = tempfile::tempdir()?;
     let song = routed(dir.path())?;
     let mut looped = song.clone();
@@ -658,6 +664,7 @@ fn a_feedback_loop_is_refused_untouched() -> Result<()> {
 
 #[test]
 fn sends_mutes_and_solos_change_live_as_fresh_renders() -> Result<()> {
+    let _render = pact_render::shared();
     let dir = tempfile::tempdir()?;
     let db = dir.path().join("song.phlp");
     let mut song = routed(dir.path())?;
@@ -737,6 +744,7 @@ fn sends_mutes_and_solos_change_live_as_fresh_renders() -> Result<()> {
 
 #[test]
 fn a_routing_change_plays_on_as_a_fresh_render() -> Result<()> {
+    let _render = pact_render::shared();
     let dir = tempfile::tempdir()?;
     let db = dir.path().join("song.phlp");
     let mut song = routed(dir.path())?;
@@ -777,6 +785,7 @@ fn a_routing_change_plays_on_as_a_fresh_render() -> Result<()> {
 
 #[test]
 fn a_muted_audio_track_or_clip_is_silent_and_follows_while_playing() -> Result<()> {
+    let _render = pact_render::shared();
     let dir = tempfile::tempdir()?;
     let mut song = studio(dir.path())?;
     song["score"]["tracks"]["loop"] = track("audio", "Loop", 4);
@@ -828,6 +837,7 @@ fn a_muted_audio_track_or_clip_is_silent_and_follows_while_playing() -> Result<(
 
 #[test]
 fn a_fader_turned_during_playback_is_heard_without_a_rebuild() -> Result<()> {
+    let _render = pact_render::shared();
     let dir = tempfile::tempdir()?;
     let db = dir.path().join("song.phlp");
     let v = create(&db, &studio(dir.path())?)?;
@@ -887,6 +897,7 @@ fn a_fader_turned_during_playback_is_heard_without_a_rebuild() -> Result<()> {
 
 #[test]
 fn a_samplers_polarity_flips_while_the_song_plays() -> Result<()> {
+    let _render = pact_render::shared();
     let dir = tempfile::tempdir()?;
     let db = dir.path().join("song.phlp");
     let v = create(&db, &studio(dir.path())?)?;
@@ -909,6 +920,7 @@ fn a_samplers_polarity_flips_while_the_song_plays() -> Result<()> {
 
 #[test]
 fn a_sampler_trim_reaches_a_hit_ringing_past_the_end() -> Result<()> {
+    let _render = pact_render::shared();
     let dir = tempfile::tempdir()?;
     let pin = wav(
         dir.path(),
@@ -974,6 +986,7 @@ fn hear_variant(dir: &Path, v: &Value) -> Result<Vec<[f32; 2]>> {
 
 #[test]
 fn linked_copies_share_notes_and_independent_copies_do_not() -> Result<()> {
+    let _render = pact_render::shared();
     let dir = tempfile::tempdir()?;
     let song = studio(dir.path())?;
     let db = dir.path().join("song.phlp");
@@ -1005,6 +1018,7 @@ fn linked_copies_share_notes_and_independent_copies_do_not() -> Result<()> {
 
 #[test]
 fn undoing_unlink_waits_for_later_edits_to_the_shared_notes() -> Result<()> {
+    let _render = pact_render::shared();
     let dir = tempfile::tempdir()?;
     let db = dir.path().join("song.phlp");
     let v = create(&db, &studio(dir.path())?)?;
@@ -1060,6 +1074,7 @@ fn undoing_unlink_waits_for_later_edits_to_the_shared_notes() -> Result<()> {
 
 #[test]
 fn cut_groups_choke_across_tracks() -> Result<()> {
+    let _render = pact_render::shared();
     let dir = tempfile::tempdir()?;
     let open: Vec<f32> = (0..9000).map(|i| 0.4 * (i as f32 * 0.37).sin()).collect();
     let pin = wav(dir.path(), "open.wav", open)?;
@@ -1219,6 +1234,7 @@ fn silent(tracks: &[&str]) -> Levels {
 
 #[test]
 fn the_meters_read_each_track_as_a_fresh_render() -> Result<()> {
+    let _render = pact_render::shared();
     let dir = tempfile::tempdir()?;
     let db = dir.path().join("song.phlp");
     let v = create(&db, &trio(dir.path())?)?;
@@ -1288,6 +1304,7 @@ fn the_meters_read_each_track_as_a_fresh_render() -> Result<()> {
 
 #[test]
 fn meters_follow_tracks_as_they_come_and_go() -> Result<()> {
+    let _render = pact_render::shared();
     let dir = tempfile::tempdir()?;
     let db = dir.path().join("song.phlp");
     let v = create(&db, &trio(dir.path())?)?;
@@ -1363,6 +1380,7 @@ fn meters_follow_tracks_as_they_come_and_go() -> Result<()> {
 
 #[test]
 fn session_reads_the_meters() -> Result<()> {
+    let _render = pact_render::shared();
     let dir = tempfile::tempdir()?;
     let db = dir.path().join("song.phlp");
     let v = create(&db, &trio(dir.path())?)?;
@@ -1385,6 +1403,7 @@ fn session_reads_the_meters() -> Result<()> {
 
 #[test]
 fn songs_with_an_earlier_playlist_are_refused_untouched() -> Result<()> {
+    let _render = pact_render::shared();
     let dir = tempfile::tempdir()?;
     let db = dir.path().join("old.phlp");
     let error = create(
@@ -1409,6 +1428,7 @@ fn songs_with_an_earlier_playlist_are_refused_untouched() -> Result<()> {
 
 #[test]
 fn mixer_dsp_mix_and_sends_match_between_live_render_and_batch() -> Result<()> {
+    let _render = pact_render::shared();
     use philoop_music::mixer::{EqBand, Routes};
     let dir = tempfile::tempdir()?;
     let tone: Vec<[f32; 2]> = (0..4096)
@@ -1543,6 +1563,7 @@ fn mixer_dsp_mix_and_sends_match_between_live_render_and_batch() -> Result<()> {
 
 #[test]
 fn trim_slice_mute_swing_and_a_reversed_sampler() -> Result<()> {
+    let _render = pact_render::shared();
     use philoop_music::playlist::swing_tick;
     let dir = tempfile::tempdir()?;
     assert_eq!(swing_tick(0, 0.5, 1.0), 0);
@@ -1620,6 +1641,7 @@ fn trim_slice_mute_swing_and_a_reversed_sampler() -> Result<()> {
 
 #[test]
 fn adding_or_swapping_a_send_on_an_already_routed_target_rebuilds_live_playback() -> Result<()> {
+    let _render = pact_render::shared();
     let dir = tempfile::tempdir()?;
     let db = dir.path().join("song.phlp");
     let song = routed(dir.path())?;
@@ -1675,6 +1697,7 @@ fn adding_or_swapping_a_send_on_an_already_routed_target_rebuilds_live_playback(
 
 #[test]
 fn master_stereo_separation_updates_live_when_backing_row_is_created_or_removed() -> Result<()> {
+    let _render = pact_render::shared();
     let dir = tempfile::tempdir()?;
     let frames: Vec<[f32; 2]> = (0..24000)
         .map(|i| {
@@ -1747,6 +1770,7 @@ fn master_stereo_separation_updates_live_when_backing_row_is_created_or_removed(
 
 #[test]
 fn rendering_score_track_backing_matches_score_mix_and_batch() -> Result<()> {
+    let _render = pact_render::shared();
     let dir = tempfile::tempdir()?;
     for (name, song) in [
         ("unrouted", full_velocity(studio(dir.path())?)),
@@ -1767,6 +1791,7 @@ fn rendering_score_track_backing_matches_score_mix_and_batch() -> Result<()> {
 
 #[test]
 fn prepare_mix_and_mix_sync_follow_playlist_pan_law() -> Result<()> {
+    let _render = pact_render::shared();
     let dir = tempfile::tempdir()?;
     let mut song = studio(dir.path())?;
     song["score"]["tracks"]["backing"] = json!({"gain": 1.0});
@@ -1809,6 +1834,7 @@ fn prepare_mix_and_mix_sync_follow_playlist_pan_law() -> Result<()> {
 
 #[test]
 fn mono_clips_on_stereo_tracks_play_dual_mono_in_live_render_and_batch() -> Result<()> {
+    let _render = pact_render::shared();
     let dir = tempfile::tempdir()?;
     let mono_samples: Vec<f32> = (0..4800).map(|i| 0.4 - i as f32 / 24000.0).collect();
     let stereo_frames: Vec<[f32; 2]> = (0..4800)
@@ -1977,6 +2003,7 @@ fn mono_clips_on_stereo_tracks_play_dual_mono_in_live_render_and_batch() -> Resu
 
 #[test]
 fn every_master_field_writes_on_a_new_song_and_undo_takes_the_row_away() -> Result<()> {
+    let _render = pact_render::shared();
     let dir = tempfile::tempdir()?;
     let tone = wav(dir.path(), "tone.wav", vec![0.25; 4800])?;
     let song = json!({
@@ -2497,6 +2524,7 @@ fn steps_on_instruments_and_effects_reach_every_render_path() -> Result<()> {
 
 #[test]
 fn arranged_native_insert_has_the_song_clock() -> Result<()> {
+    let _render = pact_render::shared();
     let dir = tempfile::tempdir()?;
     let mut song = plugin_song(
         dir.path(),
