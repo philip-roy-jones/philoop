@@ -52,20 +52,12 @@ impl Desktop {
         self.run_frame(input)
     }
 
-    fn idle_frame(&mut self, steps: f32) {
+    pub(super) fn poll_frame(&mut self) {
         self.run_frame(RawInput {
-            predicted_dt: steps * RawInput::default().predicted_dt,
+            predicted_dt: 0.,
             modifiers: self.app.probes.modifiers,
             ..Default::default()
         });
-    }
-
-    pub(super) fn poll_frame(&mut self) {
-        self.idle_frame(0.);
-    }
-
-    pub(super) fn pause(&mut self) {
-        self.idle_frame(24.);
     }
 
     #[track_caller]
@@ -100,10 +92,4 @@ fn only_scripted_frames_advance_the_clock() {
         d.frame(vec![]);
         assert_eq!(time(&d), before + step);
     }
-    let before = time(&d);
-    d.pause();
-    assert!((time(&d) - before - 24. * step).abs() < 1e-6);
-    let after = time(&d);
-    d.frame(vec![]);
-    assert_eq!(time(&d), after + step);
 }

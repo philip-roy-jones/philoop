@@ -118,7 +118,6 @@ pub fn fader(gain: f64) -> f64 {
 #[derive(Clone, Copy)]
 pub enum Patterns {
     Independent,
-    LinkedHats,
     Linked,
 }
 
@@ -129,17 +128,11 @@ fn bars(
     events: &BTreeMap<String, Note>,
     patterns: Patterns,
 ) {
-    let linked = match patterns {
-        Patterns::Independent => false,
-        Patterns::LinkedHats => track == "hat",
-        Patterns::Linked => true,
-    };
     for bar in 0..8 {
         let id = format!("{track}.{}", bar + 1);
-        let pattern = if linked {
-            format!("{track}.1")
-        } else {
-            id.clone()
+        let pattern = match patterns {
+            Patterns::Independent => id.clone(),
+            Patterns::Linked => format!("{track}.1"),
         };
         list.patterns
             .entry(pattern.clone())

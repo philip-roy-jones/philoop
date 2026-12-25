@@ -11,7 +11,7 @@ fn data(d: &Desktop) -> &authoring_bridge::Pages {
 }
 
 fn open() -> Desktop {
-    let mut d = pages::open_with_drums(Output::Manual, fixture::Patterns::LinkedHats);
+    let mut d = pages::open();
     front(&mut d);
     d
 }
@@ -32,6 +32,7 @@ fn ruler(d: &Desktop, tick: f64) -> Pos2 {
 }
 
 trait Hand {
+    fn pause(&mut self);
     fn tap(&mut self, at: Pos2);
     fn tap_with(&mut self, at: Pos2, keys: Modifiers);
     fn sweep(&mut self, from: Pos2, to: Pos2, keys: Modifiers);
@@ -42,6 +43,11 @@ trait Hand {
 }
 
 impl Hand for Desktop {
+    fn pause(&mut self) {
+        for _ in 0..24 {
+            self.frame(vec![]);
+        }
+    }
     fn tap(&mut self, at: Pos2) {
         self.pause();
         self.motion(at);
@@ -1842,7 +1848,7 @@ fn clicks_started_while_waiting_for_the_score_do_not_apply_after_refresh() {
 #[test]
 fn playing_and_stopped_edits_follow_the_verified_score() {
     let mut d = open();
-    let original = d.prefix(4 * BAR);
+    let original = d.reference();
     d.space();
     playing(&mut d);
     compare(&d.pull(128), &original[..128]);
@@ -1861,7 +1867,7 @@ fn playing_and_stopped_edits_follow_the_verified_score() {
     compare(&d.pull(128), &original[128..256]);
     drop(lock);
     d.saved();
-    let revised = d.prefix(4 * BAR);
+    let revised = d.reference();
     assert_ne!(original, revised);
     assert_eq!(d.app.playing(), d.status()["playing"] == true);
     assert!(
@@ -1879,7 +1885,7 @@ fn playing_and_stopped_edits_follow_the_verified_score() {
     d.sweep(from, from + vec2(bar, 0.), Modifiers::NONE);
     settle(&mut d, &t);
     assert_eq!(on_track(&d, 5), [7680, 15360]);
-    let moved = d.prefix(4 * BAR);
+    let moved = d.reference();
     assert_ne!(moved, revised);
     d.tap(ruler(&d, 0.));
     d.space();
