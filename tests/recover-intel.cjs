@@ -63,7 +63,47 @@ test('a retry cannot clear a failed step, another failed suite or an incomplete 
     }
 });
 
-test('never restart old, cancelled, foreign or previously retried runs', async () => {
+function cancelledTimeout() {
+    const f = fixture();
+    f.run.conclusion = f.intel.conclusion = 'cancelled';
+    f.intel.name = 'intel (unit)';
+    f.jobs[1].name = 'intel (workspace)';
+    f.intel.steps[1].conclusion = null;
+    f.annotations[0] = {
+        path: '.github', annotation_level: 'failure',
+        message: 'The job has exceeded the maximum execution time of 40m0s'
+    };
+    return f;
+}
+
+test('target just the Intel job when GitHub reports the job timeout as cancellation', async () => {
+    const expected = ['actions/jobs/3/rerun'];
+    assert.deepEqual(await cancelledTimeout().check(), expected);
+    const push = cancelledTimeout();
+    Object.assign(push.run, { event: 'push', head_branch: 'main' });
+    assert.deepEqual(await push.check(), expected);
+});
+
+test('a cancelled run requires one Intel timeout and no failed steps on a current head', async () => {
+    for (const change of [
+        f => f.annotations.pop(),
+        f => f.annotations[0].message = 'The operation was canceled.',
+        f => f.annotations[0].message = 'The hosted runner lost communication with the server.',
+        f => f.annotations[0].path = 'tests/test.rs',
+        f => f.annotations[0].annotation_level = 'warning',
+        f => f.intel.steps[1].conclusion = 'failure',
+        f => f.jobs[1].conclusion = 'cancelled',
+        f => f.run.run_attempt++,
+        f => f.pr.head.sha = 'new',
+        f => f.run.event = 'workflow_dispatch'
+    ]) {
+        const f = cancelledTimeout();
+        change(f);
+        assert.deepEqual(await f.check(), []);
+    }
+});
+
+test('never restart old, manually cancelled, foreign or previously retried runs', async () => {
     for (const change of [
         f => f.run.run_attempt++,
         f => f.run.conclusion = 'cancelled',

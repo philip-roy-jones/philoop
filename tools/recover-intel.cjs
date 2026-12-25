@@ -2,10 +2,16 @@
 
 const { execFileSync } = require('node:child_process');
 
-async function lost(job, api) {
+async function lost(job, api, cancelled) {
     if (!/^intel \((workspace|unit|packages)\)$/.test(job.name) ||
         !job.labels?.includes('macos-26-intel') || !Array.isArray(job.steps) ||
         job.steps.some(step => step.conclusion === 'failure')) return false;
+    if (cancelled) {
+        if (job.conclusion !== 'cancelled') return false;
+        const annotations = await api(`check-runs/${job.id}/annotations`);
+        return annotations.some(a => a.path === '.github' && a.annotation_level === 'failure' &&
+            a.message === 'The job has exceeded the maximum execution time of 40m0s');
+    }
     if (job.conclusion === 'timed_out') return true;
     if (job.conclusion !== 'failure') return false;
     const annotations = await api(`check-runs/${job.id}/annotations`);
@@ -18,7 +24,7 @@ async function recover(id, api) {
     const path = `actions/runs/${id}`;
     const run = await api(path);
     if (run.path !== '.github/workflows/rust.yml' || run.run_attempt !== 1 ||
-        !['failure', 'timed_out'].includes(run.conclusion) ||
+        !['failure', 'timed_out', 'cancelled'].includes(run.conclusion) ||
         run.head_repository?.id !== run.repository.id) return false;
     const { jobs, total_count } = await api(`${path}/attempts/1/jobs?per_page=100`);
     if (jobs.length !== total_count) return false;
@@ -26,9 +32,10 @@ async function recover(id, api) {
     if (aggregate.length !== 1 || aggregate[0].conclusion !== 'failure' ||
         !aggregate[0].labels?.includes('ubuntu-latest')) return false;
     const failed = jobs.filter(job => job.conclusion !== 'success' && job !== aggregate[0]);
-    if (!failed.length) return false;
+    const cancelled = run.conclusion === 'cancelled';
+    if (!failed.length || (cancelled && failed.length !== 1)) return false;
     for (const job of failed) {
-        if (!(await lost(job, api))) return false;
+        if (!(await lost(job, api, cancelled))) return false;
     }
 
     if (run.event === 'pull_request' && run.pull_requests.length === 1) {
@@ -40,7 +47,7 @@ async function recover(id, api) {
     } else {
         return false;
     }
-    await api(`${path}/rerun-failed-jobs`, 'POST');
+    await api(cancelled ? `actions/jobs/${failed[0].id}/rerun` : `${path}/rerun-failed-jobs`, 'POST');
     return true;
 }
 
