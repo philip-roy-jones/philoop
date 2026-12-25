@@ -103,9 +103,11 @@ fn main() -> Result<()> {
         _ => bail!("Use cargo xtask check, audit, policy <base> <head>, verify, mutate, performance or headless"),
     };
     if selected.contains(&Check::Audit) {
-        repository::check()?;
-        dependencies::check()?;
-        architecture::headless()?;
+        let packages = std::thread::spawn(|| {
+            dependencies::check()?;
+            architecture::headless()
+        });
+        repository::check().and(packages.join().unwrap())?;
     }
     if selected.contains(&Check::Lint) {
         cargo(&["fmt", "--all", "--check"])?;
@@ -122,13 +124,20 @@ fn main() -> Result<()> {
     }
     let unit = selected.contains(&Check::Unit);
     if selected.contains(&Check::Integration) {
-        cargo(&["build", "--workspace", "--locked", "--release", "--bins"])?;
+        let bins = ["build", "--workspace", "--locked", "--release", "--bins"];
+        let integration = ["--test", "*"];
         if unit {
-            workspace_tests(&[])?;
+            cargo(&["build-workspace"])?;
         } else {
-            workspace_tests(&["--test", "*"])?;
+            cargo(&["build-integration"])?;
         }
+        // EXTERNAL: Cargo can unify features from dev-dependencies when building tests.
+        //   Also check that the binaries build on their own.
+        cargo(&bins)?;
+        workspace_tests(if unit { &[] } else { &integration })?;
     } else if unit {
+        let targets = ["--lib", "--bins", "--examples"];
+        let compiled = workspace_tests(&[targets.as_slice(), &["--no-run"]].concat());
         cargo(&[
             "build",
             "--workspace",
@@ -140,21 +149,12 @@ fn main() -> Result<()> {
             "philoop-output",
             "--examples",
         ])?;
-        let units = workspace_tests(&["--lib", "--bins", "--examples"]);
+        let units = compiled.and_then(|_| workspace_tests(&targets));
         let docs = workspace_tests(&["--doc"]);
         units.and(docs)?;
     }
     if selected.contains(&Check::PreserveOrder) {
-        cargo(&[
-            "test",
-            "-p",
-            "philoop-engine",
-            "--locked",
-            "--release",
-            "--lib",
-            "--features",
-            "preserve-order",
-        ])?;
+        cargo(&["check-preserve-order"])?;
     }
     Ok(())
 }

@@ -32,7 +32,7 @@ jobs:
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev libxkbcommon-dev libwayland-dev
       - if: runner.os == 'Windows'
-        name: Remove interpreters from the build path
+        name: Remove interpreters and put temporary projects on the runner's work drive
         shell: pwsh
         run: |
           $env:PATH = ($env:PATH.Split(';') | Where-Object {
@@ -41,18 +41,33 @@ jobs:
           }) -join ';'
           if (Get-Command python,python3,py -ErrorAction SilentlyContinue) { throw 'Remove interpreters from PATH' }
           "PATH=$env:PATH" >> $env:GITHUB_ENV
+          $scratch = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'philoop')
+          Write-Host "Temporary files move from $([IO.Path]::GetTempPath()) to $scratch"
+          "TEMP=$($scratch.FullName)" >> $env:GITHUB_ENV
+          "TMP=$($scratch.FullName)" >> $env:GITHUB_ENV
       - name: Audit, format-check, lint, build and test the locked workspace
         if: matrix.suite == 'workspace' && runner.os != 'Windows' && github.job != 'intel'
         run: cargo xtask check workspace
       - name: Build and test the locked workspace
         if: matrix.suite == 'workspace' && runner.os == 'Windows'
-        run: cargo xtask check build-test
+        shell: bash
+        run: |
+          # Reuse the release xtask. Windows locks running executables during the standalone build.
+          cargo build-workspace
+          cp target/release/xtask.exe "$RUNNER_TEMP/xtask.exe"
+          "$RUNNER_TEMP/xtask.exe" check build-test
       - name: Audit, format-check and lint the locked workspace
-        if: (matrix.suite == 'packages' && runner.os == 'Windows') || (matrix.suite == 'workspace' && github.job == 'intel')
+        if: matrix.suite == 'packages' && runner.os == 'Windows'
         run: cargo xtask check lint
-      - name: Build workspace binaries and run integration tests
+      - name: Build workspace binaries and integration tests
         if: matrix.suite == 'workspace' && github.job == 'intel'
-        run: cargo xtask check integration
+        run: cargo build-integration
+      - name: Audit, format-check, lint and run integration tests
+        if: matrix.suite == 'workspace' && github.job == 'intel'
+        shell: bash
+        run: |
+          target/release/xtask check lint
+          target/release/xtask check integration
       - name: Build helpers and examples and run unit tests and doctests
         if: matrix.suite == 'unit'
         run: cargo xtask check unit
@@ -71,7 +86,7 @@ jobs:
           # Share intermediate dependencies while keeping the final binaries separate.
           CARGO_BUILD_BUILD_DIR: ${{ github.workspace }}/target
         run: |
-          cargo xtask check preserve-order
+          cargo check-preserve-order
           cargo clippy -p philoop-engine --locked --release --all-features --all-targets -- -D warnings
           cargo test -p philoop-engine --locked --release
       - name: Check the file-only music library and production example
