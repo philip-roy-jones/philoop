@@ -6,9 +6,12 @@ pub(super) fn open() -> Desktop {
     open_with(Output::Manual)
 }
 pub(super) fn open_with(output: Output) -> Desktop {
+    open_with_drums(output, fixture::Patterns::Independent)
+}
+pub(super) fn open_with_drums(output: Output, drums: fixture::Patterns) -> Desktop {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("test.phlp");
-    fixture::create(&path).unwrap();
+    fixture::create_with_drums(&path, drums).unwrap();
     let ctx = Context::default();
     let app = Studio::start(
         &ctx,
@@ -109,10 +112,18 @@ pub(super) fn saved(d: &mut Desktop) {
     d.wait(|s| !s.pending() && !s.reloading && !s.bridge.unsettled());
     d.frame(vec![]);
 }
-pub(super) fn pause(d: &mut Desktop) {
-    for _ in 0..24 {
-        d.frame(vec![]);
+
+#[test]
+fn linking_only_the_repeated_hats_preserves_the_full_song() {
+    let expected = open().reference();
+    assert_eq!(expected.len() as u64, 8 * fixture::BAR_FRAMES);
+    let d = open_with_drums(Output::Manual, fixture::Patterns::LinkedHats);
+    let list = &data(&d).playlist;
+    assert_eq!(list.placements.len(), 32);
+    for (id, clip) in &list.placements {
+        assert_eq!(list.linked(id), clip.track == "hat", "{id}");
     }
+    assert!(d.reference() == expected);
 }
 
 #[test]
@@ -324,7 +335,7 @@ fn the_tempo_drags_scrolls_and_types_like_fl_studio() {
     let start = beat(json!(130), 8);
     assert_eq!(after["clips"][&clip]["span"], json!([start, start + 12000]));
     let t = token(&d);
-    pause(&mut d);
+    d.pause();
     d.button(tempo, true);
     d.motion(tempo - vec2(0., 30.));
     d.key(Key::Escape, Modifiers::NONE);
@@ -341,11 +352,11 @@ fn the_tempo_drags_scrolls_and_types_like_fl_studio() {
         }]);
     }
     assert_eq!(token(&d), t);
-    pause(&mut d);
+    d.pause();
     settle(&mut d, &t);
     assert_eq!(bpm(&d), "132");
     let t = token(&d);
-    pause(&mut d);
+    d.pause();
     double_click(&mut d, "tempo");
     d.frame(vec![]);
     d.frame(vec![Input::Text("98.5".into())]);

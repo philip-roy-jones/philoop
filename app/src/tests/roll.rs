@@ -14,7 +14,7 @@ fn keys() -> Desktop {
 }
 
 fn roll(clip: &str) -> Desktop {
-    let mut d = pages::open();
+    let mut d = pages::open_with_drums(Output::Manual, fixture::Patterns::LinkedHats);
     show(&mut d, clip);
     d.app.editor.bottom.height = Some(740.);
     d.frame(vec![]);
@@ -166,7 +166,7 @@ fn a_new_note_copies_the_last_note_touched() {
     assert_eq!(d.app.editor.focus, notes_focus("keys.1", &["key4"]));
     let at = pos2(at(&d, "hit-key0").x, at(&d, "hit-key4").y);
     let t = token(&d);
-    let before = d.reference();
+    let before = d.prefix(fixture::BAR_FRAMES);
     d.motion(at);
     d.button(at, true);
     pages::motion::Film("roll", 1).snap(&mut d, "The new note shows while the button is down");
@@ -176,7 +176,7 @@ fn a_new_note_copies_the_last_note_touched() {
     let new = added(&d);
     assert_eq!((new.pitch, new.duration, new.velocity), (67, 480, 75));
     assert!(new.tick > 240 && new.tick < 2880, "{}", new.tick);
-    assert_ne!(before, d.reference());
+    assert_ne!(before, d.prefix(fixture::BAR_FRAMES));
     assert!(d.app.roll_picked().is_empty());
     assert_eq!(d.app.editor.focus, Focus::None);
     undo(&mut d);
@@ -325,7 +325,7 @@ fn the_velocity_lane_sets_each_stem_it_crosses() {
     let mut d = keys();
     let stem = at(&d, "stem-key4");
     let lane = at(&d, "lane");
-    let original = d.reference();
+    let original = d.prefix(fixture::BAR_FRAMES);
     let t = token(&d);
     gesture(
         &mut d,
@@ -340,7 +340,7 @@ fn the_velocity_lane_sets_each_stem_it_crosses() {
     assert!(["key0", "key1", "key2", "key3"]
         .iter()
         .all(|k| note(&d, k).unwrap().velocity == 75));
-    assert_ne!(original, d.reference());
+    assert_ne!(original, d.prefix(fixture::BAR_FRAMES));
     pages::motion::Film("roll", 4).snap(&mut d, "A louder stem in the velocity lane");
     let stem = at(&d, "stem-key4");
     d.motion(stem);
@@ -368,7 +368,7 @@ fn the_velocity_lane_sets_each_stem_it_crosses() {
         .all(|k| note(&d, k).unwrap().velocity == soft));
     undo(&mut d);
     assert_eq!(note(&d, "key0").unwrap().velocity, 75);
-    pages::pause(&mut d);
+    d.pause();
     click(&mut d, "hit-key1");
     let t = token(&d);
     let end = at(&d, "stem-key4").x + 4.;
@@ -1552,9 +1552,7 @@ fn clipboard_duplicate_and_quick_keyboard_operations() {
     d.frame(vec![]);
     assert_eq!(d.app.roll_picked(), ["key0", "key1", "key2", "key3"]);
 
-    for _ in 0..24 {
-        d.frame(vec![]);
-    }
+    d.pause();
     click(&mut d, "hit-key4");
     d.key(Key::C, Modifiers::COMMAND);
     d.frame(vec![]);
@@ -1576,9 +1574,7 @@ fn clipboard_duplicate_and_quick_keyboard_operations() {
     undo(&mut d);
     assert!(note(&d, "key4").is_some());
 
-    for _ in 0..24 {
-        d.frame(vec![]);
-    }
+    d.pause();
     click(&mut d, "hit-key4");
     let t = token(&d);
     d.key(Key::B, Modifiers::COMMAND);
@@ -1604,9 +1600,7 @@ fn clipboard_duplicate_and_quick_keyboard_operations() {
     assert_eq!(note(&d, "key2").unwrap().tick, 0);
     undo(&mut d);
 
-    for _ in 0..24 {
-        d.frame(vec![]);
-    }
+    d.pause();
     click(&mut d, "hit-key4");
     let t = token(&d);
     d.key(Key::D, Modifiers::SHIFT);
@@ -1614,7 +1608,7 @@ fn clipboard_duplicate_and_quick_keyboard_operations() {
     assert_eq!(note(&d, "key4").unwrap().duration, 240);
     undo(&mut d);
 
-    pages::pause(&mut d);
+    d.pause();
     click(&mut d, "hit-key0");
     let k4 = at(&d, "hit-key4");
     press(&mut d, k4, PointerButton::Primary, true, Modifiers::SHIFT);
@@ -1628,9 +1622,7 @@ fn clipboard_duplicate_and_quick_keyboard_operations() {
     assert_eq!(d.app.range, None);
     undo(&mut d);
 
-    for _ in 0..24 {
-        d.frame(vec![]);
-    }
+    d.pause();
     click(&mut d, "hit-key4");
     let t = token(&d);
     d.key(Key::U, Modifiers::COMMAND);
@@ -1645,9 +1637,7 @@ fn clipboard_duplicate_and_quick_keyboard_operations() {
     assert_eq!(events(&d, "keys.1").len(), 5);
     assert_eq!(note(&d, "key4").unwrap().duration, 480);
 
-    for _ in 0..24 {
-        d.frame(vec![]);
-    }
+    d.pause();
     click(&mut d, "hit-key4");
     let t = token(&d);
     d.key(Key::M, Modifiers::ALT);

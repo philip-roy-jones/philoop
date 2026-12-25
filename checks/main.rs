@@ -126,12 +126,11 @@ fn main() -> Result<()> {
     if selected.contains(&Check::Integration) {
         let bins = ["build", "--workspace", "--locked", "--release", "--bins"];
         let integration = ["--test", "*"];
-        let tests = if unit {
-            ["--tests", "--examples"]
+        if unit {
+            cargo(&["build-workspace"])?;
         } else {
-            integration
-        };
-        cargo(&[bins.as_slice(), &tests].concat())?;
+            cargo(&[bins.as_slice(), &integration].concat())?;
+        }
         // EXTERNAL: Cargo can unify features from dev-dependencies when building tests.
         //   Also check that the binaries build on their own.
         cargo(&bins)?;

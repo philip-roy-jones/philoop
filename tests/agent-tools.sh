@@ -18,6 +18,9 @@ for made in 'return 1' ':' 'echo /' 'echo "$root"' 'echo "$root/tools"'; do
 done
 scratch=$(fresh) || { echo 'agent tools: could not make a scratch folder' >&2; exit 1; }
 
+# The guard only inspects strings. Run it during the process lifetime checks.
+(
+failures=0
 guard() { git -c "alias.philoop-guard=!awk -f hooks/guard.awk" philoop-guard; }
 # A request for one shell command, escaped as JSON by awk: bash 3.2 on macOS
 # doesn't double backslashes in ${s//\\/\\\\}.
@@ -198,6 +201,9 @@ expect allow \
 [ "$(printf '{"tool_input":{"command":"taskkill /F /IM cargo.exe \\u0026\\u0026 echo"}}' | decision)" = deny ] ||
     fail 'guard should decode \u escapes'
 [ -z "$(printf '{"tool_name":"Bash","tool_input":{}}' | guard)" ] || fail 'guard should allow a request without a command'
+[ "$failures" -eq 0 ]
+) &
+guard_checks=$!
 
 out=$(tools/run.sh 'echo "hello from the run"; echo "to errors" >&2; exit 3' 2>&1)
 code=$?
@@ -400,5 +406,6 @@ if ! windows; then
     wait "$busy" || fail 'the busy window exited before the cleanup checks finished'
 fi
 rm -rf -- "$scratch"
+wait "$guard_checks" || fail 'guard checks failed'
 
 [ "$failures" -eq 0 ] && echo 'agent tools: all checks passed' || { echo "agent tools: $failures failed"; exit 1; }

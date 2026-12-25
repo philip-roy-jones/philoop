@@ -3,7 +3,7 @@ use super::*;
 use crate::editor::Parameter;
 
 fn open() -> Desktop {
-    let mut d = pages::open();
+    let mut d = pages::open_with_drums(Output::Manual, fixture::Patterns::Linked);
     d.app.editor.browser.collapsed = true;
     front(&mut d);
     d
@@ -46,12 +46,6 @@ fn drag(d: &mut Desktop, key: &str, delta: Vec2) {
     d.button(a + delta, false);
     d.frame(vec![]);
     d.check();
-}
-
-fn pause(d: &mut Desktop) {
-    for _ in 0..24 {
-        d.frame(vec![]);
-    }
 }
 
 pub(super) fn right_click(d: &mut Desktop, key: &str) {
@@ -118,7 +112,7 @@ fn shift_wheel(d: &mut Desktop, key: &str, lines: f32) {
 }
 
 fn slot_menu(d: &mut Desktop, slot: usize, item: &str) {
-    pause(d);
+    d.pause();
     click(d, &format!("mixer-slot-menu-{slot}"));
     d.frame(vec![]);
     d.frame(vec![]);
@@ -162,7 +156,7 @@ fn track<'a>(d: &'a Desktop, id: &str) -> &'a philoop::TrackView {
 }
 
 fn choose(d: &mut Desktop, menu: &str, item: &str) {
-    pause(d);
+    d.pause();
     click(d, menu);
     d.frame(vec![]);
     d.frame(vec![]);
@@ -676,7 +670,7 @@ fn a_strip_mutes_pans_and_renames_with_one_edit_each() {
     settle(&mut d, &t);
     assert_eq!(score(&d)["tracks"]["pad"]["name"], "Pads");
     assert!(shows(&mut d, "Pads"));
-    pause(&mut d);
+    d.pause();
     let t = token(&d);
     right_click(&mut d, "mixer-pad");
     d.frame(vec![]);
@@ -685,7 +679,7 @@ fn a_strip_mutes_pans_and_renames_with_one_edit_each() {
     d.key(Key::A, Modifiers::COMMAND);
     d.frame(vec![Input::Text("Other".into())]);
     d.key(Key::Escape, Modifiers::NONE);
-    pause(&mut d);
+    d.pause();
     assert_eq!(token(&d), t);
     assert_eq!(score(&d)["tracks"]["pad"]["name"], "Pads");
     for _ in 0..3 {
@@ -710,7 +704,7 @@ fn effect_slots_choose_delete_move_and_bypass_like_fl_studio() {
     }
     assert_eq!(effects(&d, "keys"), json!(["colour", "gain", "lowpass"]));
     assert!(shows(&mut d, "lowpass"));
-    pause(&mut d);
+    d.pause();
     clicks(&mut d, "mixer-slot-light-1");
     assert_eq!(effects(&d, "keys"), json!(["gain", "lowpass"]));
     assert_eq!(
@@ -730,7 +724,7 @@ fn effect_slots_choose_delete_move_and_bypass_like_fl_studio() {
         score(&d)["playlist"]["bypassed"],
         json!({"colour":["keys",1]})
     );
-    pause(&mut d);
+    d.pause();
     clicks(&mut d, "mixer-slot-light-2");
     assert_eq!(effects(&d, "keys"), json!(["lowpass", "colour", "gain"]));
     assert!(score(&d)["playlist"].get("bypassed").is_none());
@@ -739,7 +733,7 @@ fn effect_slots_choose_delete_move_and_bypass_like_fl_studio() {
     settle(&mut d, &t);
     assert_eq!(effects(&d, "keys"), json!(["lowpass", "colour"]));
     assert!(score(&d)["effects"].get("gain").is_none());
-    pause(&mut d);
+    d.pause();
     clicks(&mut d, "mixer-slot-light-1");
     let t = token(&d);
     slot_menu(&mut d, 1, "delete");
@@ -772,7 +766,7 @@ fn cancelled_fader_drag_or_return_to_origin_does_not_commit() {
             d.button(a, false);
         }
         d.wait(|s| !s.bridge.unsettled() && !s.reloading && !s.pending());
-        pause(&mut d);
+        d.pause();
         assert!(d.app.pages.history(true).is_none());
         assert!(d.app.gesture.is_none());
         assert_eq!(token(&d), t);
@@ -848,7 +842,7 @@ fn late_ride_under_writer_lock() {
         "Esc restores the saved level while the writer is still blocked.",
     );
     assert_eq!(token(&d), before);
-    pause(&mut d);
+    d.pause();
     drag(&mut d, "mixer-fader-kick", vec2(0., 30.));
     assert_eq!(token(&d), before);
     drop(lock);
@@ -1028,10 +1022,10 @@ fn mixer_and_graph_remain_interactive_across_receipts() {
     d.frame(vec![]);
     let pan = score(&d)["tracks"]["keys"]["pan"].clone();
     assert!(pan.as_f64().unwrap() > 0.5);
-    pause(&mut d);
+    d.pause();
     click(&mut d, "mixer-slot-light-1");
     assert_eq!(effects(&d, "keys"), json!([]));
-    pause(&mut d);
+    d.pause();
     click(&mut d, "mixer-slot-light-1");
     slot_menu(&mut d, 2, "gain");
     d.wait(|a| {
@@ -1333,7 +1327,7 @@ fn lab_bypass() {
         &mut d,
         "One pulse at frame 64   |   Now at frame 256   |   512-frame delay",
     );
-    pause(&mut d);
+    d.pause();
     clicks(&mut d, "mixer-slot-light-1");
     movie.snap(
         &mut d,
@@ -1342,7 +1336,7 @@ fn lab_bypass() {
     actual.extend(d.pull(1280));
     lab_clock(&d, &e, 1536);
     assert!(actual.iter().flatten().all(|x| *x == 0.));
-    pause(&mut d);
+    d.pause();
     clicks(&mut d, "mixer-slot-light-1");
     movie.snap(
         &mut d,
@@ -1371,7 +1365,7 @@ fn rack_bypass_wrap_does_not_capture_the_dry_hit() {
     let epoch = d.status()["epoch"].clone();
     let original = d.reference();
     compare(&d.pull(1800), &original[..1800]);
-    pause(&mut d);
+    d.pause();
     clicks(&mut d, "mixer-slot-light-1");
     let bypass = d.pull(400);
     let mut dry = vec![[0.; 2]; 400];
@@ -1380,7 +1374,7 @@ fn rack_bypass_wrap_does_not_capture_the_dry_hit() {
     }
     compare(&bypass, &dry);
     lab_clock(&d, &epoch, 152);
-    pause(&mut d);
+    d.pause();
     clicks(&mut d, "mixer-slot-light-1");
     let x = &x;
     let pass = |from: usize, to: usize, connected: bool| (from..to).map(move |i| (x[i], connected));
@@ -1498,14 +1492,14 @@ fn late_selection_refreshes_after_bypass() {
             &mut d,
             "Second pass · frame 6887 · the first pass still echoes",
         );
-        pause(&mut d);
+        d.pause();
         clicks(&mut d, "mixer-slot-light-1");
         let dry = d.reference();
         assert!(full[4096..8192] != dry[4096..8192]);
         lab_clock(&d, &epoch, 6887);
         film.snap(&mut d, "Bypass echo · clock stays at frame 6887");
         if reconnect {
-            pause(&mut d);
+            d.pause();
             clicks(&mut d, "mixer-slot-light-1");
         }
         let new = d.reference();
@@ -1588,7 +1582,7 @@ fn reviewer_double() {
     drag(&mut d, "mixer-fader-kick", vec2(0., 30.));
     let first = score(&d)["tracks"]["kick"]["gain"].as_f64().unwrap();
     d.pull(128);
-    pause(&mut d);
+    d.pause();
     let a = at(&d, "mixer-fader-kick");
     d.motion(a);
     d.button(a, true);
@@ -1681,7 +1675,7 @@ fn fixed_25_fx_slots_replace_mix_knob_shift_wheel_and_shortcuts() {
     for empty in ["Slot 2", "Slot 3", "Slot 4"] {
         assert!(shown.iter().any(|s| s == empty), "missing {empty}");
     }
-    pause(&mut d);
+    d.pause();
     click(&mut d, "mixer-slot-menu-5");
     d.frame(vec![]);
     d.frame(vec![]);
@@ -1737,7 +1731,7 @@ fn fixed_25_fx_slots_replace_mix_knob_shift_wheel_and_shortcuts() {
 fn track_eq_and_strip_dsp_controls_are_audible_and_resettable() {
     let mut d = open();
     let before = score(&d).clone();
-    let original = d.reference();
+    let original = d.prefix(8192);
     click(&mut d, "mixer-keys");
     let t = token(&d);
     drag(&mut d, "mixer-eq-db-0", vec2(0., -18.));
@@ -1757,7 +1751,7 @@ fn track_eq_and_strip_dsp_controls_are_audible_and_resettable() {
             .unwrap()
             > philoop_music::playlist::DEFAULT_EQ_WIDTH + 0.05
     );
-    assert!(d.reference() != original);
+    assert!(d.prefix(8192) != original);
     right_click(&mut d, "mixer-eq-curve");
     d.frame(vec![]);
     let t = token(&d);
@@ -1781,7 +1775,7 @@ fn track_eq_and_strip_dsp_controls_are_audible_and_resettable() {
     click(&mut d, "mixer-delay-10ms");
     settle(&mut d, &t);
     assert_eq!(score(&d)["tracks"]["keys"]["delay_samples"], 480);
-    let reference = d.reference();
+    let reference = d.prefix(8192);
     assert!(reference != original);
     d.space();
     d.wait(|s| s.playing());
@@ -1802,7 +1796,7 @@ fn track_eq_and_strip_dsp_controls_are_audible_and_resettable() {
         undo(&mut d);
     }
     assert_eq!(score(&d), &before);
-    compare(&hear(&mut d), &original[..8192]);
+    compare(&hear(&mut d), &original);
 }
 
 #[test]
