@@ -129,13 +129,15 @@ fn main() -> Result<()> {
         if unit {
             cargo(&["build-workspace"])?;
         } else {
-            cargo(&[bins.as_slice(), &integration].concat())?;
+            cargo(&["build-integration"])?;
         }
         // EXTERNAL: Cargo can unify features from dev-dependencies when building tests.
         //   Also check that the binaries build on their own.
         cargo(&bins)?;
         workspace_tests(if unit { &[] } else { &integration })?;
     } else if unit {
+        let targets = ["--lib", "--bins", "--examples"];
+        let compiled = workspace_tests(&[targets.as_slice(), &["--no-run"]].concat());
         cargo(&[
             "build",
             "--workspace",
@@ -147,7 +149,7 @@ fn main() -> Result<()> {
             "philoop-output",
             "--examples",
         ])?;
-        let units = workspace_tests(&["--lib", "--bins", "--examples"]);
+        let units = compiled.and_then(|_| workspace_tests(&targets));
         let docs = workspace_tests(&["--doc"]);
         units.and(docs)?;
     }

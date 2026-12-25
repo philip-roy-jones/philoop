@@ -1745,7 +1745,8 @@ impl Turns {
 
 #[test]
 fn every_track_and_clip_operation_works_through_cli_and_mcp() -> Result<()> {
-    const BAR: u64 = 96000;
+    const BAR: u64 = fixture::BAR_FRAMES;
+    const FAST_BAR: u64 = BAR / 4;
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("parity.phlp");
     let wav = dir.path().join("Rim.wav");
@@ -1794,6 +1795,9 @@ fn every_track_and_clip_operation_works_through_cli_and_mcp() -> Result<()> {
     assert_eq!(v["score"]["tracks"], created["score"]["tracks"]);
     assert_eq!(v["score"]["playlist"], created["score"]["playlist"]);
     assert!(t.fresh(&path, &v, 8 * BAR)? == original);
+    let v = t.go(json!({"op":"tempo","bpm":4 * fixture::BPM}), &v)?;
+    assert_eq!(v["score"]["tempo"], json!([[0, 4 * fixture::BPM]]));
+    assert_eq!(v["frames"], 8 * FAST_BAR);
     let v = t.go(
         json!({"op":"group_tracks","tracks":["kick","snare","hat"],"name":"Drums"}),
         &v,
@@ -1816,7 +1820,7 @@ fn every_track_and_clip_operation_works_through_cli_and_mcp() -> Result<()> {
     assert_eq!(tracks(&v)["keys"]["pre_sends"], json!(["verb"]));
     let v = t.go(json!({"op":"track","track":"verb","output":"drums"}), &v)?;
     assert_eq!(tracks(&v)["verb"]["output"], "drums");
-    t.fresh(&path, &v, 2 * BAR)?;
+    t.fresh(&path, &v, 2 * FAST_BAR)?;
     let v = t.go(
         json!({"op":"send","track":"keys","to":"verb","remove":true}),
         &v,
@@ -1931,7 +1935,7 @@ fn every_track_and_clip_operation_works_through_cli_and_mcp() -> Result<()> {
         &v,
     )?;
     assert_eq!(v["id"], "keys.9");
-    assert_eq!(v["frames"], 9 * BAR);
+    assert_eq!(v["frames"], 9 * FAST_BAR);
     let v = t.go(
         json!({"op":"duplicate_clip","clip":"keys.9","linked":true}),
         &v,
@@ -1998,7 +2002,7 @@ fn every_track_and_clip_operation_works_through_cli_and_mcp() -> Result<()> {
     );
     let v = t.go(json!({"op":"delete_clip","clip":"keys.7"}), &v)?;
     assert!(v["score"]["playlist"]["patterns"].get("keys.7").is_none());
-    let v = t.go(json!({"op":"import","path":wav,"start":BAR}), &v)?;
+    let v = t.go(json!({"op":"import","path":wav,"start":FAST_BAR}), &v)?;
     assert_eq!(
         (v["id"].clone(), v["track"].clone()),
         (json!("rim"), json!("rim"))
@@ -2059,7 +2063,7 @@ fn every_track_and_clip_operation_works_through_cli_and_mcp() -> Result<()> {
     let v = t.go(json!({"op":"delete_track","track":"drums"}), &v)?;
     assert!(tracks(&v)["kick"].get("output").is_none());
     assert!(tracks(&v)["verb"].get("output").is_none());
-    let heard = t.fresh(&path, &v, 4 * BAR)?;
+    let heard = t.fresh(&path, &v, 4 * FAST_BAR)?;
     assert!(heard.iter().any(|f| f[0].abs() > 1e-4));
     let undo =
         t.clients[1].call(json!({"op":"undo","token":v["token"],"checked":before["digest"]}))?;
@@ -2074,7 +2078,9 @@ fn every_track_and_clip_operation_works_through_cli_and_mcp() -> Result<()> {
     }
     let back = t.clients[0].call(json!({"op":"inspect"}))?;
     assert_eq!(back["token"], head);
+    assert_eq!(back["frames"], 8 * BAR);
     for key in [
+        "tempo",
         "tracks",
         "playlist",
         "instruments",

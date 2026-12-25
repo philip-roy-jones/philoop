@@ -1,4 +1,5 @@
 [alias]
 xtask = "run --locked --package xtask --"
 build-workspace = "build --workspace --locked --release --bins --tests --examples"
+build-integration = "build --workspace --locked --release --bins --test *"
 check-preserve-order = "test -p philoop-engine --locked --release --lib --features preserve-order"
