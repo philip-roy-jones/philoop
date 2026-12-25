@@ -1,2 +1,3 @@
 [alias]
 xtask = "run --locked --package xtask --"
+check-preserve-order = "test -p philoop-engine --locked --release --lib --features preserve-order"

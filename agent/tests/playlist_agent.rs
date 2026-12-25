@@ -1724,14 +1724,22 @@ impl Turns {
         Ok(next)
     }
     fn fresh(&mut self, path: &std::path::Path, v: &Value, stop: u64) -> Result<Vec<[f32; 2]>> {
-        let rendered = render(path, v, stop)?;
-        for client in &mut self.clients {
-            let p = client
-                .response(json!({"op":"preview","token":v["token"],"start":0,"stop":stop}))?;
-            let previewed = preview_frames(&p)?;
-            ensure!(previewed == rendered, "preview differs from a fresh render");
-        }
-        Ok(rendered)
+        std::thread::scope(|scope| {
+            let previews = self.clients.each_mut().map(|client| {
+                scope.spawn(move || {
+                    let p = client.response(
+                        json!({"op":"preview","token":v["token"],"start":0,"stop":stop}),
+                    )?;
+                    preview_frames(&p)
+                })
+            });
+            let rendered = render(path, v, stop)?;
+            for preview in previews {
+                let previewed = preview.join().unwrap()?;
+                ensure!(previewed == rendered, "preview differs from a fresh render");
+            }
+            Ok(rendered)
+        })
     }
 }
 

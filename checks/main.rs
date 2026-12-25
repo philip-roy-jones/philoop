@@ -103,9 +103,11 @@ fn main() -> Result<()> {
         _ => bail!("Use cargo xtask check, audit, policy <base> <head>, verify, mutate, performance or headless"),
     };
     if selected.contains(&Check::Audit) {
-        repository::check()?;
-        dependencies::check()?;
-        architecture::headless()?;
+        let packages = std::thread::spawn(|| {
+            dependencies::check()?;
+            architecture::headless()
+        });
+        repository::check().and(packages.join().unwrap())?;
     }
     if selected.contains(&Check::Lint) {
         cargo(&["fmt", "--all", "--check"])?;
@@ -122,12 +124,18 @@ fn main() -> Result<()> {
     }
     let unit = selected.contains(&Check::Unit);
     if selected.contains(&Check::Integration) {
-        cargo(&["build", "--workspace", "--locked", "--release", "--bins"])?;
-        if unit {
-            workspace_tests(&[])?;
+        let bins = ["build", "--workspace", "--locked", "--release", "--bins"];
+        let integration = ["--test", "*"];
+        let tests = if unit {
+            ["--tests", "--examples"]
         } else {
-            workspace_tests(&["--test", "*"])?;
-        }
+            integration
+        };
+        cargo(&[bins.as_slice(), &tests].concat())?;
+        // EXTERNAL: Cargo can unify features from dev-dependencies when building tests.
+        //   Also check that the binaries build on their own.
+        cargo(&bins)?;
+        workspace_tests(if unit { &[] } else { &integration })?;
     } else if unit {
         cargo(&[
             "build",
@@ -145,16 +153,7 @@ fn main() -> Result<()> {
         units.and(docs)?;
     }
     if selected.contains(&Check::PreserveOrder) {
-        cargo(&[
-            "test",
-            "-p",
-            "philoop-engine",
-            "--locked",
-            "--release",
-            "--lib",
-            "--features",
-            "preserve-order",
-        ])?;
+        cargo(&["check-preserve-order"])?;
     }
     Ok(())
 }

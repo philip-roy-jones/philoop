@@ -71,7 +71,7 @@ jobs:
           # Share intermediate dependencies while keeping the final binaries separate.
           CARGO_BUILD_BUILD_DIR: ${{ github.workspace }}/target
         run: |
-          cargo xtask check preserve-order
+          cargo check-preserve-order
           cargo clippy -p philoop-engine --locked --release --all-features --all-targets -- -D warnings
           cargo test -p philoop-engine --locked --release
       - name: Check the file-only music library and production example
