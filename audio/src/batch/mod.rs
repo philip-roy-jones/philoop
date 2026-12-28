@@ -426,11 +426,15 @@ fn run_with_base(
         );
     }
     if job.request["action"] != "plan" {
-        let mut checked = std::collections::BTreeSet::new();
+        let mut manifests = BTreeMap::new();
         for id in &job.order {
             let node = job.node(id);
-            if node["op"] == "pact" && checked.insert(text(&node["files"], "bundle")) {
-                pact::load(&job, node, &job.root)?;
+            if node["op"] == "pact" {
+                let file = text(&node["files"], "bundle");
+                if !manifests.contains_key(file) {
+                    manifests.insert(file, pact::load(&job, node, &job.root)?.manifest);
+                }
+                crate::pact::validate_ramps(&manifests[file], &node["automation"])?;
             }
         }
     }

@@ -116,6 +116,7 @@ fn graph(g: &Value) -> Result<usize> {
                     | "abs"
                     | "sin"
                     | "lowpass"
+                    | "eq_width"
                     | "biquad"
                     | "delay"
             ),
@@ -226,6 +227,7 @@ fn node(n: &Value, nodes: &Map, frames: usize) -> Result<()> {
             "render_mode",
         ],
         "patch" => &["graph", "edits", "input_gaps"],
+        "fader" => &["pan_law"],
         "sample" | "mix" => &[],
         _ => bail!("unknown op {op}"),
     };
@@ -258,21 +260,38 @@ fn node(n: &Value, nodes: &Map, frames: usize) -> Result<()> {
         );
     }
     for (name, c) in curves {
-        only(c, &["mode", "points"])?;
+        let bendable = matches!(op, "fader" | "pact");
+        if bendable {
+            only(c, &["mode", "points", "bends"])?;
+        } else {
+            only(c, &["mode", "points"])?;
+        }
         ensure!(
             matches!(text(c, "mode"), "linear" | "step") && !list(&c["points"]).is_empty(),
             "{name}: expected step/linear curve with points"
         );
-        let mut lower = 0;
+        let mut previous = None;
         for p in list(&c["points"]) {
+            let at = p
+                .get(0)
+                .and_then(Value::as_u64)
+                .context("expected a frame")?;
             ensure!(
                 list(p).len() == 2
-                    && p[0].is_u64()
-                    && (lower..frames).contains(&num(&p[0]))
+                    && previous.is_none_or(|prev| at > prev)
+                    && (bendable || at < frames as u64)
                     && number(&p[1]),
                 "{name}: expected increasing [frame, value] in range"
             );
-            lower = num(&p[0]) + 1;
+            previous = Some(at);
+        }
+        if let Some(bends) = c.get("bends") {
+            let points: Vec<(u64, f64)> = serde_json::from_value(c["points"].clone())?;
+            crate::automation::validate_bends(
+                &points,
+                c["mode"] == "linear",
+                &serde_json::from_value(bends.clone())?,
+            )?;
         }
     }
     let mut controls = params.keys().chain(curves.keys());
@@ -331,6 +350,18 @@ fn node(n: &Value, nodes: &Map, frames: usize) -> Result<()> {
                 && params.values().all(number),
             "expected input ports and matching gain controls"
         ),
+        "fader" => {
+            ensure!(
+                ports.len() == 1
+                    && ports.contains_key("audio")
+                    && files.is_empty()
+                    && controls.all(|key| matches!(key.as_str(), "gain" | "pan"))
+                    && params.values().all(number),
+                "fader expects inputs.audio and gain or pan controls"
+            );
+            serde_json::from_value::<crate::automation::PanLaw>(n["pan_law"].clone())
+                .context("fader needs circular or triangular pan_law")?;
+        }
         "plugin" => {
             crate::pact::Tempo::read(n.get("tempo"), n.get("meter"))?;
             let path = Path::new(text(n, "path"));
@@ -413,9 +444,8 @@ fn node(n: &Value, nodes: &Map, frames: usize) -> Result<()> {
                 "pact render_mode must be realtime or offline"
             );
             ensure!(
-                curves.values().all(|c| c["mode"] == "step")
-                    && params.values().all(|v| number(v) || v.is_boolean()),
-                "pact needs numeric/boolean param values and step automation"
+                params.values().all(|v| number(v) || v.is_boolean()),
+                "pact needs numeric/boolean param values"
             );
         }
         "patch" => patch(n, frames)?,

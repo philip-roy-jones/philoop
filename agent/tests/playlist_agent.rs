@@ -173,6 +173,64 @@ fn describe_guides_a_listen_edit_and_checked_undo_without_a_manual() -> Result<(
 }
 
 #[test]
+fn cli_and_mcp_discover_the_song_controls_and_saved_lanes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("controls.phlp");
+    fixture::create(&path)?;
+    let mut cli = Caller::start(false)?;
+    let mut mcp = Caller::start(true)?;
+    let guide = mcp.call(json!({"op":"describe","operation":"parameters"}))?;
+    assert_eq!(guide["example"]["op"], "parameters");
+    cli.call(json!({"op":"open","path":path}))?;
+    mcp.call(json!({"op":"open","path":path}))?;
+    let before = cli.call(json!({"op":"inspect"}))?;
+    let read = json!({"op":"parameters","track":"keys"});
+    let catalog = mcp.call(read.clone())?;
+    assert_eq!(catalog, cli.call(read.clone())?);
+    assert_eq!(catalog["token"], before["token"]);
+    let controls = &catalog["parameters"];
+    let key = "effect/colour/Brightness";
+    let brightness = &controls[key];
+    assert_eq!(brightness["unit"], "Hz");
+    assert_eq!(brightness["base"], 3600.0);
+    assert_eq!(brightness["max"], 20000.0);
+    assert_eq!(brightness["default_mode"], "linear");
+    assert!(brightness["lane"].is_null());
+    assert_eq!(controls["gain"]["display"], "gain");
+    assert_eq!(controls["pan"]["display"], "pan");
+    assert_eq!(controls["slot/colour/mix"]["display"], "percent");
+    assert_eq!(controls["mute"]["default_mode"], "step");
+    assert!(controls.get("tempo").is_none());
+    let master = cli.call(json!({"op":"parameters","track":"master"}))?;
+    assert_eq!(master["track"], "backing");
+    assert!(master["parameters"]["tempo"].is_object());
+    assert!(master["parameters"].get(key).is_none());
+    for invalid in [
+        json!({"op":"parameters"}),
+        json!({"op":"parameters","track":"unknown"}),
+        json!({"op":"parameters","track":"keys","lane":{}}),
+    ] {
+        assert!(mcp.call(invalid).is_err());
+    }
+    assert_eq!(before, cli.call(json!({"op":"inspect"}))?);
+    let saved = cli.call(json!({
+        "op":"automation","token":catalog["token"],"track":catalog["track"],"parameter":key,
+        "lane":{"points":[[0,brightness["max"]]],"mode":"step","bypass":true}
+    }))?;
+    assert!(mcp
+        .call(json!({"op":"parameters","track":"keys","token":before["token"]}))
+        .is_err());
+    let after = mcp.call(read)?;
+    assert_eq!(after["token"], saved["token"]);
+    assert_eq!(after["parameters"][key]["base"], brightness["base"]);
+    assert_eq!(
+        after["parameters"][key]["lane"],
+        json!({"mode":"step","bypass":true})
+    );
+    Ok(())
+}
+
+#[test]
 fn cli_and_mcp_share_one_meter() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("meter.phlp");

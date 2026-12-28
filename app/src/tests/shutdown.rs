@@ -80,7 +80,8 @@ fn close_with_same_frame_release_defers_exit_until_saved() {
         d.ride("backing", 0.125);
         d.ride("backing", 0.32);
         let resume = d.pause_control();
-        crate::editor::Parameter::Gain("backing".into()).finish(&mut d.app, 1., 0.32);
+        crate::editor::Parameter::Track("backing".into(), philoop_music::parameter::Strip::Gain)
+            .finish(&mut d.app, 1., 0.32);
         assert!(
             d.close_and_release(HOLD),
             "window accepted Close before delivery"

@@ -194,6 +194,42 @@ pub(super) fn mix(n: &Value, span: Span, inputs: &BTreeMap<&str, Signal>) -> Res
     })
 }
 
+pub(super) fn fader(n: &Value, [start, stop]: Span, input: &Signal) -> Result<Signal> {
+    use crate::automation::{curved_value, PanLaw};
+
+    ensure!(
+        input.channels == 2 && input.frames == stop - start,
+        "fader expects a stereo input"
+    );
+    let law: PanLaw = serde_json::from_value(n["pan_law"].clone())?;
+    let control = |name: &str, default: f64| -> Result<_> {
+        let curve = &n["automation"][name];
+        let linear = curve["mode"] == "linear";
+        let points: Vec<(u64, f64)> = match curve.get("points") {
+            Some(points) => serde_json::from_value(points.clone())?,
+            None => vec![(0, n["params"][name].as_f64().unwrap_or(default))],
+        };
+        let bends = curve
+            .get("bends")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()?
+            .unwrap_or_default();
+        Ok(move |frame| curved_value(&points, linear, &bends, frame))
+    };
+    let gain = control("gain", 1.)?;
+    let pan = control("pan", 0.)?;
+    let mut result = Signal::new(2, input.frames)?;
+    for i in 0..input.frames {
+        let frame = (start + i) as u64;
+        let level = gain(frame);
+        for (ch, balance) in law.balance(pan(frame)).into_iter().enumerate() {
+            result.row_mut(ch)[i] = input.row(ch)[i] * (level * balance) as f32;
+        }
+    }
+    Ok(result)
+}
+
 pub(super) fn patch(
     n: &Value,
     rate: usize,

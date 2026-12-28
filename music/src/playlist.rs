@@ -1,4 +1,9 @@
-use crate::{arrange::object, time::Clock, Meter};
+use crate::{
+    arrange::object,
+    automation::{device_target, slot_target, Lane},
+    time::Clock,
+    Meter,
+};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -110,6 +115,10 @@ pub struct Playlist {
     pub placements: BTreeMap<String, Placement>,
     /// Ticks, so a marker stays on its bar when the tempo changes.
     pub markers: BTreeMap<String, u64>,
+    /// Mixer and PACT curves keyed by track (including `backing`), then by
+    /// `gain`, `pan`, `send:<bus>`, `instrument/<key>` or `effect/<id>/<key>`.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub automation: BTreeMap<String, BTreeMap<String, Lane>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub bypassed: BTreeMap<String, (String, usize)>,
     /// Project panning law (Circular default in FL Studio 2026).
@@ -334,7 +343,32 @@ impl Sampler {
             .unwrap_or_else(|| self.frames.saturating_sub(self.start));
         (self.start, len.min(self.frames.saturating_sub(self.start)))
     }
+
+    pub(crate) fn trigger(&self, note: &SamplerNote, rate: u32) -> (f64, u64, u64) {
+        let (start, len) = self.region();
+        let speed = speed_cents(note.pitch, self.pitch_cents + i32::from(note.fine_pitch));
+        let stop = note
+            .frame
+            .saturating_add(sampler_frames_at(len, speed, self.sample_rate(rate), rate))
+            .min(note.cut);
+        if self.reverse {
+            (-speed, start + len - 1, stop)
+        } else {
+            (speed, start, stop)
+        }
+    }
 }
+
+/// Keep the trigger inputs for live knob previews. The expanded clip alone
+/// has already combined the MIDI note with the sampler's pitch and trim.
+pub(crate) struct SamplerNote {
+    pub frame: u64,
+    pitch: u8,
+    fine_pitch: i16,
+    cut: u64,
+}
+
+pub(crate) type SamplerNotes = BTreeMap<String, BTreeMap<String, SamplerNote>>;
 
 /// The notes of a MIDI clip, or of linked copies. Its name and color show
 /// on the clip.
@@ -942,6 +976,42 @@ fn put_map(path: Value, value: Value) -> Value {
     put(path, (!empty).then_some(value))
 }
 
+/// Drop dependent lanes in the same edit as their track or route.
+fn remove_automation(score: &Value, remove: impl Fn(&str, &str) -> bool) -> Vec<Value> {
+    let Some(tracks) = score["playlist"]["automation"].as_object() else {
+        return vec![];
+    };
+    let mut edits = vec![];
+    let mut cleared = 0;
+    for (track, targets) in tracks {
+        let Some(lanes) = targets.as_object() else {
+            continue;
+        };
+        let gone: Vec<_> = lanes.keys().filter(|p| remove(track, p)).collect();
+        if gone.len() == lanes.len() {
+            edits.push(json!({"path":["playlist","automation",track]}));
+            cleared += 1;
+        } else {
+            for parameter in gone {
+                edits.push(json!({"path":["playlist","automation",track,parameter]}));
+            }
+        }
+    }
+    if cleared > 0 && cleared == tracks.len() {
+        return vec![json!({"path":["playlist","automation"]})];
+    }
+    edits
+}
+
+fn forget_effect_lanes(score: &Value, id: &str) -> Vec<Value> {
+    remove_automation(score, |_, parameter| effect_lane(parameter, id))
+}
+
+fn effect_lane(parameter: &str, id: &str) -> bool {
+    matches!(device_target("", parameter), Some(("effects", fx, _)) if fx == id)
+        || slot_target(parameter).is_some_and(|(fx, _)| fx == id)
+}
+
 fn earlier(score: &Value) -> bool {
     fn rows<'a>(v: &'a Value, kind: &str) -> Vec<&'a Value> {
         v[kind]
@@ -1002,6 +1072,21 @@ pub fn occurrence_id(placement: &str, event: &str) -> String {
 }
 
 impl Playlist {
+    /// Sample the amount at the note's unswung song tick. The resulting
+    /// delay is relative to the pattern, including in trimmed linked clips.
+    pub fn swung_tick(&self, place: &Placement, tick: u64, mix: f64) -> u64 {
+        let mix = self
+            .automation
+            .get(&place.track)
+            .and_then(|lanes| lanes.get(crate::parameter::Performance::Swing.key()))
+            .filter(|lane| !lane.bypass)
+            .and_then(|lane| {
+                lane.value(place.tick.saturating_add(tick).saturating_sub(place.offset))
+            })
+            .unwrap_or(mix);
+        swing_tick(tick, self.swing, mix)
+    }
+
     pub fn read(score: &Value) -> Result<Self> {
         let raw = score.get("playlist").context("Score has no playlist")?;
         ensure!(!earlier(score), EARLIER);
@@ -1010,6 +1095,58 @@ impl Playlist {
 
     pub fn edit(&self) -> Value {
         json!({"path":["playlist"],"value":self})
+    }
+
+    /// Replace a single automation lane or clear it, preserving the manual value.
+    pub fn automation_edits(
+        &self,
+        score: &Value,
+        track: &str,
+        parameter: &str,
+        lane: Option<&Lane>,
+    ) -> Result<Vec<Value>> {
+        let track = master_key(track);
+        let Some(lane) = lane else {
+            crate::parameter::resolve(score, track, parameter)?;
+            return Ok(remove_automation(score, |t, p| {
+                t == track && p == parameter
+            }));
+        };
+        lane.validate(score, track, parameter)?;
+        let edit = if let Some(lanes) = self.automation.get(track) {
+            if lanes.get(parameter) == Some(lane) {
+                return Ok(vec![]);
+            }
+            json!({"path":["playlist","automation",track,parameter],"value":lane})
+        } else if self.automation.is_empty() {
+            json!({"path":["playlist","automation"],"value":{track:{parameter:lane}}})
+        } else {
+            json!({"path":["playlist","automation",track],"value":{parameter:lane}})
+        };
+        Ok(vec![edit])
+    }
+
+    /// Shift automation with inserted or deleted song time. Include these
+    /// edits with the matching clip and marker edits in one transaction.
+    pub fn automation_time_edits(&self, start: u64, stop: u64, insert: bool) -> Result<Vec<Value>> {
+        let mut edits = vec![];
+        for (track, lanes) in &self.automation {
+            for (parameter, lane) in lanes {
+                if let Some(next) = lane.edit_time(start, stop, insert)? {
+                    edits.push(json!({
+                        "path":["playlist","automation",track,parameter,"points"],
+                        "value":next.points
+                    }));
+                    if next.bends != lane.bends {
+                        edits.push(put_map(
+                            json!(["playlist", "automation", track, parameter, "bends"]),
+                            json!(next.bends),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(edits)
     }
 
     fn placement(&self, id: &str) -> Result<&Placement> {
@@ -1316,10 +1453,15 @@ impl Playlist {
         if key != "backing" {
             track_row(score, key)?;
         }
+        let mut edits = remove_automation(score, |track, parameter| {
+            track == key
+                && !parameter.starts_with("instrument/")
+                && !parameter.starts_with("sampler/")
+                && crate::parameter::Performance::parse(parameter).is_none()
+        });
         let Some(row) = score["tracks"].get(key).and_then(Value::as_object) else {
-            return Ok(vec![]);
+            return Ok(edits);
         };
-        let mut edits = vec![];
         let mut dropped: BTreeSet<String> = row
             .get("effects")
             .and_then(Value::as_array)
@@ -1429,6 +1571,10 @@ impl Playlist {
         if self.panels.contains_key(id) {
             edits.push(json!({"path":["playlist","panels",id]}));
         }
+        let send = format!("send:{id}");
+        edits.extend(remove_automation(score, |track, parameter| {
+            track == id || parameter == send
+        }));
         let track = &order.iter().find(|(k, _)| k == id).unwrap().1;
         let mut dropped: BTreeSet<String> = track.effects.iter().cloned().collect();
         dropped.extend(
@@ -1524,6 +1670,26 @@ impl Playlist {
             taken.insert(copy.clone());
             edits.push(json!({"path":["effects",copy],"value":score["effects"][fx]}));
             renamed.insert(fx.clone(), copy);
+        }
+        if let Some(lanes) = self.automation.get(id) {
+            let mut copies = BTreeMap::new();
+            for (parameter, lane) in lanes {
+                let target = match (device_target(id, parameter), slot_target(parameter)) {
+                    (Some(("effects", fx, key)), _) => {
+                        let copy = renamed.get(fx).context("Missing effect for automation")?;
+                        format!("effect/{copy}/{key}")
+                    }
+                    (_, Some((fx, key))) => {
+                        let copy = renamed
+                            .get(fx)
+                            .context("Missing effect slot for automation")?;
+                        format!("slot/{copy}/{key}")
+                    }
+                    _ => parameter.clone(),
+                };
+                copies.insert(target, lane);
+            }
+            edits.push(json!({"path":["playlist","automation",new_id],"value":copies}));
         }
         let mut meta = self.fx.clone();
         let mut bypassed = self.bypassed.clone();
@@ -1715,6 +1881,9 @@ impl Playlist {
         if self.panels.contains_key(track) {
             edits.push(json!({"path":["playlist","panels",track]}));
         }
+        edits.extend(remove_automation(score, |t, p| {
+            t == track && (p.starts_with("instrument/") || p.starts_with("sampler/"))
+        }));
         edits.extend(new);
         Ok(edits)
     }
@@ -2261,6 +2430,26 @@ impl Playlist {
         if slots != self.bypassed {
             edits.push(put_map(json!(["playlist", "bypassed"]), json!(slots)));
         }
+        if let Some((owner, _)) = self
+            .bypassed
+            .get(id)
+            .filter(|(t, _)| connected && t != track)
+        {
+            let (mut dest, source): (BTreeMap<_, _>, BTreeMap<_, _>) = self
+                .automation
+                .get(owner)
+                .into_iter()
+                .flatten()
+                .partition(|(parameter, _)| effect_lane(parameter, id));
+            if !dest.is_empty() {
+                dest.extend(self.automation.get(track).into_iter().flatten());
+                edits.push(put_map(
+                    json!(["playlist", "automation", owner]),
+                    json!(source),
+                ));
+                edits.push(json!({"path":["playlist","automation",track],"value":dest}));
+            }
+        }
         Ok(edits)
     }
 
@@ -2341,6 +2530,7 @@ impl Playlist {
         if let Some((old_id, _, _)) = old {
             old_fx.remove(&old_id);
             edits.push(json!({"path":["effects",old_id]}));
+            edits.extend(forget_effect_lanes(score, &old_id));
         }
         edits.extend(commit_slots_edits(track, &slots, &self.bypassed, &old_fx));
         if old_fx != self.fx && !edits.iter().any(|e| e["path"] == json!(["playlist", "fx"])) {
@@ -2411,6 +2601,7 @@ impl Playlist {
             edits.push(put_map(json!(["playlist", "fx"]), json!(cleaned)));
         }
         edits.push(json!({"path":["effects",old_id]}));
+        edits.extend(forget_effect_lanes(score, &old_id));
         Ok(edits)
     }
 
@@ -2743,6 +2934,12 @@ impl Playlist {
         for label in self.markers.keys() {
             ensure!(!label.trim().is_empty(), "Invalid marker {label}");
         }
+        for (track, lanes) in &self.automation {
+            ensure!(!lanes.is_empty(), "No automation lanes for {track}");
+            for (parameter, lane) in lanes {
+                lane.validate(score, track, parameter)?;
+            }
+        }
         Ok(())
     }
 }
@@ -2868,6 +3065,12 @@ pub fn send_edits(
     if taps != row.pre_sends.iter().cloned().collect::<BTreeSet<_>>() {
         edits.push(put_map(json!(["tracks", key, "pre_sends"]), json!(taps)));
     }
+    if remove {
+        let send = format!("send:{to}");
+        edits.extend(remove_automation(score, |track, parameter| {
+            track == key && parameter == send
+        }));
+    }
     Ok(edits)
 }
 
@@ -2919,9 +3122,14 @@ pub fn track_eq_edits(score: &Value, track: &str, change: &EqChange) -> Result<V
     })
 }
 
-pub(crate) fn expand(raw: &mut Value, clock: &Clock, frames: u64) -> Result<BTreeSet<String>> {
+pub(crate) fn expand(
+    raw: &mut Value,
+    clock: &Clock,
+    frames: u64,
+    sampler_notes: &mut SamplerNotes,
+) -> Result<(BTreeSet<String>, crate::score::Automation)> {
     if raw.get("playlist").is_none() {
-        return Ok(BTreeSet::new());
+        return Ok(Default::default());
     }
     for kind in ["notes", "clips"] {
         ensure!(
@@ -2967,6 +3175,13 @@ pub(crate) fn expand(raw: &mut Value, clock: &Clock, frames: u64) -> Result<BTre
         if place.mute || (sampler.is_none() && !voiced.contains(&place.track)) {
             continue;
         }
+        let mut automated = sampler.and_then(|s| {
+            let lanes = list.automation.get(&place.track)?;
+            lanes
+                .iter()
+                .any(|(key, lane)| key.starts_with("sampler/") && !lane.bypass)
+                .then(|| (s.clone(), lanes))
+        });
         let track = &tracks[&place.track];
         let win_start = place.offset;
         let win_end = place.offset.saturating_add(length);
@@ -2977,7 +3192,7 @@ pub(crate) fn expand(raw: &mut Value, clock: &Clock, frames: u64) -> Result<BTre
             if n.mute {
                 continue;
             }
-            let swung = swing_tick(n.tick, list.swing, track.swing_mix);
+            let swung = list.swung_tick(place, n.tick, track.swing_mix);
             if swung < win_start || swung >= win_end {
                 continue;
             }
@@ -2985,36 +3200,51 @@ pub(crate) fn expand(raw: &mut Value, clock: &Clock, frames: u64) -> Result<BTre
             let id = occurrence_id(key, event);
             let a = at(rel_start)?;
             ensure!(a < frames, "Event outside the song in clip {key}");
-            let kind = if let Some(s) = sampler {
+            let kind = if let Some(base) = sampler {
+                let s = if let Some((settings, lanes)) = &mut automated {
+                    crate::parameter::sampler::apply(settings, |key| {
+                        lanes
+                            .get(key)
+                            .filter(|lane| !lane.bypass)?
+                            .value(place.tick + rel_start)
+                    });
+                    &*settings
+                } else {
+                    base
+                };
                 let Some(take) = &s.take else {
                     continue;
                 };
-                let (region_start, region_len) = s.region();
-                if region_len == 0 {
-                    continue;
-                }
-                let spd = speed_cents(n.pitch, s.pitch_cents + i32::from(n.fine_pitch));
-                let signed = if s.reverse { -spd } else { spd };
-                let offset = if s.reverse {
-                    region_start + region_len - 1
-                } else {
-                    region_start
+                let note = SamplerNote {
+                    frame: a,
+                    pitch: n.pitch,
+                    fine_pitch: n.fine_pitch,
+                    cut: u64::MAX,
                 };
+                let (signed, offset, stop) = s.trigger(&note, clock.rate());
                 let gain = (f64::from(n.velocity) / 127.)
-                    * if s.normalize { s.normalize_gain } else { 1.0 };
-                let b = a
-                    .saturating_add(sampler_frames_at(
-                        region_len,
-                        spd,
-                        s.sample_rate(clock.rate()),
-                        clock.rate(),
-                    ))
-                    .min(frames);
+                    * if s.normalize { s.normalize_gain } else { 1.0 }
+                    * if s.invert_phase != base.invert_phase {
+                        -1.
+                    } else {
+                        1.
+                    };
+                let b = stop.min(frames);
                 if b <= a {
                     continue;
                 }
+                sampler_notes
+                    .entry(place.track.clone())
+                    .or_default()
+                    .insert(id.clone(), note);
                 let mut row = json!({"track":place.track,"sampler":true,"take":take,
                     "span":[a,b],"speed":signed,"gain":gain});
+                if stop > frames {
+                    row["sampler_stop"] = json!(stop);
+                }
+                if s.swap_stereo != base.swap_stereo {
+                    row["sampler_swap"] = json!(true);
+                }
                 if offset != 0 {
                     row["offset"] = json!(offset);
                 }
@@ -3044,7 +3274,12 @@ pub(crate) fn expand(raw: &mut Value, clock: &Clock, frames: u64) -> Result<BTre
                 "notes"
             };
             if n.pan != 0 {
-                raw[kind][&id]["pan"] = json!(f64::from(n.pan) / 100.);
+                let pan = f64::from(n.pan) / 100.;
+                raw[kind][&id]["pan"] = json!(if raw[kind][&id]["sampler_swap"] == true {
+                    -pan
+                } else {
+                    pan
+                });
             }
             if has_cuts {
                 emitted.push((a, id, kind, place.track.clone()));
@@ -3060,6 +3295,15 @@ pub(crate) fn expand(raw: &mut Value, clock: &Clock, frames: u64) -> Result<BTre
                 if let Some(prevs) = active_by_group.get_mut(&g) {
                     prevs.retain(|(p_start, p_id, p_kind)| {
                         if *p_start < start {
+                            if *p_kind == "clips" {
+                                let track = raw[*p_kind][p_id]["track"].as_str().unwrap();
+                                if let Some(note) = sampler_notes
+                                    .get_mut(track)
+                                    .and_then(|hits| hits.get_mut(p_id))
+                                {
+                                    note.cut = start;
+                                }
+                            }
                             if let Some(end) = raw[*p_kind][p_id]["span"][1].as_u64() {
                                 if end > start {
                                     raw[*p_kind][p_id]["span"][1] = json!(start);
@@ -3080,7 +3324,10 @@ pub(crate) fn expand(raw: &mut Value, clock: &Clock, frames: u64) -> Result<BTre
             }
         }
     }
-    Ok(muted)
+    Ok((
+        muted,
+        crate::score::automation_frames(list.automation, clock)?,
+    ))
 }
 
 #[cfg(test)]

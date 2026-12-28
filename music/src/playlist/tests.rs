@@ -53,6 +53,75 @@ fn applied(score: &Value, edits: &[Value]) -> Result<Value> {
     Ok(next)
 }
 
+#[test]
+fn automation_keeps_future_pact_steps_live_across_mixer_edits() -> Result<()> {
+    let mut song = studio();
+    song["instruments"]["keys"] = json!({"op":"pact"});
+    song["playlist"]["automation"]["keys"]["instrument/gain"] =
+        json!({"mode":"step","points":[[0,0.5],[9600,1.0]]});
+    let before = load(&song)?;
+    let steps =
+        |end| before.device_automation("instruments", "keys", end)["gain"]["points"].clone();
+    assert_eq!(steps(before.frames), json!([[0, 0.5]]));
+    assert_eq!(steps(before.horizon()).as_array().unwrap().len(), 2);
+    song["playlist"]["automation"]["keys"]["gain"] = json!({"points":[[240,0.25]]});
+    let after = load(&song)?;
+    assert_eq!(
+        before.event_changes(&after),
+        Some([("automation".into(), "keys".into())].into())
+    );
+    song["playlist"]["automation"]["keys"]["instrument/gain"]["bypass"] = json!(true);
+    assert!(after.event_changes(&load(&song)?).is_none());
+    Ok(())
+}
+
+#[test]
+fn automation_time_edits_hold_insertions_and_join_cuts_across_all_lanes() -> Result<()> {
+    let mut score = studio();
+    score["playlist"]["automation"] = json!({
+        "keys":{"gain":{"points":[[2,0.0],[6,1.0],[14,0.0]],"bends":{"2":1.0,"6":-0.4},"bypass":true}},
+        "backing":{"pan":{"points":[[2,-1.0],[6,1.0],[14,0.0]],"mode":"step"}}
+    });
+    let list = Playlist::read(&score)?;
+    for insert in [true, false] {
+        assert!(list.automation_time_edits(2, 2, insert)?.is_empty());
+        assert!(list.automation_time_edits(15, 20, insert)?.is_empty());
+        for (start, stop) in [(0, 5), (1, 16), (4, 10), (5, 6), (6, 14), (8, 11), (12, 17)] {
+            let mut edits = list.automation_time_edits(start, stop, insert)?;
+            edits.push(json!({"path":["playlist","markers","Join"],"value":start}));
+            let next = applied(&score, &edits)?;
+            let updated = Playlist::read(&next)?;
+            for (track, parameter) in [("keys", "gain"), ("backing", "pan")] {
+                let lane = &list.automation[track][parameter];
+                let after = &updated.automation[track][parameter];
+                assert_eq!(after.mode, lane.mode);
+                assert_eq!(after.bypass, lane.bypass);
+                for tick in 0..32 {
+                    let old_tick = if tick < start {
+                        tick
+                    } else if !insert {
+                        tick + (stop - start)
+                    } else if tick >= stop {
+                        tick - (stop - start)
+                    } else if lane.mode == crate::automation::Mode::Step {
+                        start.saturating_sub(1)
+                    } else {
+                        start
+                    };
+                    let delta = after.value(tick).unwrap() - lane.value(old_tick).unwrap();
+                    assert!(
+                        delta.abs() < 1e-12,
+                        "{track} insert={insert} {start}..{stop} at {tick}"
+                    );
+                }
+            }
+            assert_eq!(applied(&next, &crate::difference(&next, &score))?, score);
+        }
+    }
+    assert!(list.automation_time_edits(1, u64::MAX, true).is_err());
+    Ok(())
+}
+
 fn order(score: &Value) -> Vec<String> {
     track_order(score)
         .unwrap()
@@ -113,6 +182,63 @@ fn each_note_becomes_a_row_on_its_clips_track() -> Result<()> {
     );
     assert_eq!(kick["speed"].as_f64(), Some(1.));
     assert_eq!(kick["gain"].as_f64(), Some(1.));
+    Ok(())
+}
+
+#[test]
+fn sampler_automation_follows_each_hit_of_linked_clips_and_keeps_the_manual_settings() -> Result<()>
+{
+    let mut score = studio();
+    let list = &mut score["playlist"];
+    list["placements"]["repeat"] = json!({"pattern":"hit","tick":3840,"track":"kick"});
+    list["samplers"]["kick"]["normalize_gain"] = json!(2.);
+    list["patterns"]["hit"]["events"]["k"]["pan"] = json!(-20);
+    let toggle = json!({"mode":"step","points":[[0,0],[3840,1]]});
+    list["automation"]["kick"] = json!({
+        "sampler/start":{"points":[[0,0.],[3840,0.75]]},
+        "sampler/length":{"points":[[0,1.],[3840,0.5]]},
+        "sampler/pitch_cents":{"points":[[0,0],[7680,2400]]},
+        "sampler/reverse":toggle,
+        "sampler/normalize":toggle,
+        "sampler/invert_phase":toggle,
+        "sampler/swap_stereo":toggle
+    });
+    let live = load(&score)?;
+    let first = &live.raw["clips"]["@pattern/hit/k"];
+    assert_eq!(first["span"], json!([0, 12000]));
+    assert_eq!(first["speed"], 1.);
+    assert_eq!(first["pan"], -0.2);
+    assert_eq!(first["gain"], 1.);
+    let second = &live.raw["clips"]["@pattern/repeat/k"];
+    assert_eq!(second["span"], json!([96000, 97500]));
+    assert_eq!(second["offset"], 11999);
+    assert_eq!(second["speed"], -2.);
+    assert_eq!(second["pan"], 0.2);
+    assert_eq!(second["sampler_swap"], true);
+    assert_eq!(second["gain"], -2.);
+    assert_eq!(live.authored(), score);
+    score["playlist"]["automation"]["kick"]["sampler/reverse"]["bypass"] = json!(true);
+    let next = load(&score)?;
+    let second = &next.raw["clips"]["@pattern/repeat/k"];
+    assert_eq!(second["speed"], 2.);
+    assert_eq!(second["offset"], 9000);
+    Ok(())
+}
+
+#[test]
+fn sampler_lanes_require_a_sampler_and_valid_switch_and_knob_values() -> Result<()> {
+    let mut score = studio();
+    for (track, key, mode, value) in [
+        ("keys", "sampler/reverse", "step", 1.),
+        ("kick", "sampler/reverse", "linear", 1.),
+        ("kick", "sampler/normalize", "step", 0.5),
+        ("kick", "sampler/start", "linear", 1.5),
+        ("kick", "sampler/pitch_cents", "linear", -4801.),
+        ("kick", "sampler/unknown", "step", 1.),
+    ] {
+        score["playlist"]["automation"] = json!({track:{key:{"mode":mode,"points":[[0,value]]}}});
+        assert!(load(&score).is_err(), "{track} {key}");
+    }
     Ok(())
 }
 
@@ -1087,6 +1213,9 @@ fn cut_groups_and_swing_follow_the_instrument_track() -> Result<()> {
     let live = load(&score)?;
     assert_eq!(live.raw["notes"]["@pattern/one/s"]["span"][0], json!(6000));
     assert_eq!(swing_tick(240, 0.5, 0.5), 280);
+    score["playlist"]["automation"] = json!({"keys":{"swing_mix":{"points":[[0,0],[480,1]]}}});
+    let live = load(&score)?;
+    assert_eq!(live.raw["notes"]["@pattern/one/s"]["span"][0], json!(7000));
     Ok(())
 }
 

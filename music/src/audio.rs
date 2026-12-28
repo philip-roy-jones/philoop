@@ -1,4 +1,5 @@
 use crate::{
+    parameter::{Mixer, Slot, Strip},
     playlist::{Note, Playlist},
     score::{Keys, Score},
     Effect, Output, Stop, Voice,
@@ -90,6 +91,79 @@ impl Registry {
 
 type Sends = Vec<(u64, f32)>;
 
+struct Fader {
+    gain: Option<Arc<crate::automation::Lane>>,
+    pan: Option<Arc<crate::automation::Lane>>,
+    base: [f64; 2],
+    law: crate::mixer::PanLaw,
+}
+
+impl Fader {
+    fn track(score: &Score, id: &str) -> Option<Self> {
+        let lanes = score.automation.get(id)?;
+        if !lanes.contains_key(Strip::Gain.key()) && !lanes.contains_key(Strip::Pan.key()) {
+            return None;
+        }
+        let row = &score.raw["tracks"][id];
+        let control = |parameter: Strip| {
+            let field = parameter.key();
+            let base = row[field].as_f64().unwrap_or(parameter.scale().default);
+            match score.rides.override_value("tracks", id, field) {
+                Some(value) => (None, value),
+                None => (lanes.get(field).cloned(), base),
+            }
+        };
+        let (gain, g) = control(Strip::Gain);
+        let (pan, p) = control(Strip::Pan);
+        Some(Self {
+            gain,
+            pan,
+            base: [g, p],
+            law: score.pan_law,
+        })
+    }
+
+    fn send(score: &Score, id: &str, dst: &str) -> Option<Self> {
+        let lane = score.automation.get(id)?.get(&Mixer::Send(dst).key())?;
+        let held = score.rides.override_value("sends", id, dst);
+        Some(Self {
+            gain: held.is_none().then(|| lane.clone()),
+            pan: None,
+            base: [held.unwrap_or(1.), 0.],
+            law: score.pan_law,
+        })
+    }
+
+    fn install(fader: Option<Self>, id: u64, remove: bool, edits: &mut Vec<Edit>) {
+        if let Some(fader) = fader {
+            edits.push(Edit::Insert {
+                id,
+                effect: Box::new(fader),
+            });
+        } else if remove {
+            edits.push(Edit::Bypass { id });
+        }
+    }
+}
+
+impl Effect for Fader {
+    fn tick(&mut self, position: u64, input: [f32; 2]) -> [f32; 2] {
+        let gain = self
+            .gain
+            .as_ref()
+            .and_then(|lane| lane.value(position))
+            .unwrap_or(self.base[0]);
+        let pan = self
+            .pan
+            .as_ref()
+            .and_then(|lane| lane.value(position))
+            .unwrap_or(self.base[1]);
+        let [l, r] = self.law.balance(pan);
+        [input[0] * (gain * l) as f32, input[1] * (gain * r) as f32]
+    }
+    fn reset(&mut self) {}
+}
+
 pub struct Audio {
     pub engine: Engine,
     pub visits: Vec<[u64; 2]>,
@@ -112,7 +186,8 @@ pub struct Audio {
     feeds: BTreeMap<String, (Sends, Sends)>,
     samplers: BTreeMap<String, (u64, [f32; 2])>,
     instruments: BTreeMap<String, (u64, Arc<dyn Processor>)>,
-    pact_instruments: BTreeSet<String>,
+    instrument_buses: BTreeMap<String, u64>,
+    device_overrides: BTreeMap<(u64, String), f64>,
     pact_notes: BTreeSet<String>,
     pact_buses: BTreeMap<String, Vec<(u64, TrackLocation)>>,
     told: BTreeMap<String, TrackInfo>,
@@ -220,12 +295,31 @@ fn same_patch_topology(old: &Value, new: &Value) -> bool {
     };
     a.len() == b.len()
         && a.iter().all(|(k, ov)| {
-            b.get(k)
-                .is_some_and(|nv| ov["op"] == nv["op"] && (ov["op"] == "control" || ov == nv))
+            b.get(k).is_some_and(|nv| {
+                ov == nv
+                    || (ov["op"] == "control"
+                        && nv["op"] == "control"
+                        && ov.get("curve").is_none()
+                        && nv.get("curve").is_none())
+            })
         })
 }
 
+fn mix_automation(score: &Score, id: &str, fx: &str) -> Result<Option<Box<Patch>>> {
+    score
+        .wet_controls(id, fx, None)
+        .map(|nodes| {
+            let graph = serde_json::json!({"nodes":nodes,"outputs":["kw"]});
+            Patch::new(graph, score.rate, score.horizon()).map(Box::new)
+        })
+        .transpose()
+}
+
 pub(crate) fn patch(spec: &Value, score: &Score) -> Result<Box<Patch>> {
+    prepare_patch(spec, score, None)
+}
+
+fn prepare_patch(spec: &Value, score: &Score, device: Option<(&str, &str)>) -> Result<Box<Patch>> {
     ensure!(
         spec.get("inputs")
             .is_none_or(|p| p.as_object().is_some_and(|m| m.is_empty()))
@@ -233,11 +327,11 @@ pub(crate) fn patch(spec: &Value, score: &Score) -> Result<Box<Patch>> {
             && spec.get("input_gaps").is_none(),
         "unsupported patch routing, edits or input gaps"
     );
-    Ok(Box::new(Patch::new(
-        spec["graph"].clone(),
-        score.rate,
-        score.horizon(),
-    )?))
+    let mut graph = spec["graph"].clone();
+    if let Some((kind, id)) = device {
+        score.automate_patch(&mut graph, kind, id);
+    }
+    Ok(Box::new(Patch::new(graph, score.rate, score.horizon())?))
 }
 
 impl Audio {
@@ -413,7 +507,11 @@ impl Audio {
             Some(value) => value.as_f64().context("invalid sample speed")?,
             None => 1.,
         };
-        let media = self.media(score, name)?;
+        let media = if params["sampler_swap"] == true {
+            self.media_swapped(score, name)?
+        } else {
+            self.media(score, name)?
+        };
         Ok(if speed == 1. {
             Source::Media(media)
         } else {
@@ -484,7 +582,8 @@ impl Audio {
             feeds: BTreeMap::new(),
             samplers: BTreeMap::new(),
             instruments: BTreeMap::new(),
-            pact_instruments: BTreeSet::new(),
+            instrument_buses: BTreeMap::new(),
+            device_overrides: BTreeMap::new(),
             pact_notes: BTreeSet::new(),
             pact_buses: BTreeMap::new(),
             told: BTreeMap::new(),
@@ -613,7 +712,8 @@ impl Audio {
             std::mem::take(&mut self.feeds),
             std::mem::take(&mut self.samplers),
             std::mem::take(&mut self.instruments),
-            std::mem::take(&mut self.pact_instruments),
+            std::mem::take(&mut self.instrument_buses),
+            std::mem::take(&mut self.device_overrides),
             std::mem::take(&mut self.pact_notes),
             std::mem::take(&mut self.racks),
             std::mem::take(&mut self.active),
@@ -634,7 +734,8 @@ impl Audio {
                 self.feeds,
                 self.samplers,
                 self.instruments,
-                self.pact_instruments,
+                self.instrument_buses,
+                self.device_overrides,
                 self.pact_notes,
                 self.racks,
                 self.active,
@@ -686,7 +787,7 @@ impl Audio {
             + tracks
                 .iter()
                 .map(|id| {
-                    names(&raw["tracks"][*id]["effects"]).count()
+                    score.active_effects(id).len()
                         + instruments_of(raw, id).len()
                         + usize::from(raw["playlist"]["samplers"].get(*id).is_some())
                         + crate::mixer::track_sends(raw, id).len()
@@ -698,8 +799,7 @@ impl Audio {
             0
         };
         if let Some((id, pre)) = stem.filter(|_| !routed || tracks.len() == 1) {
-            let levels = if pre { [1.; 2] } else { score.levels(id) };
-            let bus = a.chain(score, &registry, id, None, levels, reserve, &mut edits)?;
+            let bus = a.chain(score, &registry, id, None, pre, reserve, &mut edits)?;
             a.sources(score, &registry, id, bus, &mut edits)?;
         } else if let Some((id, pre)) = stem {
             for track in routes
@@ -707,15 +807,18 @@ impl Audio {
                 .iter()
                 .filter(|t| tracks.contains(t.as_str()))
             {
-                let levels = if track == id && pre {
-                    [1.; 2]
-                } else {
-                    score.levels(track)
-                };
                 if track != id {
                     a.taps(score, track, &mut edits);
                 }
-                let bus = a.chain(score, &registry, track, None, levels, reserve, &mut edits)?;
+                let bus = a.chain(
+                    score,
+                    &registry,
+                    track,
+                    None,
+                    track == id && pre,
+                    reserve,
+                    &mut edits,
+                )?;
                 if track != id {
                     a.route(score, track, &mut edits);
                 }
@@ -726,15 +829,7 @@ impl Audio {
                 if id != "backing" {
                     a.taps(score, id, &mut edits);
                 }
-                let bus = a.chain(
-                    score,
-                    &registry,
-                    id,
-                    None,
-                    score.levels(id),
-                    reserve,
-                    &mut edits,
-                )?;
+                let bus = a.chain(score, &registry, id, None, false, reserve, &mut edits)?;
                 if id != "backing" {
                     a.route(score, id, &mut edits);
                 }
@@ -742,13 +837,7 @@ impl Audio {
             }
         } else {
             let master = a.chain(
-                score,
-                &registry,
-                "backing",
-                None,
-                score.levels("backing"),
-                reserve,
-                &mut edits,
+                score, &registry, "backing", None, false, reserve, &mut edits,
             )?;
             let ids: Vec<_> = tracks.into_iter().filter(|id| *id != "backing").collect();
             let mut tree = vec![(0, ids.len(), master)];
@@ -769,7 +858,7 @@ impl Audio {
                     &registry,
                     id,
                     Some(parent),
-                    score.levels(id),
+                    false,
                     reserve,
                     &mut edits,
                 )?;
@@ -799,9 +888,55 @@ impl Audio {
                 edits.push(Edit::Put(hit));
             }
         }
+        a.device_overrides = a.device_gestures(score, &mut edits);
         Ok(edits)
     }
-    fn tap_level(score: &Score, id: &str, dst: &str, base: f64) -> [f32; 2] {
+    fn device_gestures(
+        &self,
+        score: &Score,
+        edits: &mut Vec<Edit>,
+    ) -> BTreeMap<(u64, String), f64> {
+        let mut next = BTreeMap::new();
+        let mut gather = |kind: &str, id: &str, bus| {
+            for (key, value) in score.rides.overrides(kind, id) {
+                let control = (bus, key.to_owned());
+                if self.device_overrides.get(&control) != Some(&value) {
+                    edits.push(Edit::ControlOverride {
+                        id: bus,
+                        name: key.to_owned(),
+                        value: Some(value),
+                    });
+                }
+                next.insert(control, value);
+            }
+        };
+        for (id, &bus) in &self.instrument_buses {
+            gather("instruments", id, bus);
+        }
+        for (id, &(bus, _)) in &self.fx_buses {
+            gather("effects", id, bus);
+        }
+        for key in self
+            .device_overrides
+            .keys()
+            .filter(|key| !next.contains_key(*key))
+        {
+            edits.push(Edit::ControlOverride {
+                id: key.0,
+                name: key.1.clone(),
+                value: None,
+            });
+        }
+        next
+    }
+    fn tap_level(score: &Score, id: &str, dst: &str, base: f64, automated: bool) -> [f32; 2] {
+        if automated {
+            return if score.silent(id) && crate::mixer::pre_sends(&score.raw, id).contains(dst) {
+                [0.; 2]
+            } else {
+                [1.; 2]
+            };
+        }
         let gain = if crate::mixer::pre_sends(&score.raw, id).contains(dst) {
             score.pre_send_gain(id, dst, base)
         } else {
@@ -814,8 +949,10 @@ impl Audio {
             let Some(&(_, top)) = self.tracks.get(&dst) else {
                 continue;
             };
-            let level = Self::tap_level(score, id, &dst, base);
+            let automation = Fader::send(score, id, &dst);
+            let level = Self::tap_level(score, id, &dst, base, automation.is_some());
             let tap = self.bus(Some(top), level, edits);
+            Fader::install(automation, tap, false, edits);
             self.taps.insert((id.to_owned(), dst), (tap, level));
         }
     }
@@ -863,16 +1000,22 @@ impl Audio {
         registry: &Registry,
         id: &str,
         parent: Option<u64>,
-        levels: [f32; 2],
+        pre: bool,
         reserve: usize,
         edits: &mut Vec<Edit>,
     ) -> Result<u64> {
         let raw = &score.raw;
-        let t = &raw["tracks"][id];
+        let automation = if pre { None } else { Fader::track(score, id) };
+        let levels = if pre {
+            [1.; 2]
+        } else {
+            Self::trim(score, id, automation.is_some())
+        };
         self.levels.insert(id.to_string(), levels);
         let fader = self.bus(parent, levels, edits);
+        Fader::install(automation, fader, false, edits);
         let mut bus = fader;
-        let dsp_spec = crate::mixer::strip_dsp_patch(&score.effective_track_dsp(id));
+        let dsp_spec = score.strip_patch(id);
         let has_dsp_bus = raw["playlist"].is_object() || dsp_spec.is_some();
         if has_dsp_bus {
             bus = self.bus(Some(bus), [1.; 2], edits);
@@ -884,8 +1027,12 @@ impl Audio {
             }
             self.dsp.insert(id.to_owned(), (bus, dsp_spec));
         }
-        let fx_on = t["fx_enabled"] != false;
-        let patches = names(&t["effects"]).map(str::to_owned).collect::<Vec<_>>();
+        let fx_on = score.rack_enabled(id);
+        let patches = score
+            .active_effects(id)
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
         let movable = raw["playlist"].is_object()
             && patches.iter().all(|id| raw["effects"][id]["op"] == "patch");
         let mut slots = if has_dsp_bus { vec![] } else { vec![fader] };
@@ -895,23 +1042,20 @@ impl Audio {
                 slots.push(bus);
             }
         }
-        for key in names(&t["effects"]).collect::<Vec<_>>().into_iter().rev() {
+        for key in patches.iter().rev().map(String::as_str) {
             if !fx_on && !movable {
                 continue;
             }
             let spec = &raw["effects"][key];
-            if spec["op"] == "mix" {
-                ensure!(
-                    spec.get("automation").is_none(),
-                    "effect {key}: automated mix"
-                );
-                let gain = spec["params"]["audio"].as_f64().unwrap_or(1.) as f32;
-                bus = self.bus(Some(bus), [gain; 2], edits);
-                continue;
-            }
             bus = self.bus(Some(bus), [1.; 2], edits);
             slots.push(bus);
             let mix = if fx_on { score.fx_mix(key) } else { 1.0 };
+            if let Some(patch) = mix_automation(score, id, key)? {
+                edits.push(Edit::MixAutomation {
+                    id: bus,
+                    patch: Some(patch),
+                });
+            }
             self.fx_buses.insert(key.to_owned(), (bus, mix));
             if mix != 1.0 {
                 edits.push(Edit::Mix {
@@ -920,38 +1064,51 @@ impl Audio {
                     ramp: 0,
                 });
             }
-            let effect: Box<dyn Effect> = match spec["op"].as_str() {
-                Some("native") => registry
-                    .find(score, spec)
-                    .and_then(|p| p.insert(spec, score.rate, score.horizon()))
-                    .with_context(|| format!("effect {key}"))?
-                    .context("missing insert")?,
-                Some("patch") => {
-                    let mut p = patch(spec, score).with_context(|| format!("effect {key}"))?;
-                    if !fx_on {
-                        p.bypass();
+            let effect: Box<dyn Effect> =
+                match spec["op"].as_str() {
+                    Some("mix") => {
+                        ensure!(
+                            spec.get("automation").is_none(),
+                            "effect {key}: automated mix"
+                        );
+                        let gain = spec["params"]["audio"].as_f64().unwrap_or(1.);
+                        let graph = crate::arrange::gain_graph([gain.into(), gain.into()]);
+                        Box::new(Patch::new(graph, score.rate, score.horizon())?)
                     }
-                    p
-                }
-                Some("pact") => {
-                    let bundle = self
-                        .load_pact_bundle(score, spec)
-                        .with_context(|| format!("effect {key}"))?;
-                    Box::new(
-                        philoop_engine::pact::PactEffect::open(
-                            &bundle,
-                            score.rate,
-                            spec.get("state"),
-                            spec.get("params"),
-                            self.host(score, id, bus, TrackLocation::PreFader)?,
-                            !fx_on,
-                        )
+                    Some("native") => registry
+                        .find(score, spec)
+                        .and_then(|p| p.insert(spec, score.rate, score.horizon()))
                         .with_context(|| format!("effect {key}"))?
-                        .with_automation(&spec["automation"])?,
-                    )
-                }
-                _ => bail!("effect {key}: unsupported {}", spec["op"]),
-            };
+                        .context("missing insert")?,
+                    Some("patch") => {
+                        let mut p = prepare_patch(spec, score, Some(("effects", key)))
+                            .with_context(|| format!("effect {key}"))?;
+                        if !fx_on {
+                            p.bypass();
+                        }
+                        p
+                    }
+                    Some("pact") => {
+                        let bundle = self
+                            .load_pact_bundle(score, spec)
+                            .with_context(|| format!("effect {key}"))?;
+                        Box::new(
+                            philoop_engine::pact::PactEffect::open(
+                                &bundle,
+                                score.rate,
+                                spec.get("state"),
+                                spec.get("params"),
+                                self.host(score, id, bus, TrackLocation::PreFader)?,
+                                !fx_on,
+                            )
+                            .with_context(|| format!("effect {key}"))?
+                            .with_automation(
+                                &score.device_automation("effects", key, score.horizon()),
+                            )?,
+                        )
+                    }
+                    _ => bail!("effect {key}: unsupported {}", spec["op"]),
+                };
             edits.push(Edit::Insert { id: bus, effect });
         }
         if movable {
@@ -1023,10 +1180,14 @@ impl Audio {
         let spec = &score.raw["instruments"][key];
         let dest = self.bus(Some(bus), [1.; 2], edits);
         match spec["op"].as_str() {
-            Some("patch") => edits.push(Edit::Insert {
-                id: dest,
-                effect: patch(spec, score).with_context(|| format!("instrument {key}"))?,
-            }),
+            Some("patch") => {
+                edits.push(Edit::Insert {
+                    id: dest,
+                    effect: prepare_patch(spec, score, Some(("instruments", key)))
+                        .with_context(|| format!("instrument {key}"))?,
+                });
+                self.instrument_buses.insert(key.into(), dest);
+            }
             Some("native") => {
                 ensure!(
                     spec.get("events")
@@ -1051,27 +1212,24 @@ impl Audio {
                 let bundle = self
                     .load_pact_bundle(score, spec)
                     .with_context(|| format!("instrument {key}"))?;
-                let mut events = self
+                let events = self
                     .pact_timeline_events(score, key, spec)
                     .with_context(|| format!("instrument {key}"))?;
-                events.extend(philoop_engine::pact::step_events(
-                    &bundle.manifest,
-                    &spec["automation"],
-                )?);
-                let inst = philoop_engine::pact::PactInstrument::open(
+                let inst = philoop_engine::pact::PactInstrument::open_automated(
                     &bundle,
                     score.rate,
                     events,
                     spec.get("state"),
                     spec.get("params"),
                     self.host(score, track, dest, TrackLocation::Instrument)?,
+                    &score.device_automation("instruments", key, score.horizon()),
                 )
                 .with_context(|| format!("instrument {key}"))?;
                 edits.push(Edit::Insert {
                     id: dest,
                     effect: Box::new(inst),
                 });
-                self.pact_instruments.insert(key.into());
+                self.instrument_buses.insert(key.into(), dest);
             }
             _ => bail!("instrument {key}: unsupported {}", spec["op"]),
         }
@@ -1099,28 +1257,13 @@ impl Audio {
         if kind == "clips" {
             let clip = score.clip(v)?;
             let (bus, stop) = if v["sampler"] == true {
-                let sampler = &score.raw["playlist"]["samplers"][clip.track];
-                let speed = v["speed"].as_f64().context("Sampler speed")?;
-                let total = sampler["frames"].as_u64().context("Sampler length")?;
-                let start = sampler["start"].as_u64().unwrap_or(0);
-                let region_len = sampler["length"]
-                    .as_u64()
-                    .unwrap_or_else(|| total.saturating_sub(start));
                 let bus = self.samplers.get(clip.track).context("unknown Sampler")?.0;
-                let src_rate = sampler["rate"].as_u64().map_or(score.rate, |r| r as u32);
-                let stop = if clip.span[1] >= score.frames {
-                    clip.span[0]
-                        .saturating_add(crate::playlist::sampler_frames_at(
-                            region_len,
-                            speed.abs(),
-                            src_rate,
-                            score.rate,
-                        ))
-                        .min(score.horizon())
-                        .max(clip.span[1])
-                } else {
-                    clip.span[1]
-                };
+                let stop = v["sampler_stop"]
+                    .as_u64()
+                    .filter(|_| clip.span[1] >= score.frames)
+                    .unwrap_or(clip.span[1])
+                    .min(score.horizon())
+                    .max(clip.span[1]);
                 (bus, stop)
             } else {
                 (
@@ -1172,12 +1315,25 @@ impl Audio {
             })
         }
     }
+    fn trim(score: &Score, id: &str, automated: bool) -> [f32; 2] {
+        if automated {
+            if score.silent(id) {
+                [0.; 2]
+            } else {
+                [1.; 2]
+            }
+        } else {
+            score.levels(id)
+        }
+    }
     pub fn fits(&self, score: &Score, keys: &Keys) -> bool {
         keys.iter().all(|(kind, id)| match kind.as_str() {
             "rack" => self.racks.get(id).is_some_and(|rack| {
-                let effects = &score.raw["tracks"][id]["effects"];
-                names(effects).count() <= rack.slots.len()
-                    && names(effects).all(|key| score.raw["effects"][key]["op"] == "patch")
+                let effects = score.active_effects(id);
+                effects.len() <= rack.slots.len()
+                    && effects
+                        .into_iter()
+                        .all(|key| score.raw["effects"][key]["op"] == "patch")
             }),
             "dsp" => self.dsp.contains_key(id) || !self.tracks.contains_key(id),
             "sends" => self.routed || !self.tracks.contains_key(id),
@@ -1186,10 +1342,52 @@ impl Audio {
                 !self.pact_notes.contains(id)
                     && score.raw["notes"][id]["instrument"]
                         .as_str()
-                        .is_none_or(|inst| !self.pact_instruments.contains(inst))
+                        .is_none_or(|inst| !self.instrument_buses.contains_key(inst))
             }
             _ => true,
         })
+    }
+
+    /// Replace only this sampler's scheduled hits on the writer. The mixer,
+    /// effects and running voices keep their DSP state during a knob gesture.
+    fn preview_sampler(&mut self, score: &Score, id: &str, edits: &mut Vec<Edit>) -> Result<()> {
+        let Some(notes) = score.sampler_notes.get(id) else {
+            return Ok(());
+        };
+        let controls: BTreeMap<_, _> = score.rides.overrides("sampler_knobs", id).collect();
+        let mut sampler: crate::playlist::Sampler =
+            serde_json::from_value(score.raw["playlist"]["samplers"][id].clone())?;
+        let lanes = score.automation.get(id);
+        let status = self.engine.status();
+        for (key, note) in notes {
+            let past = !controls.is_empty() && status.playing && note.frame < status.position;
+            if past && !status.repeat {
+                continue;
+            }
+            let mut hit = self.hit(score, "clips", key)?;
+            if !controls.is_empty() {
+                crate::parameter::sampler::apply(&mut sampler, |key| {
+                    controls
+                        .get(key)
+                        .copied()
+                        .or_else(|| lanes?.get(key)?.value(note.frame))
+                });
+                let (speed, offset, stop) = sampler.trigger(note, score.rate);
+                if past && status.position < stop.max(hit.stop) {
+                    continue;
+                }
+                let media = match hit.source {
+                    Source::Media(media) | Source::Varispeed { media, .. } => media,
+                    Source::Voice(_) => anyhow::bail!("Expected a sampler hit"),
+                };
+                hit.source = Source::Varispeed { media, speed };
+                hit.offset = offset;
+                hit.stop = stop.min(score.horizon());
+                hit.release = hit.stop.saturating_sub(score.frames);
+            }
+            edits.push(Edit::Put(hit));
+        }
+        Ok(())
     }
 
     pub fn update(
@@ -1209,11 +1407,15 @@ impl Audio {
         );
         let mut edits = vec![];
         let mut active = vec![];
+        let overrides = keys
+            .iter()
+            .any(|(kind, _)| matches!(kind.as_str(), "instruments" | "effects"))
+            .then(|| self.device_gestures(score, &mut edits));
         let faders: BTreeSet<String> = if solo_changed {
             self.tracks.keys().cloned().collect()
         } else {
             keys.iter()
-                .filter(|(kind, _)| kind == "tracks")
+                .filter(|(kind, _)| kind == "tracks" || kind == "automation")
                 .map(|(_, id)| id.clone())
                 .collect()
         };
@@ -1222,13 +1424,16 @@ impl Audio {
             let Some(&(fader, _)) = self.tracks.get(key) else {
                 continue;
             };
-            let value = score.levels(key);
+            let moved = keys.contains(&("automation".into(), key.clone()));
+            let automation = Fader::track(score, key);
+            let value = Self::trim(score, key, automation.is_some());
+            Fader::install(automation, fader, moved, &mut edits);
             if self.levels[key] != value {
                 changed.push((key.clone(), value));
                 edits.push(Edit::Level {
                     id: fader,
                     level: value,
-                    ramp: 64,
+                    ramp: if moved { 0 } else { 64 },
                 });
             }
         }
@@ -1270,12 +1475,15 @@ impl Audio {
                 for (dst, base) in crate::mixer::track_sends(&score.raw, id) {
                     let key = (id.clone(), dst);
                     if let Some(&(tap, old)) = self.taps.get(&key) {
-                        let level = Self::tap_level(score, id, &key.1, base);
+                        let moved = keys.contains(&("automation".into(), id.clone()));
+                        let automation = Fader::send(score, id, &key.1);
+                        let level = Self::tap_level(score, id, &key.1, base, automation.is_some());
+                        Fader::install(automation, tap, moved, &mut edits);
                         if level != old {
                             edits.push(Edit::Level {
                                 id: tap,
                                 level,
-                                ramp: 64,
+                                ramp: if moved { 0 } else { 64 },
                             });
                             leveled.push((key, level));
                         }
@@ -1299,6 +1507,9 @@ impl Audio {
                 refed.push((id.clone(), (post, pre)));
             }
         }
+        for (_, id) in keys.iter().filter(|(kind, _)| kind == "sampler_knobs") {
+            self.preview_sampler(score, id, &mut edits)?;
+        }
         let mut flipped = vec![];
         for (_, id) in keys.iter().filter(|(kind, _)| kind == "samplers") {
             if let Some(&(bus, old)) = self.samplers.get(id) {
@@ -1317,8 +1528,10 @@ impl Audio {
         let mut fx_updates: Vec<(String, u64, f32)> = vec![];
         for (_, id) in keys.iter().filter(|(kind, _)| kind == "rack") {
             let rack = &self.racks[id];
-            let fx_on = score.raw["tracks"][id]["fx_enabled"] != false;
-            let mut order = names(&score.raw["tracks"][id]["effects"])
+            let fx_on = score.rack_enabled(id);
+            let mut order = score
+                .active_effects(id)
+                .into_iter()
                 .map(str::to_owned)
                 .collect::<Vec<_>>();
             let active = if fx_on { order.len() } else { 0 };
@@ -1343,7 +1556,7 @@ impl Audio {
                         .values()
                         .find_map(|r| r.patches.iter().position(|k| k == key).map(|i| r.slots[i]));
                     let spec = &score.raw["effects"][key];
-                    let mut patch = patch(spec, score)?;
+                    let mut patch = prepare_patch(spec, score, Some(("effects", key)))?;
                     let bypassed = index >= active;
                     if bypassed {
                         patch.bypass();
@@ -1354,6 +1567,10 @@ impl Audio {
                         patch,
                     });
                     let mix = if bypassed { 1.0 } else { score.fx_mix(key) };
+                    edits.push(Edit::MixAutomation {
+                        id: bus,
+                        patch: mix_automation(score, id, key)?,
+                    });
                     edits.push(Edit::Mix {
                         id: bus,
                         mix,
@@ -1362,6 +1579,10 @@ impl Audio {
                     fx_updates.push((key.clone(), bus, mix));
                 } else if index < rack.patches.len() {
                     edits.push(Edit::Bypass { id: bus });
+                    edits.push(Edit::MixAutomation {
+                        id: bus,
+                        patch: None,
+                    });
                     edits.push(Edit::Mix {
                         id: bus,
                         mix: 1.0,
@@ -1376,14 +1597,22 @@ impl Audio {
                 continue;
             }
             if let Some(&(bus, old_mix)) = self.fx_buses.get(fx_id) {
-                let active = score.raw["tracks"]
-                    .as_object()
-                    .into_iter()
-                    .flatten()
-                    .any(|(_, t)| {
-                        t["fx_enabled"] != false && names(&t["effects"]).any(|n| n == fx_id)
-                    });
-                let mix = if active { score.fx_mix(fx_id) } else { 1.0 };
+                let owner = score.track_ids().into_iter().find(|id| {
+                    score.rack_enabled(id) && score.active_effects(id).contains(&fx_id.as_str())
+                });
+                let mix = if let Some(id) = owner {
+                    if score.automation.get(id).is_some_and(|lanes| {
+                        lanes.contains_key(&Mixer::Slot(fx_id, Slot::Mix).key())
+                    }) {
+                        edits.push(Edit::MixAutomation {
+                            id: bus,
+                            patch: mix_automation(score, id, fx_id)?,
+                        });
+                    }
+                    score.fx_mix(fx_id)
+                } else {
+                    1.0
+                };
                 if mix != old_mix {
                     edits.push(Edit::Mix {
                         id: bus,
@@ -1399,7 +1628,7 @@ impl Audio {
             let Some((dsp_bus, old_spec)) = self.dsp.get(id) else {
                 continue;
             };
-            let new_spec = crate::mixer::strip_dsp_patch(&score.effective_track_dsp(id));
+            let new_spec = score.strip_patch(id);
             if new_spec == *old_spec {
                 continue;
             }
@@ -1435,10 +1664,12 @@ impl Audio {
             if matches!(
                 kind.as_str(),
                 "tracks"
+                    | "automation"
                     | "instruments"
                     | "effects"
                     | "rack"
                     | "samplers"
+                    | "sampler_knobs"
                     | "dsp"
                     | "sends"
                     | "fx_mix"
@@ -1461,6 +1692,9 @@ impl Audio {
             }
         }
         self.engine.submit(self.revision, version, edits)?;
+        if let Some(overrides) = overrides {
+            self.device_overrides = overrides;
+        }
         self.levels.extend(changed);
         self.told.extend(retold);
         for (key, level) in leveled {
@@ -1658,12 +1892,7 @@ impl Audio {
                     },
                 },
             ];
-            let mut events = events;
-            events.extend(philoop_engine::pact::step_events(
-                &bundle.manifest,
-                &spec["automation"],
-            )?);
-            let mut inst = philoop_engine::pact::PactInstrument::open(
+            let mut inst = philoop_engine::pact::PactInstrument::open_automated(
                 &bundle,
                 score.rate,
                 events,
@@ -1678,6 +1907,7 @@ impl Audio {
                         ..track_info(score, track)
                     }),
                 },
+                &score.device_automation("instruments", track, score.horizon()),
             )?;
             inst.relocate(start);
             let mut samples = Vec::with_capacity(total);

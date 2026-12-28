@@ -970,7 +970,8 @@ fn the_current_project_lists_tracks_and_changes() {
         .is_visible(&Win::Instrument("pad".into())));
     assert!(shows(&mut d, "Edits to this song will appear here."));
     let t = super::pages::token(&d);
-    crate::editor::Parameter::Gain("pad".into()).finish(&mut d.app, 1., 0.5);
+    crate::editor::Parameter::Track("pad".into(), philoop_music::parameter::Strip::Gain)
+        .finish(&mut d.app, 1., 0.5);
     super::pages::settle(&mut d, &t);
     assert!(shows(&mut d, "Local edit"));
     click(&mut d, "browser-item-Tracks");

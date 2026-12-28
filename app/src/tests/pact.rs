@@ -133,6 +133,244 @@ fn rms(frames: &[[f32; 2]]) -> f32 {
 }
 
 #[test]
+fn automation_uses_the_pact_parameter_curve_and_allows_float_ramps() {
+    let mut d = super::untitled::launch();
+    let file = write_pact(d.dir.path(), "acid.pact", SYNTH_SRC, None);
+    let t = token(&d);
+    d.app
+        .edit(json!({"op":"add_track","kind":"instrument","id":"acid","pact_file":file}));
+    settle(&mut d, &t);
+    d.app
+        .open_automation("acid".into(), "instrument/filter/cutoff".into());
+    d.frame(vec![]);
+    let t = token(&d);
+    click(&mut d, "automation-grid-acid-instrument/filter/cutoff");
+    settle(&mut d, &t);
+    let lane = &score(&d)["playlist"]["automation"]["acid"]["instrument/filter/cutoff"];
+    assert_eq!(lane["mode"], "linear");
+    let value = lane["points"][0][1].as_f64().unwrap();
+    assert!((value - (40_f64 * 18000.).sqrt()).abs() < 0.01);
+    let t = token(&d);
+    click(&mut d, "automation-more-acid-instrument/filter/cutoff");
+    click(&mut d, "automation-mode-acid-instrument/filter/cutoff");
+    settle(&mut d, &t);
+    assert_eq!(
+        score(&d)["playlist"]["automation"]["acid"]["instrument/filter/cutoff"]["mode"],
+        "step"
+    );
+}
+
+#[test]
+fn automation_distinguishes_two_instances_of_the_same_effect_by_slot() {
+    let mut d = super::untitled::launch();
+    let file = write_pact(d.dir.path(), "gain-drive.pact", FX_SRC, None);
+    for slot in [2, 5] {
+        let old = token(&d);
+        assert!(d.app.edit(json!({
+            "op":"add_effect","track":"master","slot":slot,"pact_file":file
+        })));
+        settle(&mut d, &old);
+    }
+    let before = token(&d);
+    for id in ["gain-drive", "gain-drive-2"] {
+        let window = Win::Effect(id.into());
+        d.app.open_window(window.clone());
+        for _ in 0..5 {
+            d.frame(vec![]);
+        }
+        super::mixer::right_click(&mut d, &format!("pact-{id}-param-drive/boost"));
+        click(&mut d, "automate");
+        d.app.close_window(window);
+        d.frame(vec![]);
+    }
+    super::mixer::envelopes(
+        &mut d,
+        &[
+            "backing-effect/gain-drive/drive/boost",
+            "backing-effect/gain-drive-2/drive/boost",
+        ],
+    );
+    let labels = texts(&mut d);
+    for device in ["FX 2 · Gain Drive", "FX 5 · Gain Drive"] {
+        assert!(labels.iter().any(|name| name == device), "{device}");
+    }
+    assert_eq!(token(&d), before);
+}
+
+#[test]
+fn automation_search_in_a_plugin_finds_controls_missing_from_its_faceplate() {
+    let mut d = super::untitled::launch();
+    let view = json!({"width":340,"body":{"type":"knob","param":"tone/drive","radius":24}});
+    let file = write_pact(d.dir.path(), "acid.pact", SYNTH_SRC, Some(view));
+    let old = token(&d);
+    assert!(d
+        .app
+        .edit(json!({"op":"add_track","kind":"instrument","id":"acid","pact_file":file})));
+    settle(&mut d, &old);
+    click(&mut d, "automation");
+    let window = Win::Instrument("acid".into());
+    d.app.open_window(window.clone());
+    for _ in 0..5 {
+        d.frame(vec![]);
+    }
+    drag(&mut d, "pact-acid-param-tone/drive", vec2(0., -32.));
+    super::pages::saved(&mut d);
+    super::mixer::envelopes(&mut d, &[]);
+    assert!(!d
+        .app
+        .pages
+        .probes
+        .contains_key("pact-acid-param-filter/cutoff"));
+    let before = token(&d);
+    let menu = d.app.editor.windows.rect(&window).unwrap().left_top() + vec2(17., 12.);
+    d.motion(menu);
+    d.button(menu, true);
+    d.button(menu, false);
+    click(&mut d, "instrument-menu-automate-acid");
+    d.frame(vec![Input::PointerGone]);
+    super::pages::motion::Film("plugin-automation-search", 0).snap(&mut d, "");
+    d.frame(vec![Input::Text("filter cut".into())]);
+    let items = texts(&mut d);
+    assert!(items.iter().any(|s| s == "Filter · Cutoff"), "{items:?}");
+    assert!(!items.iter().any(|s| s == "Tone · Drive"));
+    d.key(Key::Enter, Modifiers::NONE);
+    super::mixer::only_envelope(&mut d, "acid-instrument/filter/cutoff");
+    assert_eq!(token(&d), before);
+}
+
+#[test]
+fn automation_records_a_plugin_drag_as_one_undoable_edit_and_escape_cancels() {
+    let mut d = super::untitled::launch();
+    let file = write_pact(d.dir.path(), "acid.pact", SYNTH_SRC, None);
+    for command in [
+        json!({"op":"add_track","kind":"instrument","id":"acid","pact_file":file}),
+        json!({"op":"add_clip","track":"acid","tick":0}),
+        json!({"op":"notes","clip":"acid.1","set":{"one":{"tick":0,"duration":1920,"pitch":45,"velocity":114}}}),
+    ] {
+        let t = token(&d);
+        assert!(d.app.edit(command));
+        settle(&mut d, &t);
+    }
+    let original = score(&d)["instruments"]["acid"]["params"].clone();
+    let before = token(&d);
+    click(&mut d, "automation");
+    click(&mut d, "automation-write");
+    assert!(d.app.automation_armed());
+    click(&mut d, "track-instrument-acid");
+    for _ in 0..5 {
+        d.frame(vec![]);
+    }
+    let control = "pact-acid-param-tone/drive";
+    click(&mut d, control);
+    super::mixer::envelopes(&mut d, &[]);
+    super::mixer::right_click(&mut d, "pact-acid-param-filter/cutoff");
+    click(&mut d, "automate");
+    super::mixer::only_envelope(&mut d, "acid-instrument/filter/cutoff");
+    super::mixer::right_click(&mut d, control);
+    click(&mut d, "automate");
+    super::mixer::envelopes(
+        &mut d,
+        &[
+            "acid-instrument/filter/cutoff",
+            "acid-instrument/tone/drive",
+        ],
+    );
+    assert!(d.app.automation_armed());
+    assert_eq!(token(&d), before);
+    d.space();
+    d.wait(|app| app.playing());
+    for cancel in [true, false] {
+        let start = at(&d, control);
+        d.motion(start);
+        d.button(start, true);
+        d.motion(start - vec2(0., 12.));
+        assert!(d.app.gesture.is_some());
+        d.pull(1200);
+        d.wait(|s| s.position >= if cancel { 1200 } else { 2400 });
+        d.motion(start - vec2(0., 42.));
+        if cancel {
+            d.key(Key::Escape, Modifiers::NONE);
+        }
+        d.button(start - vec2(0., 42.), false);
+        if cancel {
+            super::pages::saved(&mut d);
+            assert_eq!(token(&d), before);
+        }
+    }
+    settle(&mut d, &before);
+    assert_eq!(score(&d)["instruments"]["acid"]["params"], original);
+    let lane = &score(&d)["playlist"]["automation"]["acid"]["instrument/tone/drive"];
+    assert_eq!(lane["mode"], "linear");
+    let points = lane["points"].as_array().unwrap();
+    assert!(points.len() >= 2);
+    assert!(points.last().unwrap()[1].as_f64().unwrap() > 3.);
+    let t = token(&d);
+    super::mixer::right_click(&mut d, control);
+    click(&mut d, "edit-automation");
+    assert_eq!(token(&d), t);
+    d.key(Key::Z, Modifiers::COMMAND);
+    settle(&mut d, &t);
+    assert!(score(&d)["playlist"]["automation"]["acid"].is_null());
+}
+
+#[test]
+fn automation_records_both_axes_of_a_pad_as_one_edit() {
+    let mut d = super::pages::open();
+    let ui = json!({"width":340,"body":{"type":"xy_pad","x_param":"filter/cutoff","y_param":"tone/drive","size":144.0}});
+    let file = write_pact(d.dir.path(), "pad.pact", SYNTH_SRC, Some(ui));
+    let old = token(&d);
+    assert!(d
+        .app
+        .edit(json!({"op":"add_track","kind":"instrument","id":"acid","pact_file":file})));
+    settle(&mut d, &old);
+    let original = score(&d)["instruments"]["acid"]["params"].clone();
+    let before = token(&d);
+    click(&mut d, "automation");
+    click(&mut d, "automation-write");
+    d.app.open_window(Win::Instrument("acid".into()));
+    for _ in 0..5 {
+        d.frame(vec![]);
+    }
+    let control = "pact-acid-xy-filter/cutoff-tone/drive";
+    super::mixer::right_click(&mut d, control);
+    click(&mut d, "automate-acid-instrument/filter/cutoff");
+    super::mixer::right_click(&mut d, control);
+    click(&mut d, "automate-acid-instrument/tone/drive");
+    super::mixer::envelopes(
+        &mut d,
+        &[
+            "acid-instrument/filter/cutoff",
+            "acid-instrument/tone/drive",
+        ],
+    );
+    assert_eq!(token(&d), before);
+    d.space();
+    d.wait(|s| s.playing());
+    let pad = at(&d, control);
+    d.motion(pad);
+    d.button(pad, true);
+    d.motion(pad + vec2(12., 10.));
+    assert!(d.app.gesture.is_some());
+    d.pull(1200);
+    d.wait(|s| s.position >= 1200);
+    let end = pad + vec2(36., -36.);
+    d.motion(end);
+    d.button(end, false);
+    settle(&mut d, &before);
+    let lanes = &score(&d)["playlist"]["automation"]["acid"];
+    for parameter in ["instrument/filter/cutoff", "instrument/tone/drive"] {
+        let points = lanes[parameter]["points"].as_array().unwrap();
+        assert!(points.len() >= 2);
+        assert!(points.last().unwrap()[1].as_f64().unwrap() > points[0][1].as_f64().unwrap());
+    }
+    assert_eq!(score(&d)["instruments"]["acid"]["params"], original);
+    let t = token(&d);
+    d.key(Key::Z, Modifiers::COMMAND);
+    settle(&mut d, &t);
+    assert!(score(&d)["playlist"]["automation"]["acid"].is_null());
+}
+
+#[test]
 fn pact_synth_and_effect_windows_render_oac_views_jit_surfaces_stock_ui_and_audio() {
     let mut d = super::untitled::launch();
     let synth_ui = json!({

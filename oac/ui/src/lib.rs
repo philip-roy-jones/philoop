@@ -80,6 +80,9 @@ impl<'a> SurfaceState<'a> {
 /// Optional host callback receiving `(probe_key, center_pos)` for interactive widgets.
 pub type ProbeFn<'a> = &'a mut dyn FnMut(&str, Pos2);
 
+/// Host access to a rendered control and its parameter IDs, including both axes of an XY pad.
+pub type ControlFn<'a> = &'a mut dyn FnMut(&egui::Response, &ParamSpec, Option<&ParamSpec>);
+
 /// Render an OAC [`ViewSpec`] into `ui` under `theme`, returning every
 /// interaction performed this frame.
 pub fn render_view(
@@ -100,7 +103,20 @@ pub fn render_view_with_options(
     state: &SurfaceState<'_>,
     theme: &ResolvedTheme,
     options: RenderOptions,
+    probe: Option<ProbeFn<'_>>,
+) -> Vec<SurfaceAction> {
+    render_view_with_controls(ui, view, state, theme, options, probe, &mut |_, _, _| {})
+}
+
+/// Render a view with host interaction handlers for parameters.
+pub fn render_view_with_controls(
+    ui: &mut Ui,
+    view: &ViewSpec,
+    state: &SurfaceState<'_>,
+    theme: &ResolvedTheme,
+    options: RenderOptions,
     mut probe: Option<ProbeFn<'_>>,
+    control: ControlFn<'_>,
 ) -> Vec<SurfaceAction> {
     let mut actions = Vec::new();
     let mut ctx = RenderCtx {
@@ -108,6 +124,7 @@ pub fn render_view_with_options(
         theme,
         actions: &mut actions,
         probe: &mut probe,
+        control,
         seq: 0,
     };
     ui.push_id(("oac-view", &view.id, state.probe_prefix), |ui| {
@@ -156,15 +173,16 @@ pub fn render_view_with_options(
     actions
 }
 
-struct RenderCtx<'a, 'b> {
+struct RenderCtx<'a, 'b, 'c> {
     state: &'a SurfaceState<'a>,
     theme: &'a ResolvedTheme,
     actions: &'a mut Vec<SurfaceAction>,
     probe: &'a mut Option<ProbeFn<'b>>,
+    control: ControlFn<'c>,
     seq: usize,
 }
 
-impl RenderCtx<'_, '_> {
+impl RenderCtx<'_, '_, '_> {
     fn next_salt(&mut self) -> usize {
         self.seq += 1;
         self.seq
@@ -589,6 +607,7 @@ impl RenderCtx<'_, '_> {
                     drag_scalar(ui, &resp, key, spec, saved, 140.0);
 
                 self.record_probe(&format!("param-{}", spec.key), rect.center());
+                (self.control)(&resp, spec, None);
 
                 let norm = spec.normalize(display_val) as f32;
                 paint_knob(
@@ -663,6 +682,7 @@ impl RenderCtx<'_, '_> {
                 let (display_val, changed, commit) =
                     drag_scalar(ui, &resp, key, spec, saved, track_h);
                 self.record_probe(&format!("param-{}", spec.key), rect.center());
+                (self.control)(&resp, spec, None);
 
                 let norm = spec.normalize(display_val) as f32;
                 let p = ui.painter();
@@ -768,6 +788,7 @@ impl RenderCtx<'_, '_> {
             .corner_radius(CornerRadius::same(skin.corner_radius.round() as u8)),
         );
         self.record_probe(&format!("param-{}", spec.key), resp.rect.center());
+        (self.control)(&resp, spec, None);
         if resp.clicked() {
             let next = if on { spec.min } else { spec.max };
             self.actions.push(SurfaceAction::SetParam {
@@ -814,6 +835,7 @@ impl RenderCtx<'_, '_> {
                     }
                 });
             self.record_probe(&format!("param-{}", spec.key), resp.response.rect.center());
+            (self.control)(&resp.response, spec, None);
             if let Some(v) = picked.filter(|_| !spec.readonly) {
                 let plain = if spec.kind == ParamKind::Enum {
                     v.clamp(spec.min, spec.max)
@@ -857,17 +879,18 @@ impl RenderCtx<'_, '_> {
             }
             let (rect, resp) = ui.allocate_exact_size(vec2(side, side), Sense::click_and_drag());
             self.record_probe(&format!("xy-{}-{}", xs.key, ys.key), rect.center());
+            (self.control)(&resp, xs, Some(ys));
             let mut nx = xs.normalize(sx) as f32;
             let mut ny = ys.normalize(sy) as f32;
             let mut changed = false;
-            if (resp.dragged() || resp.clicked()) && !spec_readonly(xs) && !spec_readonly(ys) {
+            let commit = resp.drag_stopped() || resp.clicked();
+            if (resp.dragged() || commit) && !spec_readonly(xs) && !spec_readonly(ys) {
                 if let Some(pos) = resp.interact_pointer_pos() {
                     nx = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
                     ny = (1.0 - (pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
                     changed = true;
                 }
             }
-            let commit = resp.drag_stopped() || resp.clicked();
             let p = ui.painter();
             let radius = skin.corner_radius.round().clamp(0.0, 12.0) as u8;
             p.rect_filled(rect, CornerRadius::same(radius), self.theme.screen);
@@ -896,7 +919,7 @@ impl RenderCtx<'_, '_> {
             p.circle_filled(dot, 5.5, accent);
             p.circle_stroke(dot, 5.5, stroke(1.2, self.theme.text));
 
-            if changed || commit {
+            if changed {
                 self.actions.push(SurfaceAction::SetParam {
                     key: xs.key.clone(),
                     value: xs.denormalize(f64::from(nx)),
@@ -1240,7 +1263,7 @@ fn drag_scalar(
             })
             .unwrap_or(saved);
         let changed = (final_val - saved).abs() > 1e-9;
-        return (final_val, changed, changed);
+        return (final_val, changed, true);
     }
     (saved, false, false)
 }

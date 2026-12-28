@@ -149,13 +149,15 @@ impl Desktop {
         self.button(HOLD, true);
     }
     fn ride(&mut self, track: &str, gain: f64) {
-        crate::editor::Parameter::Gain(track.into()).hold(&mut self.app, gain);
+        crate::editor::Parameter::Track(track.into(), philoop_music::parameter::Strip::Gain)
+            .hold(&mut self.app, gain);
         self.frame(vec![]);
     }
     fn let_go(&mut self, track: &str, gain: f64) {
         let song = self.app.song.as_ref().unwrap();
         let initial = song.tracks.iter().find(|t| t.id == track).unwrap().gain;
-        crate::editor::Parameter::Gain(track.into()).finish(&mut self.app, initial.into(), gain);
+        crate::editor::Parameter::Track(track.into(), philoop_music::parameter::Strip::Gain)
+            .finish(&mut self.app, initial.into(), gain);
         self.button(HOLD, false);
     }
     fn peer(&mut self, track: &str, gain: &str) {

@@ -12,6 +12,50 @@ fn validate(p: &Value) -> Result<Vec<String>> {
 }
 
 #[test]
+fn fader_curves_may_reach_past_the_song_and_bend_between_points() -> Result<()> {
+    let lane = json!({"mode":"linear","points":[[0,0],[120,1]]});
+    let p = project_with(json!({
+        "op":"fader","inputs":{"audio":"dry"},"pan_law":"circular",
+        "automation":{"gain":lane}
+    }));
+    assert_eq!(validate(&p)?, ["dry", "fx"]);
+    let mut bent = p.clone();
+    bent["nodes"]["fx"]["automation"]["gain"]["bends"] = json!({"0":0.5});
+    validate(&bent)?;
+    bent["nodes"]["fx"]["automation"]["gain"]["mode"] = json!("step");
+    assert!(validate(&bent).is_err());
+    for bends in [
+        json!({"0":1.5}),
+        json!({"120":1.0}),
+        json!({"10":0.5}),
+        json!({"x":0}),
+    ] {
+        let mut bad = p.clone();
+        bad["nodes"]["fx"]["automation"]["gain"]["bends"] = bends;
+        assert!(validate(&bad).is_err(), "{bad}");
+    }
+    for (key, invalid) in [
+        ("pan_law", json!("unknown")),
+        ("inputs", json!({"other":"dry"})),
+        ("params", json!({"pan":false})),
+        ("automation", json!({"wrong":lane})),
+        (
+            "automation",
+            json!({"pan":{"mode":"step","points":[[8,1],[8,0]]}}),
+        ),
+    ] {
+        let mut bad = p.clone();
+        bad["nodes"]["fx"][key] = invalid;
+        assert!(validate(&bad).is_err(), "{bad}");
+    }
+    let mix = project_with(json!({
+        "op":"mix","inputs":{"audio":"dry"},"automation":{"audio":lane}
+    }));
+    assert!(validate(&mix).is_err());
+    Ok(())
+}
+
+#[test]
 fn processor_capabilities_are_checked_without_opening_sources() -> Result<()> {
     let mut p = project_with(json!({"op":"kernel","source":"fx.rs"}));
     for caps in [

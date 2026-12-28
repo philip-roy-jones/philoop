@@ -286,7 +286,7 @@ impl Listener {
                     let n = list.patterns.get(&p.pattern)?.events.get(event)?;
                     let length = list.clip_length(clip, meter).ok()?;
                     let mix = music::playlist::track_row(score, &p.track).ok()?.swing_mix;
-                    let at = music::playlist::swing_tick(n.tick, list.swing, mix);
+                    let at = list.swung_tick(p, n.tick, mix);
                     (at >= p.offset && at - p.offset < length).then_some((p, at - p.offset))
                 });
                 let bounds = heard

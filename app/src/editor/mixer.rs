@@ -1,6 +1,7 @@
 use super::*;
 use crate::controls::{self, Fader, Knob, Light, Meter, Toggle, GREEN, ORANGE, RED};
 use philoop::{FxSlotView, Strip, TrackView};
+use philoop_music::parameter::{Mixer as Binding, Slot as SlotField, Strip as StripField};
 use philoop_music::playlist::{
     EqBand, Kind, Routes, EQ_MAX_DB, EQ_MAX_HZ, EQ_MIN_HZ, FX_SLOTS, MAX_DELAY_SAMPLES,
 };
@@ -582,7 +583,62 @@ impl Studio {
         }
     }
 
-    fn mixer_solo(&mut self, d: &Pages, t: &TrackView, additive: bool) {
+    pub(super) fn track_light(
+        &mut self,
+        ui: &mut Ui,
+        d: &Pages,
+        track: Option<&TrackView>,
+        rect: Rect,
+        probe: &str,
+    ) {
+        let key = track.map_or("backing", |t| t.id.as_str());
+        let muted = self.switch_value(
+            key,
+            Binding::Track(StripField::Mute),
+            track.map_or(d.view.master.mute, |t| t.strip.mute),
+        );
+        let heard = !muted && track.is_none_or(|t| t.heard);
+        let lit = Light::new(heard)
+            .probe(probe)
+            .show_padded(ui, ui.id().with(probe), rect, 2.5);
+        if track.is_some_and(|t| t.solo) {
+            ui.painter()
+                .circle_stroke(rect.center(), 9., Stroke::new(2_f32, ORANGE));
+        }
+        if lit.response.hovered() {
+            let action = if muted { "Unmute" } else { "Mute" };
+            if let Some(t) = track {
+                let modifier = if cfg!(target_os = "macos") {
+                    "Cmd"
+                } else {
+                    "Ctrl"
+                };
+                self.hint(format!(
+                    "{action}   Right-click solo   {modifier}+right-click add/remove"
+                ));
+                let state = match (t.solo, muted, heard) {
+                    (true, true, _) => "Soloed and muted",
+                    (true, _, _) => "Soloed",
+                    (_, true, _) => "Muted",
+                    (_, _, false) => "Silenced by a solo",
+                    _ => "On",
+                };
+                lit.response.clone().on_hover_text(format!(
+                    "{} · {state}\nRight-click the track name to automate mute",
+                    t.name
+                ));
+            } else {
+                self.hint(format!("{action} Master"));
+            }
+        }
+        self.strip_switch(ui, &lit.response, key, StripField::Mute, muted);
+        if let Some(t) = track.filter(|_| lit.solo && !lit.response.clicked()) {
+            let additive = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
+            self.toggle_solo(d, t, additive);
+        }
+    }
+
+    fn toggle_solo(&mut self, d: &Pages, t: &TrackView, additive: bool) {
         let sole = t.solo && d.view.tracks.iter().filter(|other| other.solo).count() == 1;
         let tracks: Vec<_> = if additive {
             d.view
@@ -744,7 +800,7 @@ impl Studio {
                 }
                 if key == Key::S && !repeat {
                     if let Some(t) = current {
-                        self.mixer_solo(d, t, false);
+                        self.toggle_solo(d, t, false);
                     }
                     continue;
                 }
@@ -986,7 +1042,7 @@ impl Studio {
                     let label = format!("Send to {}", send.name);
                     let level = Parameter::Send(t.id.clone(), bus.clone());
                     let live = level
-                        .knob(&label, send.gain)
+                        .knob(&label, level.reading(self, send.gain))
                         .probe(&format!("mixer-send-{bus}"))
                         .show(ui, id.with("level"), knob);
                     level.show(self, ui, &label, live);
@@ -1244,7 +1300,7 @@ impl Studio {
             Some(fx) => {
                 self.effect_mix_control(
                     ui,
-                    fx,
+                    (key, fx),
                     &format!("Slot {n}: {} mix", fx.id),
                     id.with("mix"),
                     &mix_probe,
@@ -1260,7 +1316,9 @@ impl Studio {
         }
 
         let light_probe = format!("mixer-slot-light-{n}");
-        let on = slot.is_none_or(|fx| fx.enabled);
+        let on = slot.is_none_or(|fx| {
+            !self.switch_value(key, Binding::Slot(&fx.id, SlotField::Bypass), !fx.enabled)
+        });
         let lit = Light::new(on)
             .probe(&light_probe)
             .show(ui, id.with("light"), light_rect);
@@ -1268,15 +1326,23 @@ impl Studio {
             self.hint(format!(
                 "Slot {n}: {} · {}",
                 fx.id,
-                if fx.enabled { "Bypass" } else { "Enable" }
+                if on { "Bypass" } else { "Enable" }
             ));
         }
-        if let (Some(fx), true) = (slot, lit.toggle) {
+        if slot.is_some_and(|fx| {
+            self.manual_switch(
+                ui,
+                &lit.response,
+                key,
+                Binding::Slot(&fx.id, SlotField::Bypass),
+                !on,
+            )
+        }) {
             self.edit(json!({
                 "op": "route_effect",
                 "track": key,
                 "slot": n,
-                "connected": !fx.enabled
+                "connected": !on
             }));
         }
 
@@ -1440,6 +1506,14 @@ impl Studio {
     }
 
     fn track_eq_panel(&mut self, ui: &mut Ui, s: &Song, key: &str, bands: &[EqBand; 3], r: Rect) {
+        let mut current = *bands;
+        for (i, band) in current.iter_mut().enumerate() {
+            let read = |field, base| Parameter::Eq(key.into(), i, field).reading(self, base);
+            band.db = read(EqField::Db, band.db);
+            band.hz = read(EqField::Hz, band.hz);
+            band.width = read(EqField::Width, band.width);
+        }
+        let bands = &current;
         let p = ui.painter().clone();
         p.block(r, 3, rgb(0x1b1c20));
         p.outline(r, 3, rgb(0x2f3138));
@@ -1883,7 +1957,6 @@ impl Studio {
         let selected = self.editor.track == key;
         let multi = self.editor.tracks.contains(key);
         let label = t.map_or("Master", |t| t.name.as_str());
-        let heard = !row.mute && t.is_none_or(|t| t.heard);
         let tint = row.color.as_deref().and_then(parse_hex_color).or_else(|| {
             t.map(|t| match t.kind {
                 Kind::Instrument => rgb(0x75ad91),
@@ -2047,65 +2120,31 @@ impl Studio {
         }
 
         let cy = meter.bottom() + 12.;
-        let light = Rect::from_center_size(
-            pos2(b.center().x - if t.is_some() { 10. } else { 0. }, cy),
-            vec2(12., 12.),
+        self.track_light(
+            ui,
+            d,
+            t,
+            Rect::from_center_size(pos2(b.center().x, cy), Vec2::splat(20.)),
+            &format!("mixer-mute-{key}"),
         );
-        let lit =
-            Light::new(heard)
-                .probe(&format!("mixer-mute-{key}"))
-                .show(ui, id.with("mute"), light);
-        if lit.response.hovered() {
-            let state = if row.mute {
-                "Muted"
-            } else if !heard {
-                "Silenced by a solo"
-            } else {
-                "On"
-            };
-            let action = if t.is_some() {
-                "Click to mute, right-click to solo"
-            } else {
-                "Click to mute"
-            };
-            self.hint(format!("{label} - {state} · {action}"));
-        }
-        if lit.response.clicked() {
-            self.edit(json!({"op":"track","track":key,"mute":!row.mute}));
-        }
-        if let Some(t) = t {
-            let button = Rect::from_center_size(pos2(b.center().x + 9., cy), vec2(16., 16.));
-            let solo = Toggle::new("S", t.solo)
-                .probe(&format!("mixer-solo-{key}"))
-                .show(ui, id.with("solo"), button);
-            if solo.hovered() {
-                self.hint(format!("{label} - Solo · Ctrl+click to add or remove"));
-            }
-            if solo.clicked() || lit.response.secondary_clicked() {
-                let additive =
-                    solo.clicked() && ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
-                self.mixer_solo(d, t, additive);
-            }
-        }
+        let knob_y = cy + 22.;
         let (pan_rect, sep_rect, knobs_bottom) = if wide {
-            let cy = light.bottom() + 15.;
-            let pan_r = Rect::from_center_size(pos2(b.center().x - 14., cy), vec2(24., 24.));
-            let sep_r = Rect::from_center_size(pos2(b.center().x + 14., cy), vec2(22., 22.));
+            let pan_r = Rect::from_center_size(pos2(b.center().x - 14., knob_y), vec2(24., 24.));
+            let sep_r = Rect::from_center_size(pos2(b.center().x + 14., knob_y), vec2(22., 22.));
             (pan_r, sep_r, pan_r.bottom())
         } else {
-            let pan_r =
-                Rect::from_center_size(pos2(b.center().x, light.bottom() + 15.), vec2(24., 24.));
+            let pan_r = Rect::from_center_size(pos2(b.center().x, knob_y), vec2(24., 24.));
             let sep_r =
                 Rect::from_center_size(pos2(b.center().x, pan_r.bottom() + 12.), vec2(20., 20.));
             (pan_r, sep_r, sep_r.bottom())
         };
 
         let pan_probe = format!("mixer-pan-{key}");
-        let pan = Parameter::Pan(key.into());
-        let mut pan_live =
-            pan.knob("Pan", row.pan)
-                .probe(&pan_probe)
-                .show(ui, id.with("pan"), pan_rect);
+        let pan = Parameter::Track(key.into(), StripField::Pan);
+        let mut pan_live = pan
+            .knob("Pan", pan.reading(self, row.pan))
+            .probe(&pan_probe)
+            .show(ui, id.with("pan"), pan_rect);
         if pressed(ui, &pan_live.response) {
             self.select_if_needed(key);
         }
@@ -2113,9 +2152,12 @@ impl Studio {
         pan.show(self, ui, &format!("{label} Pan"), pan_live);
 
         let sep_probe = format!("mixer-sep-{key}");
-        let separation = Parameter::Separation(key.into());
+        let separation = Parameter::Track(key.into(), StripField::Separation);
         let mut sep_live = separation
-            .knob("Stereo separation", row.stereo_sep)
+            .knob(
+                "Stereo separation",
+                separation.reading(self, row.stereo_sep),
+            )
             .probe(&sep_probe)
             .show(ui, id.with("sep"), sep_rect);
         if pressed(ui, &sep_live.response) {
@@ -2143,7 +2185,8 @@ impl Studio {
             pos2(b.center().x + 10., (foot.top() - 2.).max(fader_top + 36.)),
         );
         let fader_probe = format!("mixer-fader-{key}");
-        let mut vol_live = Fader::volume(row.gain)
+        let gain = Parameter::Track(key.into(), StripField::Gain);
+        let mut vol_live = Fader::volume(gain.reading(self, row.gain))
             .selected(selected)
             .probe(&fader_probe)
             .show(ui, id.with("fader"), fader_rect);
@@ -2151,7 +2194,7 @@ impl Studio {
             self.select_if_needed(key);
         }
         vol_live.hint = vol_live.hint.map(|h| format!("{label} - {h}"));
-        Parameter::Gain(key.into()).show(self, ui, &format!("{label} Volume"), vol_live);
+        gain.show(self, ui, &format!("{label} Volume"), vol_live);
 
         if let Some(t) = t {
             self.route_button(
@@ -2189,6 +2232,7 @@ impl Studio {
         ui.spacing_mut().interact_size.y = 22.;
         ui.spacing_mut().item_spacing.y = 0.;
         ui.set_min_width(184.);
+        self.automate_mute_menu(ui, d, t.map_or("backing", |t| t.id.as_str()));
         if let Some(t) = t {
             let rename = ui.button("Rename & color…");
             self.pages.probe("mixer-item-rename", rename.rect.center());
@@ -2329,13 +2373,16 @@ impl Studio {
             resp
         };
 
+        let inverted = self.switch_value(key, Binding::Track(StripField::Invert), row.invert_phase);
+        let swapped = self.switch_value(key, Binding::Track(StripField::Swap), row.swap_stereo);
+        let effects = self.switch_value(key, Binding::Track(StripField::Effects), row.fx_enabled);
         let inv = draw_mini(
             ui,
             cells[0],
             Id::new(("mixer-invert", key)),
             "↕",
             10.,
-            row.invert_phase,
+            inverted,
             ORANGE,
         );
         self.pages
@@ -2343,12 +2390,10 @@ impl Studio {
         if inv.hovered() {
             self.hint(format!(
                 "{label} - Reverse polarity ({})",
-                if row.invert_phase { "on" } else { "off" }
+                if inverted { "inverted" } else { "normal" }
             ));
         }
-        if inv.clicked() {
-            self.edit(json!({"op":"track","track":key,"invert_phase":!row.invert_phase}));
-        }
+        self.strip_switch(ui, &inv, key, StripField::Invert, inverted);
 
         let swp = draw_mini(
             ui,
@@ -2356,7 +2401,7 @@ impl Studio {
             Id::new(("mixer-swap", key)),
             ph::SWAP,
             10.,
-            row.swap_stereo,
+            swapped,
             ORANGE,
         );
         self.pages
@@ -2364,12 +2409,10 @@ impl Studio {
         if swp.hovered() {
             self.hint(format!(
                 "{label} - Swap left & right ({})",
-                if row.swap_stereo { "on" } else { "off" }
+                if swapped { "swapped" } else { "normal" }
             ));
         }
-        if swp.clicked() {
-            self.edit(json!({"op":"track","track":key,"swap_stereo":!row.swap_stereo}));
-        }
+        self.strip_switch(ui, &swp, key, StripField::Swap, swapped);
 
         let has_fx = row.slots.iter().any(Option::is_some);
         let fx_tint = if has_fx { ORANGE } else { GREEN };
@@ -2379,7 +2422,7 @@ impl Studio {
             Id::new(("mixer-fx-en", key)),
             "FX",
             8.,
-            row.fx_enabled,
+            effects,
             fx_tint,
         );
         self.pages
@@ -2387,12 +2430,10 @@ impl Studio {
         if fx_btn.hovered() {
             self.hint(format!(
                 "{label} - Enable effect slots ({})",
-                if row.fx_enabled { "on" } else { "bypassed" }
+                if effects { "active" } else { "bypassed" }
             ));
         }
-        if fx_btn.clicked() {
-            self.edit(json!({"op":"track","track":key,"fx_enabled":!row.fx_enabled}));
-        }
+        self.strip_switch(ui, &fx_btn, key, StripField::Effects, effects);
 
         let delay_on = row.delay_samples > 0;
         let dly = draw_mini(

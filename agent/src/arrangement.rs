@@ -75,6 +75,16 @@ fn wav_peak(path: &Path) -> Result<f64> {
     })
 }
 
+fn sampler_peak(root: &Path, score: &Value, sampler: &Sampler) -> Result<f64> {
+    let Some(take) = &sampler.take else {
+        return Ok(1.);
+    };
+    let rel = score["takes"][take].as_str().context("Missing sample")?;
+    let path = root.join(rel).canonicalize()?;
+    ensure!(path.starts_with(root), "Sample escapes workspace");
+    wav_peak(&path)
+}
+
 pub(crate) fn track_arg<'a>(cmd: &'a Value, key: &str) -> Result<&'a str> {
     match cmd.get(key) {
         None | Some(Value::Null) => bail!("Missing {key}"),
@@ -369,6 +379,27 @@ impl ArrangementEdit {
                 )?;
                 Ok(Self::edit(edits, sound))
             }
+            "automation" => {
+                let remove = opt::<bool>(cmd, "remove")?.unwrap_or(false);
+                ensure!(
+                    remove != cmd.get("lane").is_some(),
+                    "Supply a complete automation lane or remove:true"
+                );
+                let lane = if remove {
+                    None
+                } else {
+                    Some(serde_json::from_value(cmd["lane"].clone()).context("Invalid lane")?)
+                };
+                Ok(Self::edit(
+                    list()?.automation_edits(
+                        score,
+                        track_arg(cmd, "track")?,
+                        field(cmd, "parameter")?,
+                        lane.as_ref(),
+                    )?,
+                    false,
+                ))
+            }
             "track_eq" => {
                 let change = EqChange {
                     band: opt(cmd, "band")?,
@@ -588,6 +619,7 @@ pub const PLANNED: &[&str] = &[
     "move_track",
     "group_tracks",
     "send",
+    "automation",
     "track_eq",
     "add_clip",
     "notes",
@@ -669,6 +701,7 @@ pub(crate) fn fields(op: &str) -> Option<&'static [&'static str]> {
         "move_track" => &["track", "to"],
         "group_tracks" => &["tracks", "name", "id"],
         "send" => &["track", "to", "gain", "pre", "remove"],
+        "automation" => &["track", "parameter", "lane", "remove"],
         "track_eq" => &["track", "band", "db", "hz", "width", "eq", "reset"],
         "instrument" => &[
             "track",
@@ -1301,11 +1334,31 @@ impl Desk {
         };
         let rate = view["rate"].as_u64().context("rate")?;
         ensure!(score.get("playlist").is_some(), "Expected a Playlist");
+        let list = || Playlist::read(score);
+        let root = path.parent().context("Missing song folder")?;
         if PLANNED.contains(&op) {
             let clock = music::Clock::new(rate.try_into()?, u64::MAX, score)?;
-            let plan = ArrangementEdit::plan(score, &clock, cmd)?;
+            let mut plan = ArrangementEdit::plan(score, &clock, cmd)?;
             if plan.edits.is_empty() {
                 return unchanged();
+            }
+            if op == "automation"
+                && cmd["parameter"] == "sampler/normalize"
+                && cmd.get("lane").is_some()
+            {
+                let track = track_arg(cmd, "track")?;
+                let list = list()?;
+                if !list
+                    .automation
+                    .get(track)
+                    .is_some_and(|lanes| lanes.contains_key("sampler/normalize"))
+                {
+                    let s = list.samplers.get(track).context("Choose a Sampler track")?;
+                    let gain = sampler_peak(root, score, s)?;
+                    if gain != s.normalize_gain {
+                        plan.edits.push(json!({"path":["playlist","samplers",track,"normalize_gain"],"value":gain}));
+                    }
+                }
             }
             let mut result = run(json!({"op":"edit","edits":plan.edits,"playable":plan.playable}))?;
             if let Some(id) = plan.id {
@@ -1313,8 +1366,6 @@ impl Desk {
             }
             return Ok(result);
         }
-        let list = || Playlist::read(score);
-        let root = path.parent().context("Missing song folder")?;
         let fx_id = |list: &Playlist, name: &str| {
             key(name, "effect", |k| {
                 score["effects"].get(k).is_some() || list.fx.contains_key(k)
@@ -1389,7 +1440,12 @@ impl Desk {
                 let mut edits = vec![json!({"path":["takes",take],"value":import.name})];
                 let sample_rate = (import.rate as u64 != rate).then_some(import.rate);
                 edits.extend(list.sample_edits(track, &take, import.frames, sample_rate)?);
-                if list.samplers[track].normalize {
+                if list.samplers[track].normalize
+                    || list
+                        .automation
+                        .get(track)
+                        .is_some_and(|lanes| lanes.contains_key("sampler/normalize"))
+                {
                     let wav_path = import
                         .file
                         .as_ref()
@@ -1449,13 +1505,7 @@ impl Desk {
                 if let Some(norm) = opt::<bool>(cmd, "normalize")? {
                     next.normalize = norm;
                     if norm {
-                        if let Some(take) = &next.take {
-                            if let Some(rel) = score["takes"][take].as_str() {
-                                let p = root.join(rel).canonicalize()?;
-                                ensure!(p.starts_with(root), "Sample escapes workspace");
-                                next.normalize_gain = wav_peak(&p)?;
-                            }
-                        }
+                        next.normalize_gain = sampler_peak(root, score, &next)?;
                     }
                 }
                 let edits = list.sampler_edits(track, &next)?;

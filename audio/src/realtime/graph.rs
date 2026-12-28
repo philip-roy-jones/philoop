@@ -114,7 +114,7 @@ impl Graph {
 
     /// Last change wins for the next sample, including over a static event.
     pub fn set(&mut self, index: usize, value: f32, ramp: u64) {
-        if let Some(Op::Control(control)) = self.ops.get_mut(index) {
+        if let Some(Op::Control(control, _)) = self.ops.get_mut(index) {
             control.pending = Some((value, ramp));
         }
     }
@@ -131,7 +131,14 @@ impl Graph {
             let sample = match &mut self.ops[i] {
                 Op::Input(ch) => input.get(*ch).copied().unwrap_or_default(),
                 Op::Backing(ch) => backing.get(*ch).copied().unwrap_or_default(),
-                Op::Control(control) => control.tick(frame),
+                Op::Control(_, Some(held)) | Op::Curve(_, Some(held)) => *held,
+                Op::Control(control, None) => control.tick(frame),
+                Op::Curve(curve, None) => crate::automation::curved_value(
+                    &curve.points,
+                    curve.mode == super::CurveMode::Linear,
+                    &curve.bends,
+                    frame,
+                ) as f32,
                 Op::Sine { hz, phase } => {
                     let sample = (TAU * *phase).sin() as f32;
                     *phase = (*phase + f64::from(v[*hz]) / self.rate).rem_euclid(1.0);
@@ -148,6 +155,9 @@ impl Graph {
                     let alpha = -(-TAU * cutoff / self.rate).exp_m1();
                     *state += alpha * (f64::from(v[*input]) - *state);
                     *state as f32
+                }
+                Op::EqWidth { input, shelf } => {
+                    crate::automation::eq_q_or_slope(f64::from(v[*input]), *shelf) as f32
                 }
                 Op::Biquad {
                     input,

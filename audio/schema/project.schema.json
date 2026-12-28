@@ -27,7 +27,9 @@
           {"$ref": "#/$defs/kernel"},
           {"$ref": "#/$defs/sample"},
           {"$ref": "#/$defs/mix"},
+          {"$ref": "#/$defs/fader"},
           {"$ref": "#/$defs/patch"},
+          {"$ref": "#/$defs/pact"},
           {"$ref": "#/$defs/plugin"}
         ]
       }
@@ -65,7 +67,7 @@
         "mode": {"enum": ["step", "linear"], "description": "Step changes take effect on the specified frame. Linear interpolates between points."},
         "points": {
           "type": "array",
-          "description": "Strictly increasing [frame, value] pairs. Frames must be less than the project length.",
+          "description": "Strictly increasing [frame, value] pairs. Fader, graph control and PACT curves may extend beyond the project length.",
           "minItems": 1,
           "items": {
             "type": "array",
@@ -75,6 +77,24 @@
           }
         }
       }
+    },
+    "bendableCurve": {
+      "title": "Fader, graph control or PACT automation",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode", "points"],
+      "properties": {
+        "mode": {"$ref": "#/$defs/curve/properties/mode"},
+        "points": {"$ref": "#/$defs/curve/properties/points"},
+        "bends": {
+          "description": "Optional exponential bend keyed by the first frame of a segment. Positive values approach the destination faster. Zero is straight.",
+          "type": "object",
+          "propertyNames": {"pattern": "^(0|[1-9][0-9]*)$"},
+          "additionalProperties": {"type": "number", "minimum": -1, "maximum": 1}
+        }
+      },
+      "if": {"properties": {"mode": {"const": "step"}}},
+      "then": {"properties": {"bends": {"maxProperties": 0}}}
     },
     "curves": {
       "type": "object",
@@ -185,6 +205,31 @@
         "cache": {"$ref": "#/$defs/cache", "default": true}
       }
     },
+    "fader": {
+      "title": "Stereo fader",
+      "description": "Interpolate the gain and pan independently, then apply the pan law per frame. Automation overrides a constant. A point after the song ends still shapes an earlier ramp.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["op", "inputs", "pan_law"],
+      "properties": {
+        "op": {"const": "fader"},
+        "inputs": {
+          "type": "object", "required": ["audio"], "additionalProperties": false,
+          "properties": {"audio": {"$ref": "#/$defs/name"}}
+        },
+        "pan_law": {"enum": ["circular", "triangular"]},
+        "params": {
+          "type": "object", "additionalProperties": false,
+          "properties": {"gain": {"type": "number", "default": 1}, "pan": {"type": "number", "default": 0}}
+        },
+        "automation": {
+          "type": "object", "additionalProperties": false,
+          "properties": {"gain": {"$ref": "#/$defs/bendableCurve"}, "pan": {"$ref": "#/$defs/bendableCurve"}}
+        },
+        "files": {"$ref": "#/$defs/empty"},
+        "cache": {"$ref": "#/$defs/cache", "default": true}
+      }
+    },
     "patch": {
       "title": "Live graph in Batch mode",
       "description": "Run a Rust graph from frame zero without a device. One channel per output ID. Each input and the output may contain up to 256 channels and 134,217,728 float32 samples. An uncached preview evaluates the whole project timeline.",
@@ -266,9 +311,24 @@
         },
         {
           "required": ["op", "value"], "additionalProperties": false,
+          "if": {"required": ["curve"]},
+          "then": {"properties": {"events": {"maxItems": 0}}},
           "properties": {
             "op": {"const": "control"},
             "value": {"type": "number", "description": "Initial finite float32 value."},
+            "range": {
+              "type": "object", "additionalProperties": false, "required": ["min", "max"],
+              "description": "Optional editor limits, with min below max. The setting, events and automation points must lie in this range.",
+              "properties": {
+                "min": {"type": "number"}, "max": {"type": "number"},
+                "unit": {"type": "string", "maxLength": 32},
+                "step": {"type": "boolean", "default": false, "description": "Use integer values and step changes only."}
+              }
+            },
+            "curve": {
+              "$ref": "#/$defs/bendableCurve",
+              "description": "Absolute frame automation takes precedence over the manual value. At most 1,000,000 control points and events combined across the graph."
+            },
             "events": {
               "type": "array", "default": [], "maxItems": 1000000,
               "description": "Strictly increasing absolute frames within the timeline. At most 1,000,000 events across the graph.",
@@ -309,6 +369,23 @@
           }
         },
         {
+          "required": ["op", "input", "shelf"], "additionalProperties": false,
+          "description": "Map a mixer width from 0 to 1 to a biquad's Q or shelf slope.",
+          "properties": {
+            "op": {"const": "eq_width"}, "input": {"$ref": "#/$defs/graphId"},
+            "shelf": {"type": "boolean"}
+          }
+        },
+        {
+          "required": ["op", "input", "kind", "hz", "db", "q"], "additionalProperties": false,
+          "properties": {
+            "op": {"const": "biquad"}, "input": {"$ref": "#/$defs/graphId"},
+            "kind": {"enum": ["low_shelf", "peak", "high_shelf"]},
+            "hz": {"$ref": "#/$defs/graphId"}, "db": {"$ref": "#/$defs/graphId"},
+            "q": {"$ref": "#/$defs/graphId"}
+          }
+        },
+        {
           "required": ["op", "input", "frames"], "additionalProperties": false,
           "description": "Wet delay with internal feedback. Delay lengths sum to at most 4,194,304 frames per graph.",
           "properties": {
@@ -320,6 +397,37 @@
       ]
     },
     "parameterId": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$", "description": "Parameter ID as a canonical unsigned decimal string from probe."},
+    "pact": {
+      "title": "Portable PACT instrument or effect",
+      "description": "Float controls support linear and curved ramps. Discrete controls accept steps. Values use the parameter's declared units.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["op", "files"],
+      "properties": {
+        "op": {"const": "pact"},
+        "inputs": {"$ref": "#/$defs/plugin/properties/inputs"},
+        "files": {
+          "type": "object", "required": ["bundle"], "additionalProperties": false,
+          "properties": {"bundle": {"$ref": "#/$defs/file"}}
+        },
+        "params": {
+          "type": "object", "propertyNames": {"$ref": "#/$defs/name"},
+          "additionalProperties": {"type": ["number", "boolean"]}
+        },
+        "state": {"type": "object"},
+        "view": {"type": ["string", "object"]},
+        "track": {"type": "object"},
+        "tempo": {"type": "array"},
+        "meter": {"type": "array"},
+        "render_mode": {"enum": ["realtime", "offline"]},
+        "events": {"$ref": "#/$defs/plugin/properties/events"},
+        "automation": {
+          "type": "object", "propertyNames": {"$ref": "#/$defs/name"},
+          "additionalProperties": {"$ref": "#/$defs/bendableCurve"}
+        },
+        "cache": {"$ref": "#/$defs/cache", "default": true}
+      }
+    },
     "plugin": {
       "title": "Native CLAP or VST3 instrument or effect in Batch mode",
       "description": "CLAP takes plain values. VST3 takes normalized [0, 1] values. Omit inputs.audio for 0-input instruments and pass note/MIDI events in events. Restore optional state before applying parameter changes.",

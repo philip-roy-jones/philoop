@@ -8,7 +8,7 @@ use crate::session::{Controls, Effect, Playhead};
 use anyhow::{ensure, Context, Result};
 use pact_host::{HostConfig, PactEngine, PactInstance};
 use pact_spec::{
-    abi::{RENDER_OFFLINE, RENDER_REALTIME},
+    abi::{MAX_EVENTS_PER_BLOCK, RENDER_OFFLINE, RENDER_REALTIME},
     transport_flags, Event, Manifest, PluginBundle, PluginCategory, TrackInfo, Transport,
 };
 use serde_json::{json, Value};
@@ -509,6 +509,9 @@ pub fn parse_midi_events(raw_events: &Value) -> Result<Vec<TimelineEvent>> {
 pub fn step_events(manifest: &Manifest, automation: &Value) -> Result<Vec<TimelineEvent>> {
     let mut events = Vec::new();
     for (key, curve) in automation.as_object().into_iter().flatten() {
+        if curve["mode"] == "linear" {
+            continue;
+        }
         let Some(param) = parameter(manifest, key).filter(|p| !p.readonly) else {
             continue;
         };
@@ -534,6 +537,151 @@ pub fn step_events(manifest: &Manifest, automation: &Value) -> Result<Vec<Timeli
     }
     sort_timeline_events(&mut events);
     Ok(events)
+}
+
+struct Ramp {
+    id: u32,
+    points: Vec<(u64, f64)>,
+    bends: BTreeMap<u64, f64>,
+}
+
+#[derive(Default)]
+pub(crate) struct Ramps(Vec<Ramp>);
+
+/// Validate continuous controls against the installed bundle, including
+/// graph nodes rendered from the Batch cache.
+pub fn validate_ramps(manifest: &Manifest, automation: &Value) -> Result<()> {
+    Ramps::read(manifest, automation).map(drop)
+}
+
+impl Ramps {
+    pub(crate) fn read(manifest: &Manifest, automation: &Value) -> Result<Self> {
+        let mut ramps = Vec::new();
+        for (key, curve) in automation.as_object().into_iter().flatten() {
+            if curve["mode"] != "linear" {
+                continue;
+            }
+            let param = parameter(manifest, key)
+                .with_context(|| format!("Unknown PACT parameter {key}"))?;
+            ensure!(
+                param.automatable && !param.readonly && param.kind == spec::ParamKind::Float,
+                "Only writable, automatable PACT floats support ramps ({key})"
+            );
+            let points: Vec<(u64, f64)> = serde_json::from_value(curve["points"].clone())?;
+            ensure!(
+                !points.is_empty()
+                    && points.windows(2).all(|pair| pair[0].0 < pair[1].0)
+                    && points
+                        .iter()
+                        .all(|p| (param.min..=param.max).contains(&p.1)),
+                "Invalid PACT ramp for {key}"
+            );
+            let bends = curve
+                .get("bends")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()?
+                .unwrap_or_default();
+            crate::automation::validate_bends(&points, true, &bends)?;
+            ramps.push(Ramp {
+                id: param.id,
+                points,
+                bends,
+            });
+        }
+        ensure!(ramps.len() <= MAX_EVENTS_PER_BLOCK, "Too many PACT ramps");
+        ramps.sort_unstable_by_key(|r| r.id);
+        ensure!(
+            ramps.windows(2).all(|pair| pair[0].id != pair[1].id),
+            "Duplicate PACT ramp"
+        );
+        if !ramps.is_empty() {
+            for (key, curve) in automation.as_object().into_iter().flatten() {
+                if curve["mode"] == "step" {
+                    ensure!(
+                        !parameter(manifest, key)
+                            .is_some_and(|p| ramps.binary_search_by_key(&p.id, |r| r.id).is_ok()),
+                        "A PACT control cannot have both a step and a ramp ({key})"
+                    );
+                }
+            }
+        }
+        Ok(Self(ramps))
+    }
+
+    /// Fit a complete block of MIDI, steps and continuous parameters within
+    /// the ABI limit. A dense passage can shorten the block to one frame.
+    pub(crate) fn block_len(
+        &self,
+        start: u64,
+        requested: usize,
+        pending: usize,
+        events: &[TimelineEvent],
+    ) -> usize {
+        let channels = self.0.len();
+        if channels == 0 {
+            return requested;
+        }
+        let mut space = MAX_EVENTS_PER_BLOCK.saturating_sub(pending);
+        let mut len = requested.min(space / channels);
+        for event in events {
+            if event.frame >= start.saturating_add(len as u64) {
+                break;
+            }
+            space = space.saturating_sub(1);
+            len = len.min(space / channels);
+        }
+        len
+    }
+
+    /// Merge backwards into preallocated storage, keeping release events
+    /// before parameters and note attacks after them at each sample.
+    pub(crate) fn merge(&self, start: u64, len: usize, events: &mut Vec<Event>) {
+        if self.0.is_empty() {
+            return;
+        }
+        let mut read = events.len();
+        let mut write = read + len * self.0.len();
+        events.resize(
+            write,
+            Event::ParamChange {
+                frame: 0,
+                id: 0,
+                value: 0.,
+            },
+        );
+        for frame in (0..len as u32).rev() {
+            while read > 0
+                && events[read - 1].frame() == frame
+                && matches!(
+                    events[read - 1],
+                    Event::NoteOn { .. } | Event::NoteExpression { .. }
+                )
+            {
+                read -= 1;
+                write -= 1;
+                events[write] = events[read];
+            }
+            for ramp in self.0.iter().rev() {
+                write -= 1;
+                events[write] = Event::ParamChange {
+                    frame,
+                    id: ramp.id,
+                    value: crate::automation::curved_value(
+                        &ramp.points,
+                        true,
+                        &ramp.bends,
+                        start + u64::from(frame),
+                    ),
+                };
+            }
+            while read > 0 && events[read - 1].frame() == frame {
+                read -= 1;
+                write -= 1;
+                events[write] = events[read];
+            }
+        }
+    }
 }
 
 pub fn sort_timeline_events(events: &mut [TimelineEvent]) {
@@ -574,7 +722,7 @@ fn ends(note: (u8, u8, i32), channel: u8, key: u8, note_id: i32) -> bool {
     }
 }
 
-fn with_event_frame(ev: Event, frame: u32) -> Event {
+pub(crate) fn with_event_frame(ev: Event, frame: u32) -> Event {
     match ev {
         Event::NoteOn {
             channel,
@@ -643,10 +791,63 @@ fn with_event_frame(ev: Event, frame: u32) -> Event {
     }
 }
 
+struct HeldParam {
+    id: u32,
+    manual: f64,
+    resume: f64,
+}
+
+/// Remember each value the plug-in would be hearing while a gesture masks
+/// its events. This also restores static parameters and steps after a seek.
+struct Overrides(Vec<HeldParam>);
+
+impl Overrides {
+    fn set(&mut self, inst: &mut PactInstance, id: u32, value: Option<f64>) {
+        let active = self.0.iter().position(|h| h.id == id);
+        if let Some(value) = value {
+            let Some(p) = inst.manifest().param_by_id(id).filter(|p| !p.readonly) else {
+                return;
+            };
+            let manual = match p.kind {
+                spec::ParamKind::Float => value,
+                _ => value.round(),
+            }
+            .clamp(p.min, p.max);
+            if let Some(index) = active {
+                self.0[index].manual = manual;
+            } else if let Ok(resume) = inst.get_param(id) {
+                self.0.push(HeldParam { id, manual, resume });
+            } else {
+                return;
+            }
+            let _ = inst.set_param(id, manual);
+        } else if let Some(index) = active {
+            let prior = self.0.swap_remove(index);
+            let _ = inst.set_param(id, prior.resume);
+        }
+    }
+
+    fn apply(&mut self, events: &mut [Event]) {
+        if self.0.is_empty() {
+            return;
+        }
+        for event in events {
+            if let Event::ParamChange { id, value, .. } = event {
+                if let Some(held) = self.0.iter_mut().find(|h| h.id == *id) {
+                    held.resume = *value;
+                    *value = held.manual;
+                }
+            }
+        }
+    }
+}
+
 /// Real-time safe stereo PACT effect plugged directly into `session::Session`.
 pub struct PactEffect {
     inst: PactInstance,
     steps: Vec<TimelineEvent>,
+    ramps: Ramps,
+    overrides: Overrides,
     next_step: usize,
     pending: Vec<Event>,
     bypassed: bool,
@@ -660,8 +861,9 @@ pub struct PactEffect {
 impl PactEffect {
     pub fn with_automation(mut self, automation: &Value) -> Result<Self> {
         self.steps = step_events(self.inst.manifest(), automation)?;
+        self.ramps = Ramps::read(self.inst.manifest(), automation)?;
         self.pending =
-            Vec::with_capacity(self.steps.len().min(pact_spec::abi::MAX_EVENTS_PER_BLOCK));
+            Vec::with_capacity((self.steps.len() + self.ramps.0.len()).min(MAX_EVENTS_PER_BLOCK));
         Ok(self)
     }
 
@@ -687,6 +889,8 @@ impl PactEffect {
             inst,
             bypassed,
             steps: Vec::new(),
+            ramps: Ramps::default(),
+            overrides: Overrides(Vec::with_capacity(control_ids.len())),
             next_step: 0,
             pending: Vec::new(),
             control_names,
@@ -708,6 +912,12 @@ impl Controls for PactEffect {
             let _ = self.inst.set_param(id, f64::from(value));
         }
     }
+
+    fn override_value(&mut self, index: usize, value: Option<f64>) {
+        if let Some(&id) = self.control_ids.get(index) {
+            self.overrides.set(&mut self.inst, id, value);
+        }
+    }
 }
 
 impl Effect for PactEffect {
@@ -720,11 +930,13 @@ impl Effect for PactEffect {
             .get(self.next_step)
             .filter(|s| s.frame <= position)
         {
-            if self.pending.len() < self.pending.capacity() {
+            if self.pending.len() + self.ramps.0.len() < self.pending.capacity() {
                 self.pending.push(step.event);
             }
             self.next_step += 1;
         }
+        self.ramps.merge(position, 1, &mut self.pending);
+        self.overrides.apply(&mut self.pending);
         let in_l = [input[0]];
         let in_r = [input[1]];
         let mut out_l = [0.0f32];
@@ -758,7 +970,7 @@ impl Effect for PactEffect {
             let Event::ParamChange { id, .. } = step.event else {
                 continue;
             };
-            if self.pending.len() < self.pending.capacity()
+            if self.pending.len() + self.ramps.0.len() < self.pending.capacity()
                 && !self
                     .pending
                     .iter()
@@ -794,6 +1006,8 @@ impl Effect for PactEffect {
 /// playback while staying bit-identical to Batch.
 pub struct PactInstrument {
     inst: PactInstance,
+    ramps: Ramps,
+    overrides: Overrides,
     events: Vec<TimelineEvent>,
     cursor: usize,
     superseded: Vec<usize>,
@@ -817,16 +1031,38 @@ impl PactInstrument {
     pub fn open(
         bundle: &PluginBundle,
         sample_rate: u32,
+        events: Vec<TimelineEvent>,
+        state: Option<&Value>,
+        params: Option<&Value>,
+        host: HostInfo,
+    ) -> Result<Self> {
+        Self::open_automated(
+            bundle,
+            sample_rate,
+            events,
+            state,
+            params,
+            host,
+            &Value::Null,
+        )
+    }
+
+    pub fn open_automated(
+        bundle: &PluginBundle,
+        sample_rate: u32,
         mut events: Vec<TimelineEvent>,
         state: Option<&Value>,
         params: Option<&Value>,
         host: HostInfo,
+        automation: &Value,
     ) -> Result<Self> {
         ensure!(
             bundle.manifest.category == PluginCategory::Instrument,
             "PACT bundle {:?} is not an instrument",
             bundle.manifest.name
         );
+        let ramps = Ramps::read(&bundle.manifest, automation)?;
+        events.extend(step_events(&bundle.manifest, automation)?);
         sort_timeline_events(&mut events);
         let mut last = BTreeMap::new();
         let mut superseded = vec![events.len(); events.len()];
@@ -848,6 +1084,8 @@ impl PactInstrument {
         let (control_names, control_ids) = param_table(inst.manifest());
         Ok(Self {
             inst,
+            ramps,
+            overrides: Overrides(Vec::with_capacity(control_ids.len())),
             events,
             cursor: 0,
             superseded,
@@ -873,6 +1111,19 @@ impl PactInstrument {
             .host
             .time
             .run(position, remaining.min(INSTRUMENT_CHUNK));
+        let len = if self.ringing {
+            len
+        } else {
+            self.ramps.block_len(
+                position,
+                len,
+                self.frame_events.len(),
+                &self.events[self.cursor..],
+            )
+        };
+        if len == 0 {
+            return false;
+        }
         let chunk_end = position.saturating_add(len as u64);
         if !self.ringing {
             while let Some(te) = self.events.get(self.cursor) {
@@ -914,8 +1165,10 @@ impl PactInstrument {
                 }
                 self.cursor += 1;
             }
+            self.ramps.merge(position, len, &mut self.frame_events);
         }
 
+        self.overrides.apply(&mut self.frame_events);
         let transport =
             self.host
                 .time
@@ -951,6 +1204,12 @@ impl Controls for PactInstrument {
     fn set(&mut self, index: usize, value: f32, _ramp: u32) {
         if let Some(&id) = self.control_ids.get(index) {
             let _ = self.inst.set_param(id, f64::from(value));
+        }
+    }
+
+    fn override_value(&mut self, index: usize, value: Option<f64>) {
+        if let Some(&id) = self.control_ids.get(index) {
+            self.overrides.set(&mut self.inst, id, value);
         }
     }
 }
@@ -1105,6 +1364,57 @@ impl Effect for PactInstrument {
 }
 
 #[test]
+fn dense_ramps_leave_room_for_midi_without_growing_the_event_buffer() -> Result<()> {
+    let channels = MAX_EVENTS_PER_BLOCK / 64;
+    let ramps = Ramps(
+        (0..channels)
+            .map(|id| Ramp {
+                id: id as u32,
+                points: vec![(0, 0.), (64, 1.)],
+                bends: BTreeMap::new(),
+            })
+            .collect(),
+    );
+    let events = parse_midi_events(&json!([
+        {"frame":1,"midi":[128,60,0]},
+        {"frame":1,"midi":[144,60,80]}
+    ]))?;
+    let len = ramps.block_len(0, 128, 0, &events);
+    assert_eq!(len, 63);
+    let mut block = Vec::with_capacity(MAX_EVENTS_PER_BLOCK);
+    let capacity = block.capacity();
+    block.extend(events.iter().map(|te| with_event_frame(te.event, 1)));
+    ramps.merge(0, len, &mut block);
+    assert_eq!(block.capacity(), capacity);
+    assert_eq!(block.len(), channels * len + 2);
+    assert!(matches!(block[channels], Event::NoteOff { frame: 1, .. }));
+    assert!(matches!(
+        block[channels + 1],
+        Event::ParamChange { frame: 1, id: 0, value } if value == 1. / 64.
+    ));
+    assert!(matches!(
+        block[channels * 2 + 1],
+        Event::NoteOn { frame: 1, .. }
+    ));
+    Ok(())
+}
+
+#[test]
+fn pact_automation_rejects_a_step_and_ramp_for_the_same_control() {
+    let bundle = lang::compile(
+        r#"plugin "Alias" {id:"test.alias.synth",kind:instrument,voices:4}
+param gain: pct = 0.5 (0.0..1.0)
+voice {fn render(note:Note)->(f32,f32){(gain,gain)}}"#,
+    )
+    .unwrap()
+    .bundle;
+    let mut lanes = json!({"gain":{"mode":"linear","points":[[0,0.0],[120,1.0]]}});
+    assert!(validate_ramps(&bundle.manifest, &lanes).is_ok());
+    lanes[bundle.manifest.params[0].id.to_string()] = json!({"mode":"step","points":[[0,1.0]]});
+    assert!(validate_ramps(&bundle.manifest, &lanes).is_err());
+}
+
+#[test]
 fn relocation_restores_prior_controls_before_held_notes() -> Result<()> {
     let bundle = lang::compile(
         r#"plugin "Seek" {id:"test.seek.synth",kind:instrument,voices:4}
@@ -1154,6 +1464,12 @@ voice {fn render(note:Note)->(f32,f32){(gain,gain)}}"#,
     }
     let expected = continuous.inst.get_param(id)?;
     assert_eq!(expected, 0.75);
+    continuous.override_value(0, Some(2.0));
+    continuous.tick(10, [0.; 2]);
+    continuous.tick(11, [0.; 2]);
+    assert_eq!(continuous.inst.get_param(id)?, 1.);
+    continuous.override_value(0, None);
+    assert_eq!(continuous.inst.get_param(id)?, 0.25);
     let mut seek = open()?;
     seek.relocate(9);
     seek.tick(9, [0.; 2]);
