@@ -4,32 +4,44 @@ use std::borrow::Cow;
 const TURNS: usize = 24;
 const CHARS: usize = 4000;
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) enum Turn {
     Musician(Sent),
     Agent(Reply),
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Sent {
     text: String,
+    #[serde(skip)]
     notes: Vec<AudioNote>,
     seconds: Vec<f64>,
     context: String,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Reply {
     harness: String,
+    #[serde(skip)]
     sent: Value,
     text: String,
+    #[serde(skip)]
     log: String,
+    #[serde(skip)]
     step: String,
+    #[serde(skip)]
+    approval: Option<Approval>,
     listening: Option<String>,
     outcome: Option<Outcome>,
+    #[serde(skip)]
     started: bool,
     stopped: bool,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 enum Outcome {
     Answered,
+    Interrupted,
     Exited(String),
     Failed(String),
 }
@@ -46,6 +58,7 @@ impl Reply {
     fn summary(&self) -> Option<String> {
         match self.outcome.as_ref()? {
             Outcome::Answered => None,
+            Outcome::Interrupted => Some("Interrupted before finishing.".into()),
             _ if self.stopped => Some("Stopped before finishing.".into()),
             Outcome::Exited(status) => Some(status.clone()),
             Outcome::Failed(error) => Some(error.clone()),
@@ -59,19 +72,36 @@ impl Reply {
     fn details(&self) -> Vec<(&'static str, Cow<'_, str>)> {
         let sent = &self.sent;
         let listening = &sent["listening"];
-        let settings: Vec<String> = [
-            listening.get("environment"),
-            listening.get("mcp_config"),
-            listening.get("settings"),
-        ]
-        .into_iter()
-        .flatten()
-        .filter(|v| !v.is_null())
-        .map(ToString::to_string)
-        .collect();
+        let mut keys = vec!["environment"];
+        if let Some(files) = sent["configuration_files"].as_array() {
+            keys.extend(
+                files
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|&key| key != "environment"),
+            );
+        } else {
+            keys.extend(["mcp_config", "settings"]);
+        }
+        let settings: Vec<String> = keys
+            .into_iter()
+            .filter_map(|key| listening.get(key))
+            .filter(|v| !v.is_null())
+            .map(ToString::to_string)
+            .collect();
         let settings = (!settings.is_empty()).then(|| settings.join("\n").into());
         let log = Some(Cow::from(self.log.as_str())).filter(|l| !l.is_empty());
         [
+            (
+                "Agent configuration",
+                sent["isolation"].as_str().map(Cow::from),
+            ),
+            (
+                "Access",
+                serde_json::from_value::<PermissionMode>(sent["permission_mode"].clone())
+                    .ok()
+                    .map(|mode| Cow::Borrowed(mode.label())),
+            ),
             (
                 "Program and arguments",
                 sent.get("argv").map(|a| a.to_string().into()),
@@ -91,6 +121,29 @@ impl Reply {
 }
 
 impl Session {
+    pub(super) fn restore_turns(&mut self, mut turns: Vec<Turn>) -> anyhow::Result<()> {
+        for pair in turns.chunks_mut(2) {
+            let [Turn::Musician(sent), Turn::Agent(reply)] = pair else {
+                anyhow::bail!("Expected a message and reply in the saved conversation");
+            };
+            anyhow::ensure!(
+                !sent.text.trim().is_empty() || !sent.seconds.is_empty(),
+                "Empty message in the saved conversation"
+            );
+            anyhow::ensure!(
+                sent.seconds.len() <= philoop::note::MOST
+                    && sent
+                        .seconds
+                        .iter()
+                        .all(|s| (0.0..=philoop::note::SECONDS as f64).contains(s)),
+                "Invalid audio note lengths in the saved conversation"
+            );
+            reply.outcome.get_or_insert(Outcome::Interrupted);
+        }
+        self.turns = turns;
+        Ok(())
+    }
+
     pub(crate) fn title(&self) -> String {
         let custom = self.name.trim();
         if !custom.is_empty() {
@@ -110,7 +163,7 @@ impl Session {
                 .to_owned(),
             None => match &self.provider {
                 Some(p) => format!("{} · {}", p.name, p.model_name),
-                None => "Offline session".into(),
+                None => "Untitled session".into(),
             },
         }
     }
@@ -149,7 +202,7 @@ impl Session {
         (!earlier.is_empty()).then(|| json!(earlier))
     }
 
-    fn post(&mut self, review: &Value) {
+    pub(crate) fn post(&mut self, review: &Value) {
         let sent: Value =
             serde_json::from_str(review["stdin"].as_str().unwrap_or_default()).unwrap_or_default();
         let text = sent["request"].as_str().unwrap_or_default().to_owned();
@@ -185,6 +238,7 @@ impl Session {
             text: String::new(),
             log: String::new(),
             step: String::new(),
+            approval: None,
             listening: None,
             outcome: None,
             started: false,
@@ -192,15 +246,20 @@ impl Session {
         }));
     }
 
-    fn current(&mut self) -> Option<&mut Reply> {
-        self.turns.iter_mut().find_map(|turn| match turn {
-            Turn::Agent(r) if r.outcome.is_none() => Some(r),
-            _ => None,
-        })
+    pub(crate) fn running(&self) -> bool {
+        matches!(self.turns.last(), Some(Turn::Agent(r)) if r.outcome.is_none())
     }
 
-    fn finished(&mut self, end: Finished) {
+    fn current(&mut self) -> Option<&mut Reply> {
+        match self.turns.last_mut() {
+            Some(Turn::Agent(r)) if r.outcome.is_none() => Some(r),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn finished(&mut self, end: Finished) {
         let Some(r) = self.current() else { return };
+        r.approval = None;
         r.text = end.reply.unwrap_or_default().trim().to_owned();
         r.log = end.log.unwrap_or_default().trim().to_owned();
         if end.listening.is_some() {
@@ -222,34 +281,21 @@ impl Session {
             }
         }
     }
-}
-
-impl Agent {
-    pub(super) fn conversation(&self) -> Option<Value> {
-        self.shown().and_then(Session::conversation)
-    }
-
-    pub fn post(&mut self, review: &Value) {
-        if let Some(s) = self.sender() {
-            s.post(review);
-        }
-        self.running = true;
-    }
 
     pub fn started(&mut self) {
-        if let Some(r) = self.sender().and_then(Session::current) {
+        if let Some(r) = self.current() {
             r.started = true;
         }
     }
 
     pub fn progress(&mut self, listening: String) {
-        if let Some(r) = self.sender().and_then(Session::current) {
+        if let Some(r) = self.current() {
             r.listening = Some(listening);
         }
     }
 
     pub fn streamed(&mut self, reply: Option<String>, log: Option<String>, step: Option<String>) {
-        let Some(r) = self.sender().and_then(Session::current) else {
+        let Some(r) = self.current() else {
             return;
         };
         if let Some(reply) = reply {
@@ -264,19 +310,36 @@ impl Agent {
     }
 
     pub fn stopping(&mut self) {
-        if let Some(r) = self.sender().and_then(Session::current) {
+        if let Some(r) = self.current() {
             r.stopped = true;
+            r.approval = None;
         }
     }
 
-    pub fn finished(&mut self, end: Finished) {
-        self.running = false;
-        if let Some(s) = self.sender() {
-            s.finished(end);
+    pub(crate) fn approval(&self) -> Option<&Approval> {
+        match self.turns.last()? {
+            Turn::Agent(r) => r.approval.as_ref(),
+            Turn::Musician(_) => None,
         }
-        if !self.sending {
-            self.busy = None;
+    }
+
+    pub(super) fn request_approval(&mut self, approval: Approval) {
+        if let Some(r) = self.current().filter(|r| !r.stopped) {
+            r.approval = Some(approval);
         }
+    }
+
+    pub(super) fn answer_approval(&mut self, allow: bool) -> Option<Value> {
+        let approval = self.current()?.approval.take()?;
+        Some(
+            json!({"op":"answer_harness","session":self.id,"approval_id":approval.id,"allow":allow}),
+        )
+    }
+}
+
+impl Agent {
+    pub(super) fn conversation(&self) -> Option<Value> {
+        self.shown().and_then(Session::conversation)
     }
 }
 
@@ -374,55 +437,44 @@ impl Studio {
                         }
                         ui.label(RichText::new(&r.harness).size(12.).color(QUIET));
                     });
-                    Frame::NONE
-                        .fill(BG)
-                        .stroke(Stroke::new(1_f32, LINE))
-                        .corner_radius(12)
-                        .inner_margin(Margin::symmetric(12, 8))
-                        .show(ui, |ui| {
-                            ui.set_max_width(w * 0.9);
-                            if !r.text.is_empty() {
-                                markdown::show(ui, &r.text, ("reply", i));
-                            } else if r.outcome.is_some() && r.summary().is_none() {
-                                ui.label(
-                                    RichText::new("The harness finished without a reply.")
-                                        .color(QUIET),
-                                );
-                            }
-                            if r.outcome.is_none() {
-                                ui.horizontal(|ui| {
-                                    ui.spinner();
-                                    ui.label(match (r.stopped, r.step.as_str()) {
-                                        (true, _) => "Stopping…".into(),
-                                        (false, "") => "Working…".into(),
-                                        (false, step) => format!("{step}…"),
-                                    });
-                                });
-                            }
-                            if let Some(listening) = &r.listening {
-                                ui.label(RichText::new(listening).size(12.).color(QUIET));
-                            }
-                            if let Some(summary) = r.summary() {
-                                ui.label(RichText::new(summary).size(12.).color(ACCENT));
-                            }
-                            if r.has_details() {
-                                CollapsingHeader::new(
-                                    RichText::new("Details").size(12.).color(QUIET),
-                                )
-                                .id_salt(("reply-log", i))
-                                .show(ui, |ui| {
-                                    ScrollArea::vertical()
-                                        .id_salt(("reply-log-scroll", i))
-                                        .max_height(240.)
-                                        .show(ui, |ui| {
-                                            for (title, text) in r.details() {
-                                                ui.label(RichText::new(title).size(12.).strong());
-                                                ui.label(RichText::new(text).monospace().size(11.));
-                                            }
-                                        });
-                                });
-                            }
+                    if !r.text.is_empty() {
+                        markdown::show(ui, &r.text, ("reply", i));
+                    } else if r.outcome.is_some() && r.summary().is_none() {
+                        ui.label(
+                            RichText::new("The harness finished without a reply.").color(QUIET),
+                        );
+                    }
+                    if r.outcome.is_none() && r.approval.is_none() {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(match (r.stopped, r.step.as_str()) {
+                                (true, _) => "Stopping…".into(),
+                                (false, "") => "Working…".into(),
+                                (false, step) => format!("{step}…"),
+                            });
                         });
+                    }
+                    if let Some(listening) = &r.listening {
+                        ui.label(RichText::new(listening).size(12.).color(QUIET));
+                    }
+                    if let Some(summary) = r.summary() {
+                        ui.label(RichText::new(summary).size(12.).color(ACCENT));
+                    }
+                    if r.has_details() {
+                        CollapsingHeader::new(RichText::new("Details").size(12.).color(QUIET))
+                            .id_salt(("reply-log", i))
+                            .show(ui, |ui| {
+                                ScrollArea::vertical()
+                                    .id_salt(("reply-log-scroll", i))
+                                    .max_height(240.)
+                                    .show(ui, |ui| {
+                                        for (title, text) in r.details() {
+                                            ui.label(RichText::new(title).size(12.).strong());
+                                            ui.label(RichText::new(text).monospace().size(11.));
+                                        }
+                                    });
+                            });
+                    }
                 }
             }
             ui.add_space(10.);
@@ -470,6 +522,177 @@ mod tests {
     }
 
     #[test]
+    fn details_show_the_harness_files_in_order_and_keep_older_reviews_readable() {
+        let mut request = review("Ease the bass", &[]);
+        request["listening"] = json!({
+            "environment":{"env":1}, "mcp_config":{"mcp":2}, "settings":{"settings":3},
+            "extra":{"extra":4}, "unused":{"unused":5}
+        });
+        let displayed = |request: &Value| {
+            let mut agent = Session::new(1, String::new(), None);
+            agent.post(request);
+            agent
+                .current()
+                .unwrap()
+                .details()
+                .into_iter()
+                .find(|(title, _)| *title == "Temporary listening configuration")
+                .unwrap()
+                .1
+                .into_owned()
+        };
+        assert_eq!(
+            displayed(&request),
+            "{\"env\":1}\n{\"mcp\":2}\n{\"settings\":3}"
+        );
+        request["configuration_files"] = json!(["environment", "extra", "mcp_config"]);
+        assert_eq!(
+            displayed(&request),
+            "{\"env\":1}\n{\"extra\":4}\n{\"mcp\":2}"
+        );
+        request["configuration_files"] = json!([]);
+        assert_eq!(displayed(&request), "{\"env\":1}");
+    }
+
+    #[test]
+    fn details_keep_the_reviewed_configuration_out_of_the_conversation() {
+        let mut agent = Session::new(1, String::new(), None);
+        let mut request = review("Ease the bass", &[]);
+        request["isolation"] = json!("Isolated");
+        request["permission_mode"] = json!("auto");
+        agent.post(&request);
+        request["permission_mode"] = json!("ask");
+        let reply = agent.current().unwrap();
+        assert!(reply.has_details());
+        assert!(reply
+            .details()
+            .contains(&("Access", Cow::Borrowed("Approve for me"))));
+        assert!(reply
+            .details()
+            .contains(&("Agent configuration", Cow::Borrowed("Isolated"))));
+        assert_eq!(
+            agent.conversation(),
+            Some(json!([{"from":"musician","text":"Ease the bass"}]))
+        );
+    }
+
+    #[test]
+    fn approvals_apply_once_to_the_current_turn_and_are_never_saved_or_replayed() {
+        let mut s = Session::new(17, String::new(), None);
+        let prompt = || Approval {
+            id: "nonce".into(),
+            title: "Run command".into(),
+            details: "exact arguments".into(),
+        };
+        s.post(&review("Check the lead", &[]));
+        s.started();
+        for allow in [true, false] {
+            s.request_approval(prompt());
+            s.streamed(Some("Listening".into()), None, None);
+            assert_eq!(s.approval().unwrap().details, "exact arguments");
+            assert!(!serde_json::to_string(&s.turns)
+                .unwrap()
+                .contains("exact arguments"));
+            assert!(!s
+                .conversation()
+                .unwrap()
+                .to_string()
+                .contains("exact arguments"));
+            assert_eq!(
+                s.answer_approval(allow).unwrap(),
+                json!({"op":"answer_harness","session":17,"approval_id":"nonce","allow":allow})
+            );
+            assert!(s.answer_approval(allow).is_none());
+        }
+        s.request_approval(prompt());
+        s.stopping();
+        s.request_approval(prompt());
+        assert!(s.answer_approval(true).is_none());
+        s.finished(Finished::default());
+        s.post(&review("Check the kick", &[]));
+        s.started();
+        s.request_approval(prompt());
+        s.finished(Finished::default());
+        assert!(s.approval().is_none());
+        assert!(s.answer_approval(true).is_none());
+    }
+
+    #[test]
+    fn local_history_keeps_full_turns_and_note_lengths_without_launch_details() {
+        let mut s = Session::new(1, String::new(), None);
+        let request = format!("Keep the kick. {}", "a".repeat(CHARS));
+        let answer = format!("Kept the kick. {}", "b".repeat(CHARS));
+        s.notes.push(recorded());
+        s.context = Some("Whole song".into());
+        let mut checked = review(&request, &[0.01]);
+        checked["listening"]["settings"] = json!({"secret":"private-config"});
+        s.post(&checked);
+        s.started();
+        s.finished(Finished {
+            reply: Some(answer.clone()),
+            log: Some("private-log".into()),
+            listening: Some("Heard one note.".into()),
+            success: Some(true),
+            ..Default::default()
+        });
+        let saved = serde_json::to_string(&s.turns).unwrap();
+        assert!(!saved.contains("private-") && !saved.contains("stdin"));
+        let mut restored = Session::new(2, String::new(), None);
+        restored
+            .restore_turns(serde_json::from_str(&saved).unwrap())
+            .unwrap();
+        let [Turn::Musician(sent), Turn::Agent(reply)] = restored.turns.as_slice() else {
+            panic!("expected a message and reply");
+        };
+        assert_eq!(sent.text, request);
+        assert_eq!(sent.context, "Whole song");
+        assert!(sent.notes.is_empty());
+        assert_eq!(sent.seconds, [0.01]);
+        assert_eq!(reply.harness, "Codex   ·   GPT-6.3 Astra");
+        assert_eq!(reply.text, answer);
+        assert_eq!(reply.listening.as_deref(), Some("Heard one note."));
+        assert!(!reply.has_details());
+        assert_eq!(restored.conversation(), s.conversation());
+    }
+
+    #[test]
+    fn restoring_a_partial_reply_keeps_its_text_and_ends_the_run() {
+        let mut s = Session::new(1, String::new(), None);
+        s.post(&review("Widen the chorus", &[]));
+        s.started();
+        s.streamed(
+            Some("I heard the doubles.".into()),
+            None,
+            Some("Editing".into()),
+        );
+        let saved = serde_json::to_vec(&s.turns).unwrap();
+        let mut restored = Session::new(2, String::new(), None);
+        restored
+            .restore_turns(serde_json::from_slice(&saved).unwrap())
+            .unwrap();
+        assert!(!restored.busy());
+        let earlier = restored.conversation().unwrap();
+        assert_eq!(earlier[1]["text"], "I heard the doubles.");
+        assert_eq!(earlier[1]["status"], "Interrupted before finishing.");
+    }
+
+    #[test]
+    fn malformed_turns_cannot_replace_a_conversation() {
+        let mut s = Session::new(1, String::new(), None);
+        s.post(&review("Keep the bass", &[]));
+        s.finished(Finished::default());
+        let earlier = s.conversation();
+        let mut bad = Session::new(2, String::new(), None);
+        bad.post(&review("Try this", &[-1.]));
+        assert!(s.restore_turns(bad.turns).is_err());
+        let mut broken = Session::new(3, String::new(), None);
+        broken.post(&review("Try this", &[]));
+        broken.turns.pop();
+        assert!(s.restore_turns(broken.turns).is_err());
+        assert_eq!(s.conversation(), earlier);
+    }
+
+    #[test]
     fn sending_clears_the_composer_and_the_next_message_carries_the_conversation() {
         let mut agent = Agent::new();
         agent.new_session();
@@ -478,23 +701,29 @@ mod tests {
         s.notes = vec![recorded(), recorded()];
         let sent = files(&s.notes);
         s.context = Some("Whole song".into());
-        agent.post(&review("Make the bass rounder", &[0.01, 0.01]));
+        agent
+            .shown_mut()
+            .unwrap()
+            .post(&review("Make the bass rounder", &[0.01, 0.01]));
         let s = agent.shown().unwrap();
-        assert!(s.request.is_empty() && s.notes.is_empty() && agent.running);
+        assert!(s.request.is_empty() && s.notes.is_empty() && agent.busy());
         assert!(matches!(&s.turns[0], Turn::Musician(s)
             if files(&s.notes) == sent && s.context == "Whole song"));
         let first =
             json!({"from":"musician","text":"Make the bass rounder","audio_notes":[0.01,0.01]});
         assert_eq!(agent.conversation(), Some(json!([first])));
-        agent.started();
-        agent.progress("Returned 1 excerpts.".into());
-        agent.finished(Finished {
+        agent.shown_mut().unwrap().started();
+        agent
+            .shown_mut()
+            .unwrap()
+            .progress("Returned 1 excerpts.".into());
+        agent.shown_mut().unwrap().finished(Finished {
             reply: Some("I lowered the cutoff.\n".into()),
             log: Some("listen\n".into()),
             success: Some(true),
             ..Default::default()
         });
-        assert!(!agent.running);
+        assert!(!agent.busy());
         assert_eq!(
             agent.conversation(),
             Some(json!([first, {"from":"agent","text":"I lowered the cutoff."}]))
@@ -503,12 +732,15 @@ mod tests {
         s.request = "And brighter, please".into();
         s.notes = vec![recorded(), recorded()];
         let later = s.notes[1].file.clone();
-        agent.post(&review("And brighter", &[0.01]));
+        agent
+            .shown_mut()
+            .unwrap()
+            .post(&review("And brighter", &[0.01]));
         let s = agent.shown().unwrap();
         assert_eq!(s.request, "And brighter, please");
         assert_eq!(files(&s.notes), [later]);
         assert_eq!(s.turns.len(), 4);
-        agent.finished(Finished {
+        agent.shown_mut().unwrap().finished(Finished {
             reply: Some("Done".into()),
             success: Some(true),
             ..Default::default()
@@ -519,18 +751,27 @@ mod tests {
         assert_eq!(agent.sessions().len(), 2);
         assert_eq!(agent.sessions()[0].id, first_session);
         assert_eq!(agent.sessions()[0].title(), "Make the bass rounder");
-        assert_eq!(agent.shown().unwrap().title(), "Offline session");
+        assert_eq!(agent.shown().unwrap().title(), "Untitled session");
     }
 
     #[test]
     fn a_reply_grows_while_the_harness_runs_and_joins_the_conversation_when_done() {
         let mut agent = Agent::new();
         agent.new_session();
-        agent.post(&review("Widen the chorus", &[]));
-        agent.started();
+        agent
+            .shown_mut()
+            .unwrap()
+            .post(&review("Widen the chorus", &[]));
+        agent.shown_mut().unwrap().started();
         let step = Some("Listening to the song".to_owned());
-        agent.streamed(Some("I'll listen first.\n".into()), None, step);
-        agent.streamed(None, Some("listen: success\n".into()), None);
+        agent
+            .shown_mut()
+            .unwrap()
+            .streamed(Some("I'll listen first.\n".into()), None, step);
+        agent
+            .shown_mut()
+            .unwrap()
+            .streamed(None, Some("listen: success\n".into()), None);
         let Some(Turn::Agent(r)) = agent.shown().unwrap().turns.last() else {
             panic!("expected a reply")
         };
@@ -543,7 +784,7 @@ mod tests {
             ]
         );
         assert_eq!(agent.conversation().unwrap().as_array().unwrap().len(), 1);
-        agent.finished(Finished {
+        agent.shown_mut().unwrap().finished(Finished {
             reply: Some("I'll listen first.\n\nIt is wider.".into()),
             success: Some(true),
             ..Default::default()
@@ -562,17 +803,20 @@ mod tests {
         s.request = "Try this".into();
         s.notes = vec![recorded(), recorded()];
         let sent = files(&s.notes);
-        agent.post(&review("Try this", &[0.01, 0.01]));
+        agent
+            .shown_mut()
+            .unwrap()
+            .post(&review("Try this", &[0.01, 0.01]));
         agent.shown_mut().unwrap().notes.push(recorded());
         let newer = agent.shown().unwrap().notes[0].file.clone();
-        agent.finished(Finished {
+        agent.shown_mut().unwrap().finished(Finished {
             error: Some("Review the changed request".into()),
             ..Default::default()
         });
         let s = agent.shown().unwrap();
         assert_eq!(s.request, "Try this");
         assert_eq!(files(&s.notes), [sent[0].clone(), sent[1].clone(), newer]);
-        assert!(s.turns.is_empty() && !agent.running);
+        assert!(s.turns.is_empty() && !agent.busy());
     }
 
     #[test]
@@ -581,23 +825,27 @@ mod tests {
         assert!(agent.sessions().is_empty() && agent.shown().is_none());
         let drums = agent.new_session();
         agent.write("Rework the drums");
-        agent.sending = true;
-        agent.busy = Some(drums);
-        agent.sending = false;
-        agent.post(&review("Rework the drums", &[]));
+        agent.shown_mut().unwrap().sending = true;
+        assert!(!agent.delete_session(drums));
+        agent.shown_mut().unwrap().sending = false;
+        agent
+            .shown_mut()
+            .unwrap()
+            .post(&review("Rework the drums", &[]));
         let bass = agent.create_session("Bass mix".into(), None);
         assert_eq!(agent.shown().unwrap().title(), "Bass mix");
         agent.write("Round the bass");
-        assert_eq!(agent.busy(), Some(drums));
+        assert!(agent.busy());
         assert!(!agent.delete_session(drums));
-        agent.started();
-        agent.streamed(Some("Listening first.".into()), None, None);
-        agent.finished(Finished {
+        let hidden = agent.session_mut(drums).unwrap();
+        hidden.started();
+        hidden.streamed(Some("Listening first.".into()), None, None);
+        hidden.finished(Finished {
             reply: Some("The kick is tighter.".into()),
             success: Some(true),
             ..Default::default()
         });
-        assert_eq!(agent.busy(), None);
+        assert!(!agent.busy());
         assert_eq!(agent.draft(), ("Round the bass", 0));
         assert_eq!(agent.shown().unwrap().id, bass);
         let drums_session = &agent.sessions()[0];
@@ -618,13 +866,60 @@ mod tests {
     }
 
     #[test]
+    fn stopping_one_of_two_runs_keeps_the_other_session_active() {
+        let mut agent = Agent::new();
+        let drums = agent.new_session();
+        let first = agent.shown_mut().unwrap();
+        first.post(&review("Rework the drums", &[]));
+        first.started();
+        let bass = agent.new_session();
+        let second = agent.shown_mut().unwrap();
+        second.post(&review("Round the bass", &[]));
+        second.started();
+        second.stopping();
+        agent
+            .session_mut(drums)
+            .unwrap()
+            .streamed(Some("Checking the kick".into()), None, None);
+        assert!(!agent.delete_session(drums));
+        assert!(!agent.delete_session(bass));
+        agent.session_mut(bass).unwrap().finished(Finished {
+            success: Some(false),
+            ..Default::default()
+        });
+        assert_eq!(
+            agent.conversation().unwrap()[1]["status"],
+            "Stopped before finishing."
+        );
+        assert!(agent.busy());
+        assert!(agent.delete_session(bass));
+        let first = agent.session_mut(drums).unwrap();
+        assert!(
+            matches!(first.turns.last(), Some(Turn::Agent(r)) if r.text == "Checking the kick" && !r.stopped)
+        );
+        first.finished(Finished {
+            success: Some(true),
+            reply: Some("Kick sounds tighter.".into()),
+            ..Default::default()
+        });
+        assert_eq!(
+            agent.conversation().unwrap()[1]["text"],
+            "Kick sounds tighter."
+        );
+        assert!(!agent.busy());
+    }
+
+    #[test]
     fn a_stopped_run_stays_with_its_reason_and_long_replies_keep_their_ending() {
         let mut agent = Agent::new();
         agent.new_session();
-        agent.post(&review("Rework the drums", &[]));
-        agent.started();
-        agent.stopping();
-        agent.finished(Finished {
+        agent
+            .shown_mut()
+            .unwrap()
+            .post(&review("Rework the drums", &[]));
+        agent.shown_mut().unwrap().started();
+        agent.shown_mut().unwrap().stopping();
+        agent.shown_mut().unwrap().finished(Finished {
             reply: Some(format!("{}the end", "x".repeat(CHARS))),
             success: Some(false),
             status: Some("Harness exited with exit code: 1".into()),

@@ -43,6 +43,8 @@ pub(super) struct Link {
     render_ns: std::sync::OnceLock<Box<[AtomicU64]>>,
     #[cfg(test)]
     settled: [AtomicU64; 2],
+    #[cfg(test)]
+    pause_refill: AtomicBool,
     #[cfg(unix)]
     owner: bool,
     #[cfg(windows)]
@@ -150,6 +152,8 @@ impl Link {
                 render_ns: Default::default(),
                 #[cfg(test)]
                 settled: Default::default(),
+                #[cfg(test)]
+                pause_refill: AtomicBool::new(false),
                 handle: scopeguard::ScopeGuard::into_inner(_close),
             })
         }
@@ -218,6 +222,8 @@ impl Link {
                 render_ns: Default::default(),
                 #[cfg(test)]
                 settled: Default::default(),
+                #[cfg(test)]
+                pause_refill: AtomicBool::new(false),
             })
         }
     }
@@ -592,6 +598,11 @@ fn start_with(
                 let head = cut.or(skipped).map_or(read, |at: u64| at.max(read));
                 let ahead = write.saturating_sub(head);
                 let target = lease.target(size as usize, block, e.state.playing) as u64;
+                #[cfg(test)]
+                if lease.pause_refill.load(SeqCst) {
+                    thread::sleep(Duration::from_micros(250));
+                    continue;
+                }
                 if tail < block && available > 0 {
                     let end = (tail + available).min(block);
                     enqueue(d, e.state.epoch, &buf[tail..end]);

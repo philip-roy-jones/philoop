@@ -1058,7 +1058,7 @@ fn mixer_and_graph_remain_interactive_across_receipts() {
     assert_eq!(effects(&d, "keys"), chain);
     assert_eq!(score(&d)["tracks"]["backing"]["gain"], gain);
     assert_eq!(score(&d)["tracks"]["keys"]["pan"], pan);
-    compare(&d.pull(12000), &d.reference()[..12000]);
+    compare(&d.pull(12000), &d.prefix(12000));
     d.space();
     for count in [2, 1, 0, 1] {
         d.key(Key::Z, Modifiers::COMMAND);
@@ -1114,6 +1114,19 @@ fn gain_stage_matches_the_track_width() {
     }
 }
 
+fn queue_bypass_pairs(d: &mut Desktop, track: &str, light: &str) {
+    let chain = effects(d, track);
+    pages::queue_edits(d, 4, |d| {
+        for _ in 0..2 {
+            click(d, light);
+            assert_ne!(effects(d, track), chain);
+            click(d, light);
+            assert_eq!(effects(d, track), chain);
+            assert!(d.app.pages.saves.active() && d.app.bridge.unsettled());
+        }
+    });
+}
+
 #[test]
 fn patch_moves_and_automation_keep_the_running_mix() {
     let mut d = open();
@@ -1121,7 +1134,7 @@ fn patch_moves_and_automation_keep_the_running_mix() {
     d.space();
     d.wait(|s| s.playing());
     let epoch = d.status()["epoch"].clone();
-    let first = d.reference();
+    let first = d.prefix(12288);
     compare(&d.pull(256), &first[..256]);
     let previous = token(&d);
     slot_menu(&mut d, 2, "gain");
@@ -1130,17 +1143,7 @@ fn patch_moves_and_automation_keep_the_running_mix() {
     compare(&d.pull(1024), &first[256..1280]);
     let chain = effects(&d, "keys");
     assert_eq!(chain[0], "colour");
-    let prior = token(&d);
-    let db = lock_writer(&d);
-    for _ in 0..2 {
-        pause(&mut d);
-        click(&mut d, "mixer-slot-light-1");
-        pause(&mut d);
-        click(&mut d, "mixer-slot-light-1");
-        assert_eq!(effects(&d, "keys"), chain);
-    }
-    drop(db);
-    settle(&mut d, &prior);
+    queue_bypass_pairs(&mut d, "keys", "mixer-slot-light-1");
     assert_eq!(effects(&d, "keys"), chain);
     eprintln!("Rapid reroute state {}", d.status());
     assert_eq!(epoch, d.status()["epoch"]);
@@ -1148,7 +1151,7 @@ fn patch_moves_and_automation_keep_the_running_mix() {
     let t = token(&d);
     d.app.edit(json!({"op":"arrange","edits":[{"path":["effects","colour","graph","nodes","Brightness","events"],"value":[{"frame":4096,"value":240,"ramp":256}]}]}));
     settle(&mut d, &t);
-    let after = d.reference();
+    let after = d.prefix(20480);
     assert!(first[4096..12288] != after[4096..12288]);
     compare(&d.pull(12288 - 2304), &after[2304..12288]);
     let old = token(&d);
@@ -1558,15 +1561,7 @@ fn lab_automate() {
     settle(&mut d, &t);
     a.extend(d.pull(1024));
     lab_clock(&d, &e, 2048);
-    let lock = lock_writer(&d);
-    for _ in 0..2 {
-        pause(&mut d);
-        click(&mut d, "mixer-slot-light-2");
-        pause(&mut d);
-        click(&mut d, "mixer-slot-light-2");
-    }
-    drop(lock);
-    saved(&mut d);
+    queue_bypass_pairs(&mut d, "probe", "mixer-slot-light-2");
     eprintln!(
         "4 rapid edits epoch {} token {} rack {}",
         e,
@@ -1813,7 +1808,7 @@ fn track_eq_and_strip_dsp_controls_are_audible_and_resettable() {
 #[test]
 fn exclusive_solo_toggles_off_from_button_right_click_and_key() {
     let mut d = open();
-    let original = d.reference();
+    let original = d.prefix(8192);
 
     let t = token(&d);
     click(&mut d, "mixer-solo-snare");
@@ -1940,6 +1935,6 @@ fn space_plays_immediately_while_send_eq_and_fx_mix_rides_save() {
         d.space();
         drop(lock);
         saved(&mut d);
-        compare(&live, &d.reference()[..4800]);
+        compare(&live, &d.prefix(4800));
     }
 }

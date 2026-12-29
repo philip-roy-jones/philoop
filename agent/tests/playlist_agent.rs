@@ -2,8 +2,10 @@ mod fixture;
 
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
+    collections::BTreeMap,
     io::{BufRead, BufReader, Write},
     process::{Child, ChildStdout, Stdio},
 };
@@ -41,31 +43,45 @@ impl Caller {
         }
         Ok(client)
     }
-    fn post(&mut self, cmd: Value) -> Result<Value> {
+    fn exchange(&mut self, cmd: Value) -> Result<String> {
         let input = self.child.stdin.as_mut().unwrap();
         writeln!(input, "{cmd}")?;
         input.flush()?;
         let mut line = String::new();
         self.reader.read_line(&mut line)?;
-        Ok(serde_json::from_str(&line)?)
+        Ok(line)
+    }
+    fn post(&mut self, cmd: Value) -> Result<Value> {
+        Ok(serde_json::from_str(&self.exchange(cmd)?)?)
+    }
+    fn tool(&mut self, cmd: Value) -> Result<Value> {
+        let mut v = self.post(json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "philoop", "arguments": cmd}
+        }))?;
+        let r = v.get_mut("result").context("No tool result")?.take();
+        ensure!(r["isError"] != true, "{r}");
+        Ok(r)
+    }
+    fn response(&mut self, cmd: Value) -> Result<String> {
+        if !self.mcp {
+            return self.exchange(cmd);
+        }
+        let mut r = self.tool(cmd)?;
+        match r.pointer_mut("/content/0/text").map(Value::take) {
+            Some(Value::String(s)) => Ok(s),
+            _ => anyhow::bail!("No command response"),
+        }
     }
     fn call(&mut self, cmd: Value) -> Result<Value> {
+        if self.mcp && cmd["op"] == "listen" {
+            return self.tool(cmd);
+        }
+        let v: Value = serde_json::from_str(&self.response(cmd)?)?;
         if !self.mcp {
-            let v = self.post(cmd)?;
             ensure!(v.get("error").is_none(), "{}", v["error"]);
-            return Ok(v);
         }
-        let v=self.post(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"philoop","arguments":cmd}}))?;
-        let r = &v["result"];
-        ensure!(r["isError"] != true, "{r}");
-        if cmd["op"] == "listen" {
-            return Ok(r.clone());
-        }
-        Ok(serde_json::from_str(
-            r["content"][0]["text"]
-                .as_str()
-                .context("No command response")?,
-        )?)
+        Ok(v)
     }
 }
 
@@ -74,6 +90,35 @@ impl Drop for Caller {
         self.child.stdin.take();
         let _ = self.child.wait();
     }
+}
+
+fn preview_frames(reply: &str) -> Result<Vec<[f32; 2]>> {
+    #[derive(Deserialize)]
+    struct Preview {
+        target: String,
+        targets: BTreeMap<String, Vec<[f32; 2]>>,
+        #[serde(flatten)]
+        fields: BTreeMap<String, Value>,
+    }
+    let mut preview: Preview = serde_json::from_str(reply)?;
+    if let Some(error) = preview.fields.get("error") {
+        anyhow::bail!("{error}");
+    }
+    preview
+        .targets
+        .remove(&preview.target)
+        .context("Missing preview target")
+}
+
+#[test]
+fn preview_requires_the_selected_stereo_audio_and_no_error() -> Result<()> {
+    let mut p = json!({"target":"mix","targets":{"stem":[[0,0]],"mix":[[0.5,-0.25],[0,1]]}});
+    assert_eq!(preview_frames(&p.to_string())?, [[0.5, -0.25], [0., 1.]]);
+    p["error"] = json!("failed");
+    assert!(preview_frames(&p.to_string()).is_err());
+    assert!(preview_frames(r#"{"target":"mix","targets":{"stem":[]}}"#).is_err());
+    assert!(preview_frames(r#"{"target":"mix","targets":{"mix":[[0]]}}"#).is_err());
+    Ok(())
 }
 
 #[test]
@@ -186,7 +231,7 @@ fn describe_guides_a_listen_edit_and_checked_undo_without_a_manual() -> Result<(
                 assert_eq!(reply["audio"].as_array().unwrap().len(), 2400);
             }
         }
-        let draft = client.call(example("preview", &song["token"]))?;
+        let draft = client.response(example("preview", &song["token"]))?;
         let edit = client.call(example("edit", &song["token"]))?;
         let fresh = philoop_music::render(
             &path,
@@ -195,9 +240,7 @@ fn describe_guides_a_listen_edit_and_checked_undo_without_a_manual() -> Result<(
             2400,
             philoop_music::Registry::default(),
         )?;
-        let preview_frames: Vec<[f32; 2]> =
-            serde_json::from_value(draft["targets"][draft["target"].as_str().unwrap()].clone())?;
-        assert!(preview_frames == fresh);
+        assert!(preview_frames(&draft)? == fresh);
         assert!(client.call(window.clone()).is_err());
         let current = client.call(commands["inspect"]["example"].clone())?;
         assert_eq!(current["token"], edit["token"]);
@@ -1735,21 +1778,29 @@ impl Turns {
         Ok(next)
     }
     fn fresh(&mut self, path: &std::path::Path, v: &Value, stop: u64) -> Result<Vec<[f32; 2]>> {
-        let rendered = render(path, v, stop)?;
-        for client in &mut self.clients {
-            let p =
-                client.call(json!({"op":"preview","token":v["token"],"start":0,"stop":stop}))?;
-            let previewed: Vec<[f32; 2]> =
-                serde_json::from_value(p["targets"][p["target"].as_str().unwrap()].clone())?;
-            ensure!(previewed == rendered, "preview differs from a fresh render");
-        }
-        Ok(rendered)
+        std::thread::scope(|scope| {
+            let previews = self.clients.each_mut().map(|client| {
+                scope.spawn(move || {
+                    let p = client.response(
+                        json!({"op":"preview","token":v["token"],"start":0,"stop":stop}),
+                    )?;
+                    preview_frames(&p)
+                })
+            });
+            let rendered = render(path, v, stop)?;
+            for preview in previews {
+                let previewed = preview.join().unwrap()?;
+                ensure!(previewed == rendered, "preview differs from a fresh render");
+            }
+            Ok(rendered)
+        })
     }
 }
 
 #[test]
 fn every_track_and_clip_operation_works_through_cli_and_mcp() -> Result<()> {
-    const BAR: u64 = 96000;
+    const BAR: u64 = fixture::BAR_FRAMES;
+    const FAST_BAR: u64 = BAR / 4;
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("parity.phlp");
     let wav = dir.path().join("Rim.wav");
@@ -1757,7 +1808,7 @@ fn every_track_and_clip_operation_works_through_cli_and_mcp() -> Result<()> {
         &wav,
         philoop_agent::listen::wav(48000, &[[0.4, 0.2]; 2400], false)?,
     )?;
-    fixture::create(&path)?;
+    fixture::create_with_drums(&path, fixture::Patterns::Linked)?;
     let mut cli = Caller::start(false)?;
     let mcp = Caller::start(true)?;
     let created = cli.call(json!({"op":"open","path":path}))?;
@@ -1768,6 +1819,15 @@ fn every_track_and_clip_operation_works_through_cli_and_mcp() -> Result<()> {
     };
     t.clients[0].call(json!({"op":"open","path":path}))?;
     let original = t.fresh(&path, &created, 8 * BAR)?;
+    let unlinked = dir.path().join("unlinked.phlp");
+    fixture::create(&unlinked)?;
+    let reference = philoop_agent::snapshot(&unlinked, None)?;
+    for (song, patterns) in [(&created, 11), (&reference, 32)] {
+        let list = &song["score"]["playlist"];
+        assert_eq!(list["placements"].as_object().unwrap().len(), 32);
+        assert_eq!(list["patterns"].as_object().unwrap().len(), patterns);
+    }
+    assert!(render(&unlinked, &reference, 8 * BAR)? == original);
     let tracks = |v: &Value| v["score"]["tracks"].clone();
     let v = t.go(json!({"op":"solo","tracks":["keys"]}), &created)?;
     assert_eq!(tracks(&v)["keys"]["solo"], true);
@@ -1789,6 +1849,9 @@ fn every_track_and_clip_operation_works_through_cli_and_mcp() -> Result<()> {
     assert_eq!(v["score"]["tracks"], created["score"]["tracks"]);
     assert_eq!(v["score"]["playlist"], created["score"]["playlist"]);
     assert!(t.fresh(&path, &v, 8 * BAR)? == original);
+    let v = t.go(json!({"op":"tempo","bpm":4 * fixture::BPM}), &v)?;
+    assert_eq!(v["score"]["tempo"], json!([[0, 4 * fixture::BPM]]));
+    assert_eq!(v["frames"], 8 * FAST_BAR);
     let v = t.go(
         json!({"op":"group_tracks","tracks":["kick","snare","hat"],"name":"Drums"}),
         &v,
@@ -1811,7 +1874,7 @@ fn every_track_and_clip_operation_works_through_cli_and_mcp() -> Result<()> {
     assert_eq!(tracks(&v)["keys"]["pre_sends"], json!(["verb"]));
     let v = t.go(json!({"op":"track","track":"verb","output":"drums"}), &v)?;
     assert_eq!(tracks(&v)["verb"]["output"], "drums");
-    t.fresh(&path, &v, 2 * BAR)?;
+    t.fresh(&path, &v, 2 * FAST_BAR)?;
     let v = t.go(
         json!({"op":"send","track":"keys","to":"verb","remove":true}),
         &v,
@@ -1924,7 +1987,7 @@ fn every_track_and_clip_operation_works_through_cli_and_mcp() -> Result<()> {
         &v,
     )?;
     assert_eq!(v["id"], "keys.9");
-    assert_eq!(v["frames"], 9 * BAR);
+    assert_eq!(v["frames"], 9 * FAST_BAR);
     let v = t.go(
         json!({"op":"duplicate_clip","clip":"keys.9","linked":true}),
         &v,
@@ -1991,7 +2054,7 @@ fn every_track_and_clip_operation_works_through_cli_and_mcp() -> Result<()> {
     );
     let v = t.go(json!({"op":"delete_clip","clip":"keys.7"}), &v)?;
     assert!(v["score"]["playlist"]["patterns"].get("keys.7").is_none());
-    let v = t.go(json!({"op":"import","path":wav,"start":BAR}), &v)?;
+    let v = t.go(json!({"op":"import","path":wav,"start":FAST_BAR}), &v)?;
     assert_eq!(
         (v["id"].clone(), v["track"].clone()),
         (json!("rim"), json!("rim"))
@@ -2052,7 +2115,7 @@ fn every_track_and_clip_operation_works_through_cli_and_mcp() -> Result<()> {
     let v = t.go(json!({"op":"delete_track","track":"drums"}), &v)?;
     assert!(tracks(&v)["kick"].get("output").is_none());
     assert!(tracks(&v)["verb"].get("output").is_none());
-    let heard = t.fresh(&path, &v, 4 * BAR)?;
+    let heard = t.fresh(&path, &v, 4 * FAST_BAR)?;
     assert!(heard.iter().any(|f| f[0].abs() > 1e-4));
     let undo =
         t.clients[1].call(json!({"op":"undo","token":v["token"],"checked":before["digest"]}))?;
@@ -2067,7 +2130,9 @@ fn every_track_and_clip_operation_works_through_cli_and_mcp() -> Result<()> {
     }
     let back = t.clients[0].call(json!({"op":"inspect"}))?;
     assert_eq!(back["token"], head);
+    assert_eq!(back["frames"], 8 * BAR);
     for key in [
+        "tempo",
         "tracks",
         "playlist",
         "instruments",

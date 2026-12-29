@@ -40,18 +40,38 @@ fn cargo(args: &[&str]) -> Result<()> {
 #[derive(Debug, PartialEq)]
 enum Check {
     Audit,
-    Workspace,
+    Lint,
+    Unit,
+    Integration,
     PreserveOrder,
 }
 
 fn checks(args: &[String]) -> Result<&'static [Check]> {
     use Check::*;
     match args {
-        [] => Ok(&[Audit, Workspace, PreserveOrder]),
-        [name] if name == "workspace" => Ok(&[Audit, Workspace]),
+        [] => Ok(&[Audit, Lint, Unit, Integration, PreserveOrder]),
+        [name] if name == "workspace" => Ok(&[Audit, Lint, Unit, Integration]),
+        [name] if name == "lint" => Ok(&[Audit, Lint]),
+        [name] if name == "build-test" => Ok(&[Unit, Integration]),
+        [name] if name == "unit" => Ok(&[Unit]),
+        [name] if name == "integration" => Ok(&[Integration]),
         [name] if name == "preserve-order" => Ok(&[PreserveOrder]),
-        _ => bail!("Use cargo xtask check [workspace|preserve-order]"),
+        _ => bail!(
+            "Use cargo xtask check [workspace|lint|build-test|unit|integration|preserve-order]"
+        ),
     }
+}
+
+fn workspace_tests(targets: &[&str]) -> Result<()> {
+    let mut args = vec![
+        "test",
+        "--workspace",
+        "--locked",
+        "--release",
+        "--no-fail-fast",
+    ];
+    args.extend_from_slice(targets);
+    cargo(&args)
 }
 
 fn main() -> Result<()> {
@@ -83,11 +103,13 @@ fn main() -> Result<()> {
         _ => bail!("Use cargo xtask check, audit, policy <base> <head>, verify, mutate, performance or headless"),
     };
     if selected.contains(&Check::Audit) {
-        repository::check()?;
-        dependencies::check()?;
-        architecture::headless()?;
+        let packages = std::thread::spawn(|| {
+            dependencies::check()?;
+            architecture::headless()
+        });
+        repository::check().and(packages.join().unwrap())?;
     }
-    if selected.contains(&Check::Workspace) {
+    if selected.contains(&Check::Lint) {
         cargo(&["fmt", "--all", "--check"])?;
         cargo(&[
             "clippy",
@@ -99,26 +121,40 @@ fn main() -> Result<()> {
             "-D",
             "warnings",
         ])?;
-        cargo(&["build", "--workspace", "--locked", "--release", "--bins"])?;
+    }
+    let unit = selected.contains(&Check::Unit);
+    if selected.contains(&Check::Integration) {
+        let bins = ["build", "--workspace", "--locked", "--release", "--bins"];
+        let integration = ["--test", "*"];
+        if unit {
+            cargo(&["build-workspace"])?;
+        } else {
+            cargo(&["build-integration"])?;
+        }
+        // EXTERNAL: Cargo can unify features from dev-dependencies when building tests.
+        //   Also check that the binaries build on their own.
+        cargo(&bins)?;
+        workspace_tests(if unit { &[] } else { &integration })?;
+    } else if unit {
+        let targets = ["--lib", "--bins", "--examples"];
+        let compiled = workspace_tests(&[targets.as_slice(), &["--no-run"]].concat());
         cargo(&[
-            "test",
+            "build",
             "--workspace",
             "--locked",
             "--release",
-            "--no-fail-fast",
+            "--bin",
+            "philoop-agent",
+            "--bin",
+            "philoop-output",
+            "--examples",
         ])?;
+        let units = compiled.and_then(|_| workspace_tests(&targets));
+        let docs = workspace_tests(&["--doc"]);
+        units.and(docs)?;
     }
     if selected.contains(&Check::PreserveOrder) {
-        cargo(&[
-            "test",
-            "-p",
-            "philoop-engine",
-            "--locked",
-            "--release",
-            "--lib",
-            "--features",
-            "preserve-order",
-        ])?;
+        cargo(&["check-preserve-order"])?;
     }
     Ok(())
 }
@@ -127,9 +163,38 @@ fn main() -> Result<()> {
 fn workspace_and_preserve_order_partition_the_default_check() -> Result<()> {
     let workspace = checks(&["workspace".into()])?;
     let engine = checks(&["preserve-order".into()])?;
-    assert_eq!(workspace, [Check::Audit, Check::Workspace]);
+    assert_eq!(
+        workspace,
+        [Check::Audit, Check::Lint, Check::Unit, Check::Integration]
+    );
     assert_eq!(engine, [Check::PreserveOrder]);
     assert!(workspace.iter().chain(engine).eq(checks(&[])?));
     assert!(checks(&["unknown".into()]).is_err());
+    Ok(())
+}
+
+#[test]
+fn lint_and_build_test_partition_the_workspace_check() -> Result<()> {
+    let lint = checks(&["lint".into()])?;
+    let build_test = checks(&["build-test".into()])?;
+    assert_eq!(lint, [Check::Audit, Check::Lint]);
+    assert_eq!(build_test, [Check::Unit, Check::Integration]);
+    assert!(lint
+        .iter()
+        .chain(build_test)
+        .eq(checks(&["workspace".into()])?));
+    Ok(())
+}
+
+#[test]
+fn unit_and_integration_partition_the_build_and_test_check() -> Result<()> {
+    let unit = checks(&["unit".into()])?;
+    let integration = checks(&["integration".into()])?;
+    assert_eq!(unit, [Check::Unit]);
+    assert_eq!(integration, [Check::Integration]);
+    assert!(unit
+        .iter()
+        .chain(integration)
+        .eq(checks(&["build-test".into()])?));
     Ok(())
 }

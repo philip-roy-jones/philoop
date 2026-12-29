@@ -11,6 +11,9 @@ use philoop_music::{project, Output, Registry, Session, Stop};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, fs};
 
+#[path = "../../tests/fixtures/pact_render.rs"]
+mod pact_render;
+use pact_render::RENDERS;
 #[path = "../../tests/fixtures/readonly.rs"]
 mod readonly;
 
@@ -153,6 +156,7 @@ fn delta(label: &str, a: &[[f32; 2]], b: &[[f32; 2]]) -> f64 {
 
 impl Audio {
     fn read(desk: &Desk, view: &Value) -> Result<Self> {
+        let _render = RENDERS.exclusive();
         let preview = desk.preview(view["token"].as_str().unwrap(), &json!([0, FRAMES]))?;
         assert_eq!(preview.len(), FRAMES);
         for ch in 0..2 {
@@ -446,6 +450,7 @@ fn legacy(fx: bool) -> Result<()> {
         let view = desk.request(&json!({"op":"open","path":path}), false)?;
         assert_eq!(view["score"][kind][node]["automation"], curves);
         let audio = Audio::read(&desk, &view)?;
+        let _render = RENDERS.exclusive();
         let manual = {
             let mut s = Session::open_native(&path, "musician", Stop::default())?;
             s.prepare(128, Output::Manual, Registry::default())?;
@@ -520,6 +525,7 @@ fn expansion_keeps_only_known_writable_steps() -> Result<()> {
 #[test]
 fn host_filters_changes_without_losing_writable_events() -> Result<()> {
     let b = matching(FX)?;
+    let _render = RENDERS.exclusive();
     let process = |events: &[Event]| -> Result<(f64, f64, Stereo)> {
         let mut inst = pact::shared_engine()?
             .compile_bundle(&b)?

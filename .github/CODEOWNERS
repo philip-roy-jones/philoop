@@ -8,6 +8,7 @@
 /benches/ @philip-roy-jones
 /tests/agent-tools.sh @philip-roy-jones
 /tests/agent-access.cjs @philip-roy-jones
+/tests/recover-intel.cjs @philip-roy-jones
 /app/src/tests/timing.rs @philip-roy-jones
 /AGENTS.md @philip-roy-jones
 /PHILOSOPHY.md @philip-roy-jones

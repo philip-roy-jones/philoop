@@ -164,6 +164,18 @@ fn handoff_is_literal_checked_and_non_overwriting() -> Result<()> {
     )?;
     let out = root.join("suggestion.json");
     let cmd = json!({"op":"handoff","path":out,"token":saved["token"],"regions":["Bridge","Bridge"],"text":"  \"keep\" &\n $music "});
+    for key in [
+        "permission_mode",
+        "approval_id",
+        "full_access",
+        "personal_config",
+        "session",
+    ] {
+        let mut injected = cmd.clone();
+        injected[key] = json!(true);
+        assert!(d.request(&injected, false).is_err());
+        assert!(!out.exists());
+    }
     d.request(&cmd, false)?;
     let bytes = fs::read(&out)?;
     let mut task: Value = serde_json::from_slice(&bytes)?;
