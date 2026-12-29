@@ -9,7 +9,10 @@
 //! - Pre-allocated linear-memory I/O arena so real-time `process()` performs zero allocations.
 mod engine;
 mod instance;
+pub mod library;
 mod math;
+pub mod presets;
+pub mod sound;
 
 pub use engine::{CompiledCore, HostConfig, PactEngine};
 pub use instance::PactInstance;

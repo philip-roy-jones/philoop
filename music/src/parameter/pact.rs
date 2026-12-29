@@ -9,6 +9,43 @@ use philoop_engine::pact::{
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+/// Parameter gestures, tools and raw score edits all change a loaded sound.
+/// Recall itself supplies a fresh selection, even when reloading the same ID.
+pub(crate) fn mark_modified(before: &Value, after: &mut Value, edits: &[Value]) {
+    let mut touched = BTreeMap::new();
+    for edit in edits {
+        let path = &edit["path"];
+        if let (Some(kind @ ("instruments" | "effects")), Some(id)) =
+            (path[0].as_str(), path[1].as_str())
+        {
+            match path[2].as_str() {
+                Some("preset") => {
+                    touched.insert((kind, id), true);
+                }
+                Some("params" | "state") => {
+                    touched.entry((kind, id)).or_insert(false);
+                }
+                _ => {}
+            }
+        }
+    }
+    for ((kind, id), recalled) in touched {
+        let prior = &before[kind][id];
+        if recalled || prior["op"] != "pact" || prior["preset"]["modified"] != false {
+            continue;
+        }
+        let Some(next) = after.get_mut(kind).and_then(|items| items.get_mut(id)) else {
+            continue;
+        };
+        if next["preset"] == prior["preset"]
+            && next["files"] == prior["files"]
+            && (next["params"] != prior["params"] || next["state"] != prior["state"])
+        {
+            next["preset"]["modified"] = Value::Bool(true);
+        }
+    }
+}
+
 /// A saved plugin preset supplies the starting values before any song edits.
 pub fn with_defaults(mut manifest: Manifest, defaults: Option<&Value>) -> Manifest {
     if let Some(defaults) = defaults {
@@ -101,6 +138,25 @@ mod tests {
     use super::*;
     use crate::automation::Mode;
     use serde_json::json;
+
+    #[test]
+    fn direct_sound_edits_mark_the_selection_but_recall_and_automation_do_not() -> Result<()> {
+        let preset = json!({"id":"factory:clean","modified":false});
+        let before = json!({"effects":{"echo":{"op":"pact","params":{"time":2},"preset":preset}}});
+        let apply = |changes: &[Value]| -> Result<Value> {
+            Ok(
+                crate::workspace::apply_edits(&before, changes)?["effects"]["echo"]["preset"]
+                    .clone(),
+            )
+        };
+        let change = json!({"path":["effects","echo","params","time"],"value":3});
+        assert_eq!(apply(std::slice::from_ref(&change))?["modified"], true);
+        let recall = json!({"path":["effects","echo","preset"],"value":preset});
+        assert_eq!(apply(&[recall, change])?, preset);
+        let lane = json!({"path":["effects","echo","automation"],"value":{}});
+        assert_eq!(apply(&[lane])?, preset);
+        Ok(())
+    }
 
     fn manifest() -> Manifest {
         serde_json::from_value(json!({

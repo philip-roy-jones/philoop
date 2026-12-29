@@ -5,11 +5,19 @@ use pact_spec::{ParamCurve, ParamKind, PluginCategory, TelemetryKind};
 pub struct Program {
     pub plugin: PluginHeader,
     pub params: Vec<ParamDecl>,
+    pub presets: Vec<PresetDecl>,
     pub telemetry: Vec<TelemetryDecl>,
     pub state: Vec<FieldDecl>,
     pub voice: Option<VoiceBlock>,
     pub functions: Vec<FnDecl>,
     pub tools: Vec<ToolDecl>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PresetDecl {
+    pub metadata: pact_spec::Preset,
+    pub assignments: Vec<(String, f64, Span)>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]

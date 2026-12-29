@@ -3,7 +3,8 @@ use crate::{
     diag::{Diagnostic, SourceMap, Span},
 };
 use pact_spec::{
-    BusSpec, Capabilities, Manifest, ParamKind, ParamSpec, PluginCategory, TelemetrySpec, ToolSpec,
+    preset::MAX_PRESETS, BusSpec, Capabilities, Manifest, ParamKind, ParamSpec, PluginCategory,
+    Preset, TelemetrySpec, ToolSpec,
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -171,6 +172,7 @@ pub struct UsedFeatures {
 pub struct CheckedProgram {
     pub program: Program,
     pub manifest: Manifest,
+    pub presets: Vec<Preset>,
     pub manifest_bytes: Vec<u8>,
     pub manifest_offset: u32,
 
@@ -721,6 +723,47 @@ impl<'a> Checker<'a> {
             );
         }
 
+        let mut presets = Vec::new();
+        let mut ids = BTreeSet::new();
+        for decl in &program.presets {
+            if presets.len() == MAX_PRESETS {
+                self.error(
+                    decl.span,
+                    format!("too many presets (maximum {MAX_PRESETS})"),
+                    None,
+                );
+                break;
+            }
+            let mut preset = decl.metadata.clone();
+            if !ids.insert(&decl.metadata.id) {
+                self.error(
+                    decl.span,
+                    format!("duplicate preset id `{}`", preset.id),
+                    None,
+                );
+            }
+            for (name, value, span) in &decl.assignments {
+                let Some(&index) = param_by_name.get(name) else {
+                    self.error(*span, format!("unknown preset parameter `{name}`"), None);
+                    continue;
+                };
+                let param = &manifest.params[index];
+                if let Err(msg) = pact_spec::preset::validate_value(param, *value) {
+                    self.error(*span, msg, None);
+                } else if preset.params.insert(param.key.clone(), *value).is_some() {
+                    self.error(
+                        *span,
+                        format!("duplicate preset assignment to `{name}`"),
+                        None,
+                    );
+                }
+            }
+            if let Err(msg) = preset.validate(&manifest) {
+                self.error(decl.span, msg, None);
+            }
+            presets.push(preset);
+        }
+
         if !self.errors.is_empty() {
             return Err(std::mem::take(&mut self.errors));
         }
@@ -779,6 +822,7 @@ impl<'a> Checker<'a> {
         Ok(CheckedProgram {
             program,
             manifest,
+            presets,
             manifest_bytes,
             manifest_offset,
             params,

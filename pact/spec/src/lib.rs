@@ -6,6 +6,7 @@
 pub mod abi;
 pub mod bundle;
 pub mod events;
+pub mod preset;
 pub mod ui;
 
 pub use abi::ABI_VERSION;
@@ -20,4 +21,5 @@ pub use oac_spec::{
     PluginCategory, TelemetryKind, TelemetrySpec, ThemeSpec, ToolSpec, ViewNode, ViewSpec,
     VisualizerKind,
 };
+pub use preset::{Preset, PresetFile, MAX_PRESETS, MAX_PRESET_BYTES, PRESET_FORMAT};
 pub use ui::{DisplayKind, FaceplateHeader, FaceplateNode, FaceplateSpec, KnobStyle};

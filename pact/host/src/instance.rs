@@ -204,6 +204,7 @@ fn describe(compiled: &CompiledCore) -> Result<Described> {
 
 /// An isolated, live PACT v1 audio core instance backed by Cranelift JIT code.
 pub struct PactInstance {
+    pub(crate) preset_selection: Option<crate::presets::PresetSelection>,
     writable_ids: Vec<u32>,
     store: Store<SandboxState>,
     memory: Memory,
@@ -228,6 +229,7 @@ pub struct PactInstance {
     fn_parse_param: Option<TypedFunc<(u32, u32, u32, u32), i32>>,
     fn_get_state: Option<TypedFunc<(u32, u32), i32>>,
     fn_set_state: Option<TypedFunc<(u32, u32), i32>>,
+    setter_only_state: Option<Vec<u8>>,
     fn_read_telemetry: Option<TypedFunc<(u32, u32, u32), i32>>,
     fn_invoke_tool: Option<InvokeToolFn>,
     fn_set_transport: Option<RecordFn>,
@@ -335,6 +337,7 @@ impl PactInstance {
             .collect();
         writable_ids.sort_unstable();
         Ok(Self {
+            preset_selection: None,
             writable_ids,
             store,
             memory,
@@ -357,6 +360,7 @@ impl PactInstance {
             fn_parse_param,
             fn_get_state,
             fn_set_state,
+            setter_only_state: None,
             fn_read_telemetry,
             fn_invoke_tool,
             fn_set_transport,
@@ -414,6 +418,16 @@ impl PactInstance {
 
     pub fn manifest(&self) -> &Manifest {
         &self.manifest
+    }
+
+    pub fn preset_selection(&self) -> Option<&crate::presets::PresetSelection> {
+        self.preset_selection.as_ref()
+    }
+
+    fn mark_preset_modified(&mut self) {
+        if let Some(selection) = &mut self.preset_selection {
+            selection.modified = true;
+        }
     }
 
     pub fn wasm_sha256(&self) -> &str {
@@ -642,6 +656,7 @@ impl PactInstance {
         self.fn_set_param
             .call(&mut self.store, (id, clamped))
             .map_err(|e| self.record_trap("pact_set_param", e))?;
+        self.mark_preset_modified();
         Ok(())
     }
 
@@ -762,20 +777,40 @@ impl PactInstance {
         Ok(json!({ "params": self.writable_params()? }))
     }
 
+    /// Capture a sound for a song or preset. A core that only reads patches
+    /// needs its last supplied patch verbatim. A core without a setter can
+    /// only restore its writable controls, even if it exports telemetry.
+    pub fn snapshot_sound(
+        &mut self,
+        last_state: Option<&Value>,
+    ) -> Result<(Value, Map<String, Value>)> {
+        let params = self.writable_params()?;
+        let state = match (self.fn_set_state.is_some(), self.fn_get_state.is_some()) {
+            (true, true) => self.get_state()?,
+            (true, false) => match &self.setter_only_state {
+                Some(bytes) => serde_json::from_slice(bytes)?,
+                None => last_state.cloned().unwrap_or(Value::Null),
+            },
+            (false, _) => json!({"params":params}),
+        };
+        if !state.is_null() {
+            pact_spec::preset::validate_state(&state).map_err(anyhow::Error::msg)?;
+        }
+        Ok((state, params))
+    }
+
     /// Values the host can write back on a fresh instance. Read-only
     /// measurements remain available through get_param for inspection.
     pub fn writable_params(&mut self) -> Result<Map<String, Value>> {
         let mut params = Map::new();
-        let specs: Vec<(u32, String)> = self
-            .manifest
-            .params
-            .iter()
-            .filter(|p| !p.readonly)
-            .map(|p| (p.id, p.key.clone()))
-            .collect();
-        for (id, key) in specs {
-            let val = self.get_param(id)?;
-            params.insert(key, json!(val));
+        for index in 0..self.manifest.params.len() {
+            let p = &self.manifest.params[index];
+            if !p.readonly {
+                let value = self.get_param(p.id)?;
+                let p = &self.manifest.params[index];
+                let value = pact_spec::preset::canonical_readback(p, value);
+                params.insert(p.key.clone(), json!(value));
+            }
         }
         Ok(params)
     }
@@ -805,10 +840,15 @@ impl PactInstance {
             let status = set_state
                 .call(&mut self.store, (self.arena.ctrl_ptr, encoded.len() as u32))
                 .map_err(|e| self.record_trap("pact_set_state", e))?;
-            return check_status("pact_set_state", status);
+            check_status("pact_set_state", status)?;
+            if self.fn_get_state.is_none() {
+                self.setter_only_state = Some(encoded);
+            }
+        } else {
+            self.apply_params(state, false)?;
         }
-
-        self.apply_params(state, false)
+        self.mark_preset_modified();
+        Ok(())
     }
 
     fn apply_params(&mut self, state: &Value, restoring: bool) -> Result<()> {
@@ -896,6 +936,7 @@ impl PactInstance {
             "tool response size {needed} exceeds limit {MAX_TOOL_BYTES}"
         );
         if needed == 0 {
+            self.mark_preset_modified();
             return Ok(json!({}));
         }
 
@@ -927,7 +968,10 @@ impl PactInstance {
             "PACT `pact_invoke_tool` size mismatch ({written} vs {needed})"
         );
         let bytes = read_guest(&self.store, &self.memory, out_ptr, written as usize)?;
-        serde_json::from_slice(&bytes).context("invalid JSON returned by pact_invoke_tool")
+        let value =
+            serde_json::from_slice(&bytes).context("invalid JSON returned by pact_invoke_tool")?;
+        self.mark_preset_modified();
+        Ok(value)
     }
 
     fn ensure_ctrl_cap(&mut self, required: u32) -> Result<()> {

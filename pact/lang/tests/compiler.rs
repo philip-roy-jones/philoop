@@ -77,6 +77,62 @@ tool "brighten" ("Open filter cutoff by a multiplier and boost drive") {
 }
 "#;
 
+const PRESET_FX: &str = r#"plugin "Tilt" { kind: effect }
+param tilt: db = 0.0 (-6.0..6.0, group: "Tone Control", name: "Colour")
+param preset: bool = false
+fn process(l: f32, r: f32) -> (f32, f32) { (l * db_to_lin(tilt), r) }"#;
+
+#[test]
+fn factory_sounds_use_parameter_keys_without_changing_the_core() {
+    let plain = compile(PRESET_FX).unwrap();
+    let sounds = r#"
+preset "round" ("Round", bank: "Bass", author: "Ari", tags: ["soft"], description: "Warm") {
+    tilt = -4.5; preset = true;
+}
+preset "edge" ("Edge") { tilt = 3; }
+"#;
+    let with_bank = compile(&format!("{PRESET_FX}{sounds}")).unwrap();
+    assert_eq!(plain.manifest, with_bank.manifest);
+    assert_eq!(plain.wasm, with_bank.wasm);
+    assert_eq!(
+        serde_json::to_value(with_bank.bundle.presets).unwrap(),
+        json!([
+            {"id":"round","name":"Round","bank":"Bass","author":"Ari","tags":["soft"],
+             "description":"Warm","params":{"tone_control/tilt":-4.5,"preset":1.0}},
+            {"id":"edge","name":"Edge","params":{"tone_control/tilt":3.0}}
+        ])
+    );
+}
+
+#[test]
+fn preset_diagnostics_point_to_the_offending_declaration_or_assignment() {
+    for (source, message) in [
+        (
+            r#"preset "a" ("A") {} preset "a" ("B") {}"#,
+            "duplicate preset id",
+        ),
+        (
+            r#"preset "a" ("A", typo: "x") {}"#,
+            "unknown preset property",
+        ),
+        (
+            r#"preset "a" ("A") { tilt = 2; tilt = 3; }"#,
+            "duplicate preset assignment",
+        ),
+        (
+            r#"preset "a" ("A") { loud = 2; }"#,
+            "unknown preset parameter",
+        ),
+        (r#"preset "a" ("A") { tilt = 7; }"#, "invalid preset value"),
+        (r#"preset "a" ("A") { tilt = tilt; }"#, "expected number"),
+    ] {
+        let error = compile(&format!("{PRESET_FX}\n{source}")).unwrap_err();
+        let first = &error.diagnostics[0];
+        assert_eq!(first.line, PRESET_FX.lines().count() + 1);
+        assert!(first.message.contains(message), "{source}: {error}");
+    }
+}
+
 const HEADLESS_FX_CHAIN: &str = r#"
 plugin "Studio Tape & EQ" {
     id: "org.pact.example.tape-eq",

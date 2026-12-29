@@ -1,5 +1,5 @@
 [workspace]
-members = ["app", "agent", "music", "audio", "oac/spec", "oac/ui", "pact/spec", "pact/host", "pact/lang", "checks"]
+members = ["app", "agent", "music", "audio", "oac/spec", "oac/ui", "pact/spec", "pact/host", "pact/lang", "pact/ui", "checks"]
 resolver = "2"
 
 [workspace.package]
@@ -14,6 +14,7 @@ oac-ui = { path = "oac/ui" }
 pact-spec = { path = "pact/spec" }
 pact-host = { path = "pact/host" }
 pact-lang = { path = "pact/lang" }
+pact-ui = { path = "pact/ui" }
 philoop-agent = { path = "agent" }
 philoop-music = { path = "music" }
 philoop-engine = { path = "audio", default-features = false }

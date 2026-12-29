@@ -14,6 +14,8 @@ use philoop_music::parameter::pact::{
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
+mod presets;
+
 const BACK: Color32 = rgb(0x272d31);
 const HEAD: Color32 = rgb(0x21272b);
 const CARD: Color32 = rgb(0x2f3539);
@@ -173,6 +175,15 @@ struct AutomationSearch {
     focus: bool,
 }
 
+fn automatable_controls<'a>(manifest: &'a Manifest, spec: &Value) -> BTreeMap<u32, &'a ParamSpec> {
+    manifest
+        .params
+        .iter()
+        .filter(|p| can_automate(manifest, spec, p))
+        .map(|p| (p.id, p))
+        .collect()
+}
+
 impl AutomationSearch {
     fn show(
         &mut self,
@@ -248,14 +259,23 @@ impl AutomationSearch {
 #[derive(Default)]
 pub(crate) struct State {
     bundles: HashMap<(PathBuf, String, String), CachedBundle>,
+    editors: HashMap<Win, EmbeddedEditor>,
     graph_search: HashMap<String, String>,
     automation_search: Option<AutomationSearch>,
     settings_open: HashSet<Win>,
 }
 
+#[derive(Default)]
+struct EmbeddedEditor {
+    pin: String,
+    surface: pact_ui::EditorSurface,
+    presets: pact_ui::PresetEditor,
+}
+
 impl State {
     pub(crate) fn forget_song(&mut self) {
         self.bundles.clear();
+        self.editors.clear();
         self.graph_search.clear();
         self.automation_search = None;
         self.settings_open.clear();
@@ -521,7 +541,78 @@ impl Studio {
         head
     }
 
+    pub(crate) fn route_plugin_input(&mut self, ctx: &Context, input: &mut RawInput) {
+        for editor in self.editor.plugins.editors.values_mut() {
+            editor.surface.route_input(ctx, input);
+        }
+    }
+
     pub(super) fn pact_surface(
+        &mut self,
+        ui: &mut Ui,
+        s: &Song,
+        d: &Pages,
+        target: Target<'_>,
+        canvas_rect: Rect,
+    ) {
+        let win = target.window();
+        let pin = target.spec(d)["bundle_pin"].as_str().unwrap_or_default();
+        let editor = self.editor.plugins.editors.entry(win.clone()).or_default();
+        if editor.pin != pin {
+            *editor = EmbeddedEditor {
+                pin: pin.into(),
+                ..Default::default()
+            };
+        }
+        let mut surface = std::mem::take(&mut editor.surface);
+        surface.show(ui, canvas_rect, |child| {
+            self.draw_plugin(child, s, d, target, canvas_rect);
+        });
+        if let Some(editor) = self.editor.plugins.editors.get_mut(&win) {
+            editor.surface = surface;
+        }
+        if self
+            .editor
+            .plugins
+            .automation_search
+            .as_ref()
+            .is_some_and(|search| search.window == win)
+        {
+            self.show_automation_search(ui.ctx(), s, d, target);
+        }
+    }
+
+    fn show_automation_search(&mut self, ctx: &Context, s: &Song, d: &Pages, target: Target<'_>) {
+        let spec = target.spec(d);
+        let (Some((track, prefix)), Some(root), Some(rel)) = (
+            target.automation(),
+            s.workspace.parent(),
+            spec["files"]["bundle"].as_str(),
+        ) else {
+            return;
+        };
+        let Some(mut search) = self.editor.plugins.automation_search.take() else {
+            return;
+        };
+        let pin = spec["bundle_pin"].as_str().unwrap_or_default();
+        let Ok(bundle) = self.editor.plugins.load(root, rel, pin) else {
+            return;
+        };
+        let eligible = automatable_controls(&bundle.manifest, spec);
+        let result = search.show(ctx, &bundle.manifest.name, &eligible, |key| {
+            d.playlist
+                .automation
+                .get(track)
+                .is_some_and(|lanes| lanes.contains_key(&format!("{prefix}{key}")))
+        });
+        if let Some(key) = result.inner {
+            self.open_automation(track.into(), format!("{prefix}{key}"));
+        } else if !result.dismissed {
+            self.editor.plugins.automation_search = Some(search);
+        }
+    }
+
+    fn draw_plugin(
         &mut self,
         ui: &mut Ui,
         s: &Song,
@@ -595,6 +686,17 @@ impl Studio {
             }
         }
 
+        let header = match &mode {
+            SurfaceMode::Monolithic(fp) => {
+                fp.header.as_ref().map(|header| (header, levels.as_slice()))
+            }
+            _ => None,
+        };
+        let canvas_rect =
+            self.plugin_header(ui, target, spec, root, &plugin_theme, canvas_rect, header);
+        if !canvas_rect.is_positive() {
+            return;
+        }
         let mut switch_cmd: Option<Value> = None;
         let prefix = format!("pact-{id}");
         let clip = canvas_rect.intersect(ui.clip_rect());
@@ -623,7 +725,7 @@ impl Studio {
                     .id_salt(("pact-mono-scroll", id))
                     .auto_shrink([false, false])
                     .show(&mut body_ui, |ui| {
-                        faceplate::render_faceplate(
+                        pact_ui::render_faceplate_body(
                             ui,
                             fp,
                             &plugin_theme,
@@ -876,29 +978,7 @@ impl Studio {
         }
 
         if let Some((track, prefix)) = target.automation() {
-            let eligible: BTreeMap<_, _> = manifest
-                .params
-                .iter()
-                .filter(|p| can_automate(&manifest, spec, p))
-                .map(|p| (p.id, p))
-                .collect();
-            if let Some(search) = self
-                .editor
-                .plugins
-                .automation_search
-                .as_mut()
-                .filter(|s| s.window == target.window())
-            {
-                let result = search.show(ui.ctx(), &manifest.name, &eligible, |key| {
-                    saved(key).is_some()
-                });
-                if result.dismissed || result.inner.is_some() {
-                    self.editor.plugins.automation_search = None;
-                }
-                if let Some(key) = result.inner {
-                    self.open_automation(track.into(), format!("{prefix}{key}"));
-                }
-            }
+            let eligible = automatable_controls(&manifest, spec);
             for (response, first, second) in controls {
                 let mut keys = std::iter::once(first)
                     .chain(second)

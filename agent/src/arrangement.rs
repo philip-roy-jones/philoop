@@ -656,6 +656,7 @@ pub const FILED: &[&str] = &[
     "plugin_set",
     "plugin_tool",
     "plugin_view",
+    "load_preset",
 ];
 
 pub(crate) fn fields(op: &str) -> Option<&'static [&'static str]> {
@@ -667,6 +668,7 @@ pub(crate) fn fields(op: &str) -> Option<&'static [&'static str]> {
             "pact_file",
             "pact_ui",
             "pact_theme",
+            "pact_presets",
             "params",
             "state",
             "name",
@@ -710,6 +712,7 @@ pub(crate) fn fields(op: &str) -> Option<&'static [&'static str]> {
             "pact_file",
             "pact_ui",
             "pact_theme",
+            "pact_presets",
             "params",
             "state",
         ],
@@ -745,6 +748,7 @@ pub(crate) fn fields(op: &str) -> Option<&'static [&'static str]> {
             "pact_file",
             "pact_ui",
             "pact_theme",
+            "pact_presets",
             "params",
             "state",
             "slot",
@@ -757,12 +761,38 @@ pub(crate) fn fields(op: &str) -> Option<&'static [&'static str]> {
             "pact_file",
             "pact_ui",
             "pact_theme",
+            "pact_presets",
             "params",
             "state",
         ],
         "plugin_set" => &["track", "effect", "params", "state"],
         "plugin_tool" => &["track", "effect", "tool", "arguments"],
         "plugin_view" => &["track", "effect", "clear", "view"],
+        "load_preset" => &["track", "effect", "id", "path", "library_dir"],
+        "preview_preset" => &[
+            "track",
+            "effect",
+            "id",
+            "path",
+            "library_dir",
+            "start",
+            "stop",
+            "targets",
+            "region",
+        ],
+        "list_presets" => &["track", "effect", "pact_file", "query", "library_dir"],
+        "save_preset" => &[
+            "track",
+            "effect",
+            "name",
+            "bank",
+            "author",
+            "description",
+            "tags",
+            "library_dir",
+            "path",
+            "overwrite",
+        ],
         "move_effect" => &["track", "from", "to"],
         "effect_mix" => &["effect", "mix"],
         "remove_effect" => &["track", "slot"],
@@ -1088,12 +1118,13 @@ fn take_name(score: &Value, title: &str) -> String {
         .unwrap()
 }
 
-const INSTRUMENT_FIELDS: [&str; 7] = [
+const INSTRUMENT_FIELDS: [&str; 8] = [
     "file",
     "pact_source",
     "pact_file",
     "pact_ui",
     "pact_theme",
+    "pact_presets",
     "params",
     "state",
 ];
@@ -1164,8 +1195,7 @@ impl Desk {
                 &self.folders(root),
                 pact_source.as_deref(),
                 pact_file.as_deref(),
-                cmd.get("pact_ui"),
-                cmd.get("pact_theme"),
+                cmd,
             )?;
             crate::pact::ensure_instrument(&staged.bundle)?;
             let spec = crate::pact::node_spec(
@@ -1182,6 +1212,10 @@ impl Desk {
                 file: Some((staged.copy, staged.rel_path, staged.pin)),
             });
         }
+        ensure!(
+            cmd.get("pact_presets").is_none(),
+            "pact_presets requires a PACT instrument"
+        );
         if let Some(src) = file {
             let title = src
                 .file_stem()
@@ -1225,6 +1259,10 @@ impl Desk {
         let source = opt::<String>(cmd, "pact_source")?;
         let file = opt::<PathBuf>(cmd, "pact_file")?;
         if source.is_none() && file.is_none() {
+            ensure!(
+                cmd.get("pact_presets").is_none(),
+                "pact_presets requires a PACT effect"
+            );
             return Ok(None);
         }
         let staged = crate::pact::stage_bundle(
@@ -1233,8 +1271,7 @@ impl Desk {
             &self.folders(root),
             source.as_deref(),
             file.as_deref(),
-            cmd.get("pact_ui"),
-            cmd.get("pact_theme"),
+            cmd,
         )?;
         crate::pact::ensure_effect(&staged.bundle)?;
         let spec = crate::pact::node_spec(
@@ -1563,8 +1600,12 @@ impl Desk {
                 result["id"] = json!(id);
                 Ok(result)
             }
-            "plugin_set" => {
-                let edits = crate::pact::set_edits(root, view, cmd)?;
+            "plugin_set" | "load_preset" => {
+                let edits = if op == "load_preset" {
+                    crate::pact::load_preset_edits(root, view, cmd)?
+                } else {
+                    crate::pact::set_edits(root, view, cmd)?
+                };
                 if edits.is_empty() {
                     return unchanged();
                 }
@@ -1572,8 +1613,11 @@ impl Desk {
             }
             "plugin_tool" => {
                 let (reply, next_state, edits) = crate::pact::tool_edits(root, view, cmd)?;
-                let mut result =
-                    run(json!({"op":"edit","edits":edits,"playable":custom_voice(score)}))?;
+                let mut result = if edits.is_empty() {
+                    unchanged()?
+                } else {
+                    run(json!({"op":"edit","edits":edits,"playable":custom_voice(score)}))?
+                };
                 result["reply"] = reply;
                 result["state"] = next_state;
                 Ok(result)

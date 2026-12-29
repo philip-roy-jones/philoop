@@ -43,6 +43,7 @@ pub fn compile(source: &str) -> Result<CompileOutput, CompileDiagnostics> {
     })?;
     bundle.source_language = Some("pact".into());
     bundle.source = Some(source.to_string());
+    bundle.presets = checked.presets;
 
     Ok(CompileOutput {
         wasm,
