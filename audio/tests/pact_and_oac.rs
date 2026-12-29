@@ -611,6 +611,182 @@ fn loop_never_triggers_a_note_beyond_its_end() -> Result<()> {
 }
 
 #[test]
+fn pact_preset_recall_starts_from_wrapper_and_baked_defaults_then_applies_the_patch() -> Result<()>
+{
+    let mut bundle = pact_lang::compile(TEST_SYNTH).unwrap().bundle;
+    let cutoff = "filter/cutoff";
+    let release = "env/rel";
+    bundle
+        .manifest
+        .params
+        .iter_mut()
+        .find(|p| p.key == release)
+        .unwrap()
+        .default = 100.;
+    bundle.default_state = Some(json!({"params":{cutoff:240.}}));
+    let (default_state, defaults) = pact::recall_preset(&bundle, None)?;
+    assert_eq!(json!(defaults), json!({cutoff:240.,release:100.}));
+    assert_eq!(default_state["params"], json!(defaults));
+    let patch: pact::spec::Preset = serde_json::from_value(json!({
+        "id":"key", "name":"Key", "state":{"params":{cutoff:1200.}}, "params":{cutoff:3600.}
+    }))?;
+    let (state, params) = pact::recall_preset(&bundle, Some(&patch))?;
+    assert_eq!(json!(params), json!({cutoff:3600.,release:100.}));
+    let alias = bundle
+        .manifest
+        .param_by_key(release)
+        .unwrap()
+        .id
+        .to_string();
+    let captured = pact::capture_preset(&bundle, Some(&state), Some(&json!({alias:80.})), patch)?;
+    assert_eq!(captured.params[release], 80.);
+    assert_eq!(captured.params[cutoff], 3600.);
+    assert_eq!(
+        captured.state.as_ref().unwrap()["params"],
+        json!(captured.params)
+    );
+    bundle.default_state = None;
+    let (recalled, values) = pact::recall_preset(&bundle, Some(&captured))?;
+    assert_eq!(recalled, captured.state.unwrap());
+    assert_eq!(json!(values), json!(captured.params));
+    Ok(())
+}
+
+#[test]
+fn preset_capture_repairs_only_exact_float_endpoint_readbacks() -> Result<()> {
+    let bundle = pact_lang::compile(
+        r#"
+plugin "Width" {id:"org.pact.test.width",kind:effect}
+param width: pct = 0.5 (-0.8..0.8)
+fn process(l: f32, r: f32) -> (f32, f32) { (l * width, r * width) }
+"#,
+    )
+    .unwrap()
+    .bundle;
+    let metadata = pact::spec::Preset {
+        id: "edge".into(),
+        name: "Edge".into(),
+        ..Default::default()
+    };
+    for bound in [-0.8, 0.8] {
+        let readback = f64::from(bound as f32);
+        assert_ne!(readback, bound);
+        let params = json!({"width":readback});
+        let state = json!({"params":params});
+        let captured =
+            pact::capture_preset(&bundle, Some(&state), Some(&params), metadata.clone())?;
+        assert_eq!(captured.params["width"], bound);
+        assert_eq!(captured.state.as_ref().unwrap()["params"]["width"], bound);
+        let (recalled, controls) = pact::recall_preset(&bundle, Some(&captured))?;
+        assert_eq!(controls["width"], bound);
+        assert_eq!(recalled["params"]["width"], bound);
+        let mut requested = metadata.clone();
+        requested.params.insert("width".into(), readback);
+        assert!(pact::recall_preset(&bundle, Some(&requested)).is_err());
+        requested.params.clear();
+        requested.state = Some(state);
+        assert!(pact::recall_preset(&bundle, Some(&requested)).is_err());
+        let invalid = json!({"width":bound * 1.000000001});
+        assert!(pact::capture_preset(&bundle, None, Some(&invalid), metadata.clone()).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn live_preset_selection_tracks_manual_edits_and_ignores_playback_automation() -> Result<()> {
+    use pact::presets::{PresetAction, PresetSession};
+    use pact::spec::{Event, Transport};
+
+    let source =
+        format!("{TEST_FX}\ntool \"soften\" (\"Reduce drive\") {{ drive = drive * 0.5; }}");
+    let mut bundle = pact_lang::compile(&source).unwrap().bundle;
+    bundle.presets.push(serde_json::from_value(json!({
+        "id":"warm", "name":"Warm", "params":{"drive/drive":8.0}
+    }))?);
+    let id = bundle.manifest.param_by_key("drive/drive").unwrap().id;
+    let dir = tempfile::tempdir()?;
+    let mut session = PresetSession::with_library(
+        pact::shared_engine()?,
+        &bundle,
+        pact::library::PresetLibrary::new(dir.path()),
+        48_000.,
+        64,
+    )?;
+    assert!(session.instance().preset_selection().is_none());
+    let load = PresetAction::LoadId("factory:warm".into());
+    session.perform(load.clone())?;
+    let clean = session.selection().unwrap().clone();
+    assert!(!clean.modified);
+    assert!(session.set_param("missing", 2.).is_err());
+    assert!(session
+        .instance()
+        .invoke_tool("absent", &json!({}))
+        .is_err());
+    assert!(session
+        .instance()
+        .set_state(&json!({"params":{"missing":2.}}))
+        .is_err());
+    session.instance().process(
+        &[&[0.; 8], &[0.; 8]],
+        &mut [&mut [0.; 8], &mut [0.; 8]],
+        8,
+        &[Event::ParamChange {
+            frame: 0,
+            id,
+            value: 10.,
+        }],
+        &Transport::default(),
+    )?;
+    assert_eq!(session.instance().get_param(id)?, 10.);
+    assert_eq!(session.selection(), Some(&clean));
+    session.instance().set_param(id, 2.)?;
+    assert!(session.selection().unwrap().modified);
+    session.perform(load.clone())?;
+    assert_eq!(session.selection(), Some(&clean));
+    session
+        .instance()
+        .set_state(&json!({"params":{"drive/drive":4.}}))?;
+    assert!(session.selection().unwrap().modified);
+    session.perform(load)?;
+    assert_eq!(session.selection(), Some(&clean));
+    session.instance().invoke_tool("soften", &json!({}))?;
+    assert_eq!(session.instance().get_param(id)?, 4.);
+    assert!(session.selection().unwrap().modified);
+    Ok(())
+}
+
+#[test]
+fn malformed_preset_states_cannot_bypass_validation_on_cached_cores() -> Result<()> {
+    let mut bundle = pact_lang::compile(TEST_FX).unwrap().bundle;
+    let engine = pact::shared_engine()?;
+    engine.compile_bundle(&bundle)?;
+    let preset = pact::spec::Preset {
+        id: "soft".into(),
+        name: "Soft".into(),
+        ..Default::default()
+    };
+    for state in [
+        json!({"custom":true}),
+        json!({"params":[]}),
+        json!({"params":{"unknown":0.}}),
+        json!({"params":{"drive/drive":100.}}),
+        json!({"params":{"drive/drive":"loud"}}),
+    ] {
+        let mut bad = preset.clone();
+        bad.state = Some(state);
+        assert!(pact::recall_preset(&bundle, Some(&bad)).is_err());
+        bundle.presets.push(bad);
+        assert!(engine.compile_bundle(&bundle).is_err());
+        bundle.presets.clear();
+    }
+    for params in [json!([]), json!({"drive/drive":25.}), json!({"missing":0.})] {
+        assert!(pact::capture_preset(&bundle, None, Some(&params), preset.clone()).is_err());
+    }
+    engine.compile_bundle(&bundle)?;
+    Ok(())
+}
+
+#[test]
 fn saved_pact_defaults_match_live_then_score_then_explicit() -> Result<()> {
     let mut bundle = pact_lang::compile(TEST_SYNTH).unwrap().bundle;
     let key = "filter/cutoff";

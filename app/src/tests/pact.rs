@@ -132,6 +132,373 @@ fn rms(frames: &[[f32; 2]]) -> f32 {
     (sum / (frames.len().max(1) * 2) as f64).sqrt() as f32
 }
 
+fn refresh_probes(d: &mut Desktop) {
+    d.app.pages.probes.clear();
+    d.frame(vec![]);
+    d.check();
+}
+
+#[test]
+fn preset_panels_leave_the_transport_playlist_and_mixer_interactive() {
+    use crate::editor::Pane;
+    let mut d = pact_song(SYNTH_SRC, "acid", 32);
+    d.app.show_pane(Pane::Mixer);
+    let synth = Win::Instrument("acid".into());
+    d.app.open_window(synth.clone());
+    d.frame(vec![]);
+    d.caught_up();
+    for open in ["preset-browse-acid", "preset-save-acid"] {
+        click(&mut d, open);
+        refresh_probes(&mut d);
+        assert!(d.app.pages.probes.contains_key("preset-close-acid"));
+        d.space();
+        d.key(Key::S, Modifiers::COMMAND);
+        assert!(!d.app.playing() && !d.app.saving);
+        assert!(matches!(d.app.dialog, Dialog::None));
+        click(&mut d, "play");
+        d.wait(|s| s.playing());
+        assert!(rms(&d.pull(9600)) > 0.01);
+        click(&mut d, "stop");
+        assert!(!d.app.playing());
+        click(&mut d, "playlist-header");
+        assert_eq!(d.app.active_pane(), Some(Pane::Playlist));
+        for mute in [true, false] {
+            let t = token(&d);
+            click(&mut d, "mixer-mute-acid");
+            assert_eq!(d.app.active_pane(), Some(Pane::Mixer));
+            settle(&mut d, &t);
+            assert_eq!(score(&d)["tracks"]["acid"]["mute"] == true, mute);
+        }
+        d.caught_up();
+        d.space();
+        d.wait(|s| s.playing());
+        d.space();
+        assert!(!d.app.playing());
+        refresh_probes(&mut d);
+        click(&mut d, "preset-close-acid");
+        refresh_probes(&mut d);
+        assert!(d.app.editor.windows.is_visible(&synth));
+        assert!(d.app.pages.probes.contains_key(open));
+    }
+}
+
+#[test]
+fn preset_panels_stay_in_their_own_editor_and_escape_closes_only_the_focused_panel() {
+    let mut d = pact_song(SYNTH_SRC, "acid", 32);
+    let t = token(&d);
+    assert!(d.app.edit(json!({
+        "op":"add_effect","track":"acid","slot":1,"pact_source":FX_SRC,
+        "pact_presets":[{"id":"soft","name":"Soft","params":{"drive/boost":-12.}}]
+    })));
+    settle(&mut d, &t);
+    let synth = Win::Instrument("acid".into());
+    let effect = Win::Effect("gain-drive".into());
+    d.app.open_window(synth.clone());
+    d.frame(vec![]);
+    let synth_bounds = d.app.editor.windows.rect(&synth).unwrap();
+    click(&mut d, "preset-browse-acid");
+    d.frame(vec![]);
+    d.frame(vec![Input::Text("No matches".into())]);
+    d.app.open_window(effect.clone());
+    d.frame(vec![]);
+    let t = token(&d);
+    click(&mut d, "preset-next-gain-drive");
+    settle(&mut d, &t);
+    assert_eq!(
+        score(&d)["effects"]["gain-drive"]["preset"]["id"],
+        "factory:soft"
+    );
+    let t = token(&d);
+    let effect_bounds = d.app.editor.windows.rect(&effect).unwrap();
+    click(&mut d, "preset-save-gain-drive");
+    d.frame(vec![]);
+    d.frame(vec![Input::Text("Draft".into())]);
+    refresh_probes(&mut d);
+    for key in ["preset-close-acid", "preset-search", "preset-open-file"] {
+        assert!(
+            synth_bounds.contains(at(&d, key)),
+            "{key} outside {synth_bounds:?}"
+        );
+    }
+    for key in [
+        "preset-close-gain-drive",
+        "preset-save-name",
+        "preset-save-confirm",
+        "preset-save-export",
+    ] {
+        assert!(
+            effect_bounds.contains(at(&d, key)),
+            "{key} outside {effect_bounds:?}"
+        );
+    }
+    assert!(!d
+        .app
+        .pages
+        .probes
+        .contains_key("pact-acid-param-filter/cutoff"));
+    assert!(!d
+        .app
+        .pages
+        .probes
+        .contains_key("pact-gain-drive-param-drive/boost"));
+    d.key(Key::Escape, Modifiers::NONE);
+    refresh_probes(&mut d);
+    assert!(d.app.pages.probes.contains_key("preset-close-acid"));
+    assert!(!d.app.pages.probes.contains_key("preset-close-gain-drive"));
+    assert!(d.app.pages.probes.contains_key("preset-save-gain-drive"));
+    d.app.open_window(synth.clone());
+    assert!(texts(&mut d).iter().any(|s| s == "No matches"));
+    click(&mut d, "preset-search");
+    d.key(Key::Escape, Modifiers::NONE);
+    refresh_probes(&mut d);
+    assert!(!d.app.pages.probes.contains_key("preset-close-acid"));
+    assert!(d.app.pages.probes.contains_key("preset-browse-acid"));
+    assert!(d.app.editor.windows.is_visible(&effect));
+    assert!(d.app.editor.windows.is_visible(&synth));
+    assert_eq!(token(&d), t);
+}
+
+#[test]
+fn preset_header_leaves_a_dense_two_row_faceplate_accessible() {
+    let mut d = super::untitled::launch();
+    let source = r#"
+        plugin "Ember" { id: "org.pact.test.ember", kind: instrument, voices: 8 }
+        param shape: pct = 0.5 (0.0..1.0)
+        param chime: pct = 0.5 (0.0..1.0)
+        param cutoff: pct = 0.5 (0.0..1.0)
+        param resonance: pct = 0.5 (0.0..1.0)
+        param attack: pct = 0.5 (0.0..1.0)
+        param decay: pct = 0.5 (0.0..1.0)
+        param sustain: pct = 0.5 (0.0..1.0)
+        param release: pct = 0.5 (0.0..1.0)
+        voice { fn render(note: Note) -> (f32, f32) { (0.0, 0.0) } }
+    "#;
+    let group = |title: &str, controls: [&str; 4]| {
+        json!({
+            "type":"section","title":title,"children":[{"type":"row","gap":20,
+            "children":controls.map(|key| json!({"type":"knob","param":key,"radius":24,"ticks":true,"style":"hardware"}))}]
+        })
+    };
+    let t = token(&d);
+    d.app.edit(json!({"op":"add_track","kind":"instrument","id":"ember","pact_source":source,
+        "pact_ui":{"width":502,"header":{"title":"EMBER","badge":"8 VOICES","subtitle":"STEREO POLYSYNTH"},
+        "body":{"type":"column","gap":8,"children":[
+            {"type":"row","gap":8,"children":[
+                {"type":"display","title":"FILTER","kind":"filter","height":74,"params":["cutoff","resonance"]},
+                {"type":"display","title":"AMPLITUDE","kind":"envelope","height":74,"params":["attack","decay","sustain","release"]}]},
+            group("OSCILLATORS  /  FILTER",["shape","chime","cutoff","resonance"]),
+            group("ENVELOPE",["attack","decay","sustain","release"])]}},
+        "pact_presets":[{"id":"warm","name":"Warm","params":{"cutoff":0.3}}]}));
+    settle(&mut d, &t);
+    let window = Win::Instrument("ember".into());
+    d.app.open_window(window.clone());
+    for _ in 0..4 {
+        d.frame(vec![]);
+    }
+    let t = token(&d);
+    click(&mut d, "preset-next-ember");
+    settle(&mut d, &t);
+    super::pages::motion::Film("preset-dense", 0).snap(&mut d, "");
+    let r = d.app.editor.windows.rect(&window).unwrap();
+    let last = at(&d, "pact-ember-param-release");
+    assert!(
+        r.contains(last + vec2(24., 48.)),
+        "last dial at {last:?} in {r:?}"
+    );
+}
+
+#[test]
+fn preset_browser_filters_factory_sounds_and_recalls_a_user_variation() {
+    let mut d = super::untitled::launch();
+    let t = token(&d);
+    assert!(d.app.edit(json!({
+        "op":"add_track","kind":"instrument","id":"acid","pact_source":SYNTH_SRC,
+        "pact_ui":{"width":340,"body":{"type":"knob","param":"tone/drive","radius":24}},
+        "pact_presets":[
+            {"id":"hush","name":"Hush","bank":"Bass","tags":["Muted"],"params":{"filter/cutoff":180.}},
+            {"id":"bite","name":"Bite","bank":"Bass","tags":["Bright"],"params":{"filter/cutoff":5800.}}
+        ]
+    })));
+    settle(&mut d, &t);
+    d.app.open_window(Win::Instrument("acid".into()));
+    for _ in 0..4 {
+        d.frame(vec![]);
+    }
+    let before = score(&d)["instruments"]["acid"].clone();
+    let t = token(&d);
+    click(&mut d, "preset-browse-acid");
+    d.frame(vec![]);
+    super::pages::motion::Film("preset-browser", 0).snap(&mut d, "");
+    d.frame(vec![Input::Text("Muted".into())]);
+    refresh_probes(&mut d);
+    assert!(d.app.pages.probes.contains_key("preset-item-factory:hush"));
+    assert!(!d.app.pages.probes.contains_key("preset-item-factory:bite"));
+    click(&mut d, "preset-item-factory:hush");
+    settle(&mut d, &t);
+    let instrument = |d: &Desktop| score(d)["instruments"]["acid"].clone();
+    assert_eq!(instrument(&d)["params"]["filter/cutoff"], 180.);
+    let t = token(&d);
+    drag(&mut d, "pact-acid-param-tone/drive", vec2(0., -24.));
+    settle(&mut d, &t);
+    let tweaked = instrument(&d);
+    assert_eq!(tweaked["preset"]["modified"], true);
+    assert!(texts(&mut d).iter().any(|s| s.contains("Hush *")));
+    let t = token(&d);
+    click(&mut d, "preset-save-acid");
+    d.frame(vec![]);
+    d.frame(vec![Input::Text("Velvet".into())]);
+    click(&mut d, "preset-save-bank");
+    d.frame(vec![Input::Text("Sketches".into())]);
+    click(&mut d, "preset-save-tags");
+    d.frame(vec![Input::Text("Warm, Slow".into())]);
+    super::pages::motion::Film("preset-save", 0).snap(&mut d, "");
+    click(&mut d, "preset-save-confirm");
+    d.saved();
+    assert_eq!(token(&d), t);
+    click(&mut d, "preset-reset-acid");
+    settle(&mut d, &t);
+    assert_eq!(instrument(&d)["params"], before["params"]);
+    let t = token(&d);
+    click(&mut d, "preset-prev-acid");
+    settle(&mut d, &t);
+    let saved = instrument(&d);
+    assert_eq!(saved["params"], tweaked["params"]);
+    assert_eq!(saved["preset"]["name"], "Velvet");
+    assert_eq!(saved["preset"]["source"], "user");
+    assert_eq!(saved["preset"]["modified"], false);
+    assert_eq!(saved["bundle_pin"], before["bundle_pin"]);
+    click(&mut d, "preset-browse-acid");
+    d.frame(vec![]);
+    click(&mut d, "preset-source-user");
+    d.app.pages.probes.clear();
+    let shown = texts(&mut d);
+    assert!(shown
+        .iter()
+        .any(|s| s.contains("Sketches") && s.contains("Warm, Slow")));
+    assert!(!d.app.pages.probes.contains_key("preset-item-factory:hush"));
+    d.key(Key::Escape, Modifiers::NONE);
+    refresh_probes(&mut d);
+    assert!(!d.app.pages.probes.contains_key("preset-close-acid"));
+    assert!(d
+        .app
+        .editor
+        .windows
+        .is_visible(&Win::Instrument("acid".into())));
+}
+
+#[test]
+fn preset_file_picker_handles_cancellation_and_rejects_incompatible_sounds_before_editing() {
+    let mut d = super::untitled::launch();
+    let t = token(&d);
+    d.app
+        .edit(json!({"op":"add_track","kind":"instrument","id":"acid","pact_source":SYNTH_SRC}));
+    settle(&mut d, &t);
+    d.app.open_window(Win::Instrument("acid".into()));
+    for _ in 0..4 {
+        d.frame(vec![]);
+    }
+    let t = token(&d);
+    let path = d.dir.path().join("Haze.pactpreset");
+    click(&mut d, "preset-save-acid");
+    d.frame(vec![]);
+    d.frame(vec![Input::Text("Haze".into())]);
+    click(&mut d, "preset-save-export");
+    refresh_probes(&mut d);
+    assert!(d.app.pages.probes.contains_key("preset-close-acid"));
+    d.app.probes.save_path = Some(path.clone());
+    click(&mut d, "preset-save-export");
+    d.saved();
+    assert!(path.is_file());
+    assert_eq!(token(&d), t);
+    click(&mut d, "preset-browse-acid");
+    d.frame(vec![]);
+    click(&mut d, "preset-open-file");
+    refresh_probes(&mut d);
+    assert!(d.app.pages.probes.contains_key("preset-close-acid"));
+    d.app.probes.open_path = Some(path.clone());
+    click(&mut d, "preset-open-file");
+    settle(&mut d, &t);
+    assert_eq!(score(&d)["instruments"]["acid"]["preset"]["name"], "Haze");
+    let t = token(&d);
+    d.app
+        .edit(json!({"op":"add_effect","track":"acid","slot":1,"pact_source":FX_SRC}));
+    settle(&mut d, &t);
+    d.app.open_window(Win::Effect("gain-drive".into()));
+    for _ in 0..4 {
+        d.frame(vec![]);
+    }
+    let t = token(&d);
+    click(&mut d, "preset-browse-gain-drive");
+    d.frame(vec![]);
+    d.app.probes.open_path = Some(path);
+    click(&mut d, "preset-open-file");
+    let labels = texts(&mut d);
+    assert!(
+        labels.iter().any(|s| s.contains("different plugin")),
+        "{labels:?}"
+    );
+    assert!(matches!(d.app.dialog, Dialog::None));
+    click(&mut d, "preset-close-gain-drive");
+    refresh_probes(&mut d);
+    assert!(d.app.pages.probes.contains_key("preset-browse-gain-drive"));
+    assert_eq!(token(&d), t);
+    assert!(d.app.unconfirmed.is_empty() && !d.app.pending());
+}
+
+#[test]
+fn rejected_preset_exports_are_reported_only_in_the_requesting_editor() {
+    let mut d = pact_song(SYNTH_SRC, "acid", 32);
+    d.app.open_window(Win::Instrument("acid".into()));
+    d.frame(vec![]);
+    let before = token(&d);
+    let file = d.dir.path().join("occupied");
+    std::fs::write(&file, b"keep").unwrap();
+    d.app.probes.save_path = Some(file.join("Draft.pactpreset"));
+    click(&mut d, "preset-save-acid");
+    d.frame(vec![Input::Text("Draft".into())]);
+    click(&mut d, "preset-save-export");
+    d.saved();
+    assert!(texts(&mut d).iter().any(|s| s == "Preset unavailable"));
+    assert!(matches!(d.app.dialog, Dialog::None));
+    assert_eq!(std::fs::read(file).unwrap(), b"keep");
+    assert_eq!(token(&d), before);
+    click(&mut d, "preset-close-acid");
+    refresh_probes(&mut d);
+    assert!(d.app.pages.probes.contains_key("preset-save-acid"));
+}
+
+#[test]
+fn preset_steps_change_an_effect_during_playback_and_undo_restores_it() {
+    let mut d = pact_song(SYNTH_SRC, "acid", 32);
+    let t = token(&d);
+    assert!(d.app.edit(json!({
+        "op":"add_effect","track":"acid","slot":1,"pact_source":FX_SRC,
+        "pact_presets":[{"id":"soft","name":"Soft","params":{"drive/boost":-12.}}]
+    })));
+    settle(&mut d, &t);
+    let effect = "gain-drive";
+    let before = score(&d)["effects"][effect].clone();
+    d.app.open_window(Win::Effect(effect.into()));
+    for _ in 0..4 {
+        d.frame(vec![]);
+    }
+    d.caught_up();
+    d.space();
+    d.wait(|s| s.playing());
+    let loud = rms(&d.pull(9600));
+    let t = token(&d);
+    click(&mut d, "preset-next-gain-drive");
+    settle(&mut d, &t);
+    d.caught_up();
+    assert!(d.app.playing());
+    assert_eq!(score(&d)["effects"][effect]["preset"]["id"], "factory:soft");
+    d.pull(4800);
+    assert!(rms(&d.pull(9600)) < loud * 0.5);
+    d.space();
+    super::mixer::undo(&mut d);
+    assert_eq!(score(&d)["effects"][effect], before);
+}
+
 #[test]
 fn automation_uses_the_pact_parameter_curve_and_allows_float_ramps() {
     let mut d = super::untitled::launch();
@@ -222,6 +589,7 @@ fn automation_search_in_a_plugin_finds_controls_missing_from_its_faceplate() {
         .probes
         .contains_key("pact-acid-param-filter/cutoff"));
     let before = token(&d);
+    click(&mut d, "preset-browse-acid");
     let menu = d.app.editor.windows.rect(&window).unwrap().left_top() + vec2(17., 12.);
     d.motion(menu);
     d.button(menu, true);
@@ -235,6 +603,8 @@ fn automation_search_in_a_plugin_finds_controls_missing_from_its_faceplate() {
     assert!(!items.iter().any(|s| s == "Tone · Drive"));
     d.key(Key::Enter, Modifiers::NONE);
     super::mixer::only_envelope(&mut d, "acid-instrument/filter/cutoff");
+    refresh_probes(&mut d);
+    assert!(d.app.pages.probes.contains_key("preset-close-acid"));
     assert_eq!(token(&d), before);
 }
 
@@ -552,7 +922,9 @@ fn pact_synth_and_effect_windows_render_oac_views_jit_surfaces_stock_ui_and_audi
         "pushing plugin_view should bring the Instrument window to the foreground"
     );
     assert_eq!(d.app.editor.track, "acid-sub");
+    d.app.pages.probes.clear();
     let jit_texts = texts(&mut d);
+    assert!(d.app.pages.probes.contains_key("preset-browse-acid-sub"));
     assert!(
         jit_texts.iter().any(|s| s == "Bass Punch")
             && jit_texts.iter().any(|s| s == "AGENT VIEW")

@@ -1,15 +1,15 @@
-use eframe::egui::{
-    self, pos2, vec2, Align, Align2, Color32, ComboBox, CornerRadius, FontId, Frame, Id, Layout,
-    Margin, Mesh, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Ui, Vec2,
+use egui::{
+    pos2, vec2, Align, Align2, Color32, ComboBox, CornerRadius, FontId, Frame, Id, Layout, Margin,
+    Mesh, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Ui, Vec2,
 };
 use oac_spec::{Manifest, ParamKind, ParamSpec};
 use oac_ui::{parse_hex_color, ResolvedTheme, SurfaceAction};
-use philoop_engine::pact::spec::{
-    DisplayKind, FaceplateHeader, FaceplateNode, FaceplateSpec, KnobStyle,
-};
+use pact_host::spec::{DisplayKind, FaceplateHeader, FaceplateNode, FaceplateSpec, KnobStyle};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::f32::consts::TAU;
+
+const MIN_KNOB_WIDTH: f32 = 68.;
 
 struct Palette {
     bg_top: Color32,
@@ -102,8 +102,69 @@ fn paint_vertical_gradient(
     }
 }
 
+pub(crate) fn render_title(ui: &mut Ui, h: &FaceplateHeader, data: &[f32], theme: &ResolvedTheme) {
+    let pal = &Palette::from_theme(theme);
+    Frame::NONE
+        .fill(pal.bg_top)
+        .inner_margin(Margin {
+            left: 11,
+            right: 11,
+            top: 5,
+            bottom: 0,
+        })
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.spacing_mut().item_spacing = vec2(9., 0.);
+            ui.horizontal(|ui| {
+                let (bar, _) = ui.allocate_exact_size(vec2(3.5, 24.0), Sense::hover());
+                let p = ui.painter();
+                if pal.glow {
+                    p.rect_filled(
+                        bar.expand(2.0),
+                        CornerRadius::same(2),
+                        alpha(pal.accent, 55),
+                    );
+                }
+                p.rect_filled(bar, CornerRadius::same(2), pal.accent);
+
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&h.title).strong().size(15.5).color(pal.text));
+                        if let Some(badge) = &h.badge {
+                            Frame::NONE
+                                .fill(alpha(pal.accent, 34))
+                                .stroke(Stroke::new(1.0_f32, alpha(pal.accent, 140)))
+                                .corner_radius(CornerRadius::same(3))
+                                .inner_margin(Margin::symmetric(5, 1))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(badge)
+                                            .size(9.5)
+                                            .strong()
+                                            .color(pal.accent_alt),
+                                    );
+                                });
+                        }
+                    });
+                    if let Some(sub) = &h.subtitle {
+                        ui.label(RichText::new(sub).size(10.0).color(pal.muted));
+                    }
+                });
+
+                if h.meter.is_some() {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let (r, _) = ui.allocate_exact_size(vec2(88.0, 14.0), Sense::hover());
+                        paint_horizontal_meter(ui.painter(), r, data, pal);
+                    });
+                }
+            });
+        });
+}
+
+/// Render the scrollable controls beneath the plugin's fixed header.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn render_faceplate(
+pub fn render_faceplate_body(
     ui: &mut Ui,
     spec: &FaceplateSpec,
     theme: &ResolvedTheme,
@@ -115,9 +176,12 @@ pub(super) fn render_faceplate(
     control: oac_ui::ControlFn<'_>,
 ) -> Vec<SurfaceAction> {
     let pal = Palette::from_theme(theme);
+    let compact = ui.clip_rect().height() < 460.
+        && matches!(&spec.body, FaceplateNode::Column { children, .. } if children.len() >= 3);
     let mut actions = Vec::new();
     let mut ctx = Ctx {
         pal: &pal,
+        compact,
         manifest,
         params,
         telemetry,
@@ -132,12 +196,18 @@ pub(super) fn render_faceplate(
     let desired_w = spec.width.map(|w| w.max(260.0)).unwrap_or(avail_w);
     let inner_w = (avail_w.max(desired_w.min(avail_w)) - 28.0).max(240.0);
 
-    Frame::NONE.inner_margin(Margin::same(14)).show(ui, |ui| {
+    let inset = if compact {
+        Margin::symmetric(10, 4)
+    } else {
+        Margin::same(14)
+    };
+    Frame::NONE.inner_margin(inset).show(ui, |ui| {
         ui.set_min_width(inner_w);
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
-            if let Some(header) = &spec.header {
-                ctx.header(ui, header);
+            if compact {
+                ui.spacing_mut().item_spacing.y = 3.;
+                ui.spacing_mut().interact_size.y = 18.;
             }
             ctx.node(ui, &spec.body);
         });
@@ -148,6 +218,7 @@ pub(super) fn render_faceplate(
 
 struct Ctx<'a, 'b, F: FnMut(&str, Pos2)> {
     pal: &'a Palette,
+    compact: bool,
     manifest: &'a Manifest,
     params: &'a BTreeMap<String, f64>,
     telemetry: &'a BTreeMap<String, Vec<f32>>,
@@ -180,73 +251,24 @@ impl<F: FnMut(&str, Pos2)> Ctx<'_, '_, F> {
             .clamp(spec.min, spec.max)
     }
 
-    fn header(&mut self, ui: &mut Ui, h: &FaceplateHeader) {
-        ui.horizontal(|ui| {
-            let (bar, _) = ui.allocate_exact_size(vec2(3.5, 24.0), Sense::hover());
-            let p = ui.painter();
-            if self.pal.glow {
-                p.rect_filled(
-                    bar.expand(2.0),
-                    CornerRadius::same(2),
-                    alpha(self.pal.accent, 55),
-                );
-            }
-            p.rect_filled(bar, CornerRadius::same(2), self.pal.accent);
-
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(&h.title)
-                            .strong()
-                            .size(15.5)
-                            .color(self.pal.text),
-                    );
-                    if let Some(badge) = &h.badge {
-                        Frame::NONE
-                            .fill(alpha(self.pal.accent, 34))
-                            .stroke(Stroke::new(1.0_f32, alpha(self.pal.accent, 140)))
-                            .corner_radius(CornerRadius::same(3))
-                            .inner_margin(Margin::symmetric(5, 1))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(badge)
-                                        .size(9.5)
-                                        .strong()
-                                        .color(self.pal.accent_alt),
-                                );
-                            });
-                    }
-                });
-                if let Some(sub) = &h.subtitle {
-                    ui.label(RichText::new(sub).size(10.0).color(self.pal.muted));
-                }
-            });
-
-            if let Some(meter_key) = h.meter.as_deref() {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let data = self
-                        .telemetry
-                        .get(meter_key)
-                        .map(Vec::as_slice)
-                        .unwrap_or(&[]);
-                    let (r, _) = ui.allocate_exact_size(vec2(88.0, 14.0), Sense::hover());
-                    paint_horizontal_meter(ui.painter(), r, data, self.pal);
-                });
-            }
-        });
-        let (sep, _) = ui.allocate_exact_size(vec2(ui.available_width(), 2.0), Sense::hover());
-        ui.painter().line_segment(
-            [sep.left_center(), sep.right_center()],
-            Stroke::new(1.0_f32, alpha(self.pal.border, 160)),
-        );
-    }
-
     fn node(&mut self, ui: &mut Ui, node: &FaceplateNode) {
         match node {
             FaceplateNode::Row { gap, children } => {
+                let knobs = self.compact
+                    && children.len() >= 3
+                    && children
+                        .iter()
+                        .all(|node| matches!(node, FaceplateNode::Knob { .. }));
+                let width = ui.available_width();
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing = vec2(*gap, *gap);
+                    if knobs && width.is_finite() {
+                        let count = children.len() as f32;
+                        let spare = (width - MIN_KNOB_WIDTH * count - gap * (count - 1.)).max(0.);
+                        ui.set_min_width(width);
+                        ui.add_space(spare / (2. * count));
+                        ui.spacing_mut().item_spacing.x += spare / count;
+                    }
                     for c in children {
                         self.node(ui, c);
                     }
@@ -254,7 +276,8 @@ impl<F: FnMut(&str, Pos2)> Ctx<'_, '_, F> {
             }
             FaceplateNode::Column { gap, children } => {
                 ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(*gap, *gap);
+                    ui.spacing_mut().item_spacing =
+                        vec2(*gap, if self.compact { gap.min(6.) } else { *gap });
                     for c in children {
                         self.node(ui, c);
                     }
@@ -294,12 +317,13 @@ impl<F: FnMut(&str, Pos2)> Ctx<'_, '_, F> {
                     .inner_margin(Margin {
                         left: 10,
                         right: 10,
-                        top: 9,
-                        bottom: 10,
+                        top: if self.compact { 4 } else { 9 },
+                        bottom: if self.compact { 5 } else { 10 },
                     })
                     .show(ui, |ui| {
                         ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                            ui.spacing_mut().item_spacing =
+                                vec2(8.0, if self.compact { 2. } else { 8. });
                             if let Some(t) = title.as_deref().filter(|s| !s.is_empty()) {
                                 ui.label(
                                     RichText::new(t).size(10.5).strong().color(self.pal.muted),
@@ -440,7 +464,7 @@ impl<F: FnMut(&str, Pos2)> Ctx<'_, '_, F> {
         color: Option<&str>,
     ) {
         let accent = self.pal.resolve_color(color, self.pal.accent);
-        let h = height.clamp(36.0, 240.0);
+        let h = height.clamp(36.0, if self.compact { 58. } else { 240. });
         let w = match kind {
             DisplayKind::Meter => 52.0,
             DisplayKind::Led => 44.0,
@@ -696,9 +720,9 @@ impl<F: FnMut(&str, Pos2)> Ctx<'_, '_, F> {
         ticks: bool,
         bipolar: bool,
     ) {
-        let r = radius.clamp(14.0, 42.0);
+        let r = radius.clamp(14.0, if self.compact { 20. } else { 42. });
         let dia = r * 2.0 + if ticks { 10.0 } else { 4.0 };
-        let cell_w = (dia + 18.0).max(68.0);
+        let cell_w = (dia + 18.0).max(MIN_KNOB_WIDTH);
         let accent = self.pal.resolve_color(color, self.pal.accent);
         let title = label.unwrap_or(&spec.name);
         let saved = self.param_val(spec);

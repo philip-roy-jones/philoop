@@ -337,6 +337,12 @@ impl Studio {
         if let Some(id) = ev.session {
             self.agent_event(id, &mut ev);
         }
+        if let (Some(win), Some(error)) = (&ev.rejected_preset, &ev.error) {
+            self.plugin_problem(win, error.clone());
+            if !ev.direct {
+                return;
+            }
+        }
         if ev.direct && !self.page_reply(&mut ev) {
             return;
         }
@@ -481,6 +487,9 @@ impl Studio {
         }
         if ev.saved_plugin.is_some() {
             self.editor.browser.refresh_library();
+        }
+        if ev.saved_preset.is_some() {
+            self.refresh_presets();
         }
         if let Some(e) = ev.error {
             if ev.load_id.is_some() || ev.save_finished {

@@ -13,11 +13,21 @@ use std::{
     path::{Path, PathBuf},
 };
 
-fn attach_presentation(
+mod presets;
+pub use pact::library::{read_preset, PresetEntry};
+pub(crate) use presets::{catalog_response, list_presets, load_preset_edits, save_preset};
+pub use presets::{preset_catalog, preset_command};
+
+fn configure_bundle(
     bundle: &mut PluginBundle,
     raw_ui: Option<&Value>,
     raw_theme: Option<&Value>,
+    presets: Option<&Value>,
 ) -> Result<()> {
+    if let Some(raw) = presets {
+        let bank = serde_json::from_value::<Vec<_>>(raw.clone()).context("Invalid pact_presets")?;
+        bundle.presets.extend(bank);
+    }
     if let Some(raw) = raw_theme.filter(|v| !v.is_null()) {
         let mut theme: ThemeSpec = serde_json::from_value(raw.clone())
             .context("Invalid modular OAC ThemeSpec (pact_theme)")?;
@@ -57,10 +67,11 @@ pub fn compile_op(cmd: &Value) -> Result<Value> {
     let source = field(cmd, "source")?;
     match lang::compile(source) {
         Ok(mut out) => {
-            attach_presentation(
+            configure_bundle(
                 &mut out.bundle,
                 cmd.get("pact_ui").or_else(|| cmd.get("ui")),
                 cmd.get("pact_theme").or_else(|| cmd.get("theme")),
+                cmd.get("pact_presets"),
             )?;
             let _ = pact::shared_engine()?.compile_bundle(&out.bundle)?;
             Ok(json!({
@@ -90,15 +101,13 @@ pub struct StagedBundle {
 /// Compile inline `source` or load/verify `file`, optionally attach a bespoke
 /// monolithic `pact_ui` faceplate and/or modular OAC `pact_theme`, serialize
 /// the `.pact` bundle, and choose a deduplicated `Plugins/<slug>.pact` path.
-#[allow(clippy::too_many_arguments)]
 pub fn stage_bundle(
     root: &Path,
     files: &Value,
     folders: &[&Path],
     source: Option<&str>,
     file: Option<&Path>,
-    pact_ui: Option<&Value>,
-    pact_theme: Option<&Value>,
+    cmd: &Value,
 ) -> Result<StagedBundle> {
     ensure!(
         source.is_some() ^ file.is_some(),
@@ -114,11 +123,20 @@ pub fn stage_bundle(
     } else {
         pact::load_bundle(file.unwrap())?
     };
-    attach_presentation(&mut bundle, pact_ui, pact_theme)?;
+    configure_bundle(
+        &mut bundle,
+        cmd.get("pact_ui"),
+        cmd.get("pact_theme"),
+        cmd.get("pact_presets"),
+    )?;
 
     pact::shared_engine()?.compile_bundle(&bundle)?;
 
     let bytes = serde_json::to_vec(&bundle)?;
+    ensure!(
+        bytes.len() <= pact::MAX_BUNDLE_BYTES,
+        "PACT bundle too large"
+    );
     let mut temp = song_file(root)?;
     temp.write_all(&bytes)?;
     temp.as_file().sync_all()?;
@@ -177,18 +195,23 @@ pub fn node_spec(
     pact::apply_bundle_and_spec_state(&mut inst, bundle, None, None)?;
     pact::apply_spec_state(&mut inst, initial_state, initial_params)?;
 
-    let params = inst.writable_params()?;
-    let state = inst.get_state()?;
-
-    Ok(json!({
+    let (state, params) = inst.snapshot_sound(initial_state.or(bundle.default_state.as_ref()))?;
+    let mut spec = json!({
         "op": "pact",
         "files": { "bundle": rel_path },
         "params": Value::Object(params),
-        "state": state,
-    }))
+    });
+    if !state.is_null() {
+        spec["state"] = state;
+    }
+    Ok(spec)
 }
 
 fn resolve_target<'a>(score: &'a Value, cmd: &Value) -> Result<(&'static str, String, &'a Value)> {
+    ensure!(
+        cmd.get("track").is_some() ^ cmd.get("effect").is_some(),
+        "Specify either track or effect"
+    );
     let track = cmd.get("track").and_then(Value::as_str);
     let effect = cmd.get("effect").and_then(Value::as_str);
     match (track, effect) {
@@ -282,6 +305,8 @@ pub fn inspect_op(root: Option<&Path>, view: Option<&Value>, cmd: &Value) -> Res
     let auto = oac::auto_view(&bundle.manifest);
     report["collection"] = json!(collection);
     report["id"] = json!(id);
+    report["preset"] = spec["preset"].clone();
+    report["factory_presets"] = json!(bundle.presets.len());
     report["has_monolithic_ui"] = json!(has_monolithic);
     report["ui_mode"] = json!(ui_mode);
     report["active_view"] = active_view;
@@ -322,13 +347,42 @@ pub fn set_edits(root: &Path, view: &Value, cmd: &Value) -> Result<Vec<Value>> {
     pact::apply_bundle_and_spec_state(&mut inst, &bundle, spec.get("state"), spec.get("params"))?;
     pact::apply_spec_state(&mut inst, new_state, new_params)?;
 
-    let next_state = inst.get_state()?;
-    let next_params = inst.writable_params()?;
+    let (next_state, next_params) = inst.snapshot_sound(
+        new_state
+            .or(spec.get("state"))
+            .or(bundle.default_state.as_ref()),
+    )?;
 
-    Ok(vec![
-        json!({"path": [collection, id, "params"], "value": Value::Object(next_params)}),
-        json!({"path": [collection, id, "state"], "value": next_state}),
-    ])
+    Ok(sound_edits(
+        collection,
+        &id,
+        spec,
+        next_params,
+        next_state,
+        None,
+    ))
+}
+
+fn sound_edits(
+    collection: &str,
+    id: &str,
+    spec: &Value,
+    params: serde_json::Map<String, Value>,
+    state: Value,
+    preset: Option<Value>,
+) -> Vec<Value> {
+    let mut edits = Vec::new();
+    for (key, value) in [("params", Value::Object(params)), ("state", state)] {
+        if value.is_null() && spec.get(key).is_some() {
+            edits.push(json!({"path":[collection,id,key]}));
+        } else if spec[key] != value {
+            edits.push(json!({"path":[collection,id,key],"value":value}));
+        }
+    }
+    if let Some(value) = preset.filter(|v| !edits.is_empty() || *v != spec["preset"]) {
+        edits.push(json!({"path":[collection,id,"preset"],"value":value}));
+    }
+    edits
 }
 
 /// Run a semantic OAC/PACT tool and return `(tool_reply, updated_state, score_edits)`.
@@ -340,10 +394,7 @@ pub fn tool_edits(root: &Path, view: &Value, cmd: &Value) -> Result<(Value, Valu
     ensure!(args.is_object(), "tool arguments must be a JSON object");
     let (reply, next_state, next_params) =
         pact::invoke_bundle_tool(&bundle, spec.get("state"), spec.get("params"), tool, &args)?;
-    let edits = vec![
-        json!({"path": [collection, id, "params"], "value": Value::Object(next_params)}),
-        json!({"path": [collection, id, "state"], "value": next_state.clone()}),
-    ];
+    let edits = sound_edits(collection, &id, spec, next_params, next_state.clone(), None);
     Ok((reply, next_state, edits))
 }
 
@@ -398,24 +449,11 @@ pub fn ensure_effect(bundle: &PluginBundle) -> Result<()> {
 /// `default_state` and `manifest.params[*].default` so the plugin opens with
 /// those exact dialed-in settings in any future project.
 pub fn save_op(root: &Path, view: &Value, cmd: &Value, songs: &[&Path]) -> Result<Value> {
-    for field in ["path", "library_dir", "name"] {
-        if let Some(value) = cmd.get(field) {
-            ensure!(
-                value.as_str().is_some_and(|s| !s.trim().is_empty()),
-                "Expected nonblank {field}"
-            );
-        }
-    }
+    validate_destination(cmd)?;
     ensure!(
-        cmd.get("path").is_none() || cmd.get("library_dir").is_none(),
-        "Choose path or library_dir"
+        cmd.get("bake_state").is_none_or(Value::is_boolean),
+        "Expected boolean bake_state"
     );
-    for field in ["overwrite", "bake_state"] {
-        ensure!(
-            cmd.get(field).is_none_or(Value::is_boolean),
-            "Expected boolean {field}"
-        );
-    }
     let (collection, id, spec) = resolve_target(&view["score"], cmd)?;
     let mut bundle = load_verified_bundle(root, view, spec)?;
 
@@ -450,52 +488,92 @@ pub fn save_op(root: &Path, view: &Value, cmd: &Value, songs: &[&Path]) -> Resul
             spec.get("state"),
             spec.get("params"),
         )?;
-        let baked = inst.get_state()?;
+        let (baked, params) =
+            inst.snapshot_sound(spec.get("state").or(bundle.default_state.as_ref()))?;
         for p in bundle.manifest.params.iter_mut().filter(|p| !p.readonly) {
-            if let Ok(val) = inst.get_param(p.id) {
+            if let Some(val) = params[&p.key].as_f64() {
                 p.default = val.clamp(p.min, p.max);
             }
         }
-        bundle.default_state = Some(baked);
+        bundle.default_state = (!baked.is_null()).then_some(baked);
     }
 
     pact::shared_engine()?.compile_bundle(&bundle)?;
 
-    let overwrite = cmd
-        .get("overwrite")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let explicit_path = cmd
-        .get("path")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let (dest, to_library) = destination(cmd, &bundle.manifest.name)?;
+    let bytes = serde_json::to_vec(&bundle)?;
+    ensure!(
+        bytes.len() <= pact::MAX_BUNDLE_BYTES,
+        "PACT bundle too large"
+    );
+    let dest = publish(dest, to_library, cmd["overwrite"] == true, &bytes, songs)?;
+    let status = if to_library {
+        format!("Saved {} to Library", bundle.manifest.name)
+    } else {
+        format!("Exported {}", bundle.manifest.name)
+    };
+    Ok(json!({
+        "saved": true,
+        "saved_plugin": dest,
+        "path": dest,
+        "name": bundle.manifest.name,
+        "category": bundle.manifest.category,
+        "baked": bake_state,
+        "collection": collection,
+        "id": id,
+        "status": status,
+    }))
+}
 
-    let (dest, to_library) = if let Some(raw_path) = explicit_path {
-        let mut dest = PathBuf::from(raw_path);
-        let has_pact_ext = dest
+fn validate_destination(cmd: &Value) -> Result<()> {
+    for key in ["path", "library_dir", "name"] {
+        if let Some(value) = cmd.get(key) {
+            ensure!(
+                value.as_str().is_some_and(|s| !s.trim().is_empty()),
+                "Expected nonblank {key}"
+            );
+        }
+    }
+    ensure!(
+        cmd.get("path").is_none() || cmd.get("library_dir").is_none(),
+        "Choose path or library_dir"
+    );
+    ensure!(
+        cmd.get("overwrite").is_none_or(Value::is_boolean),
+        "Expected boolean overwrite"
+    );
+    Ok(())
+}
+
+fn library(cmd: &Value) -> Result<PathBuf> {
+    match cmd.get("library_dir") {
+        Some(_) => Ok(PathBuf::from(field(cmd, "library_dir")?.trim())),
+        None => Ok(crate::home()?.join("Plugins")),
+    }
+}
+
+fn destination(cmd: &Value, name: &str) -> Result<(PathBuf, bool)> {
+    if let Some(raw_path) = cmd["path"].as_str() {
+        let mut dest = PathBuf::from(raw_path.trim());
+        if !dest
             .extension()
             .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("pact"));
-        if !has_pact_ext {
+            .is_some_and(|e| e.eq_ignore_ascii_case("pact"))
+        {
             let mut os = dest.into_os_string();
             os.push(".pact");
             dest = PathBuf::from(os);
         }
-        (dest, false)
+        Ok((dest, false))
     } else {
-        let folder = match cmd["library_dir"].as_str() {
-            Some(dir) => PathBuf::from(dir.trim()),
-            None => crate::home()?.join("Plugins"),
-        };
-        let slug = key(&bundle.manifest.name, "plugin", |_| false);
-        (folder.join(format!("{slug}.pact")), true)
-    };
-    philoop_engine::batch::project::editable(&dest)?;
-    let parent = dest
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+        let folder = library(cmd)?;
+        let slug = key(name, "plugin", |_| false);
+        Ok((folder.join(format!("{slug}.pact")), true))
+    }
+}
+
+fn check_destination(dest: &Path, overwrite: bool, songs: &[&Path]) -> Result<()> {
+    philoop_engine::batch::project::editable(dest)?;
     if overwrite && dest.try_exists()? {
         let resolved = dest.canonicalize()?;
         philoop_engine::batch::project::editable(&resolved)?;
@@ -517,9 +595,24 @@ pub fn save_op(root: &Path, view: &Value, cmd: &Value, songs: &[&Path]) -> Resul
             }
         }
     }
+    Ok(())
+}
+
+fn publish(
+    dest: PathBuf,
+    to_library: bool,
+    overwrite: bool,
+    bytes: &[u8],
+    songs: &[&Path],
+) -> Result<PathBuf> {
+    check_destination(&dest, overwrite, songs)?;
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    tmp.write_all(&serde_json::to_vec(&bundle)?)?;
+    tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
     let mut candidate = dest.clone();
     let mut number = 1u64;
@@ -540,29 +633,13 @@ pub fn save_op(root: &Path, view: &Value, cmd: &Value, songs: &[&Path]) -> Resul
                 tmp = e.file;
                 number += 1;
                 candidate = parent.join(format!(
-                    "{}_{number}.pact",
-                    dest.file_stem().unwrap().to_string_lossy()
+                    "{}_{number}.{}",
+                    dest.file_stem().unwrap().to_string_lossy(),
+                    dest.extension().unwrap().to_string_lossy()
                 ));
             }
             Err(e) => bail!("Could not write {}: {}", candidate.display(), e.error),
         }
     }
-    let dest = candidate;
-
-    let status = if to_library {
-        format!("Saved {} to Library", bundle.manifest.name)
-    } else {
-        format!("Exported {}", bundle.manifest.name)
-    };
-    Ok(json!({
-        "saved": true,
-        "saved_plugin": dest,
-        "path": dest,
-        "name": bundle.manifest.name,
-        "category": bundle.manifest.category,
-        "baked": bake_state,
-        "collection": collection,
-        "id": id,
-        "status": status,
-    }))
+    Ok(candidate)
 }

@@ -61,6 +61,7 @@ pub fn apply_edits(score: &Value, edits: &[Value]) -> Result<Value> {
     let mut next = score.clone();
     apply(&mut next, edits)?;
     preserve_numbers(score, &mut next);
+    crate::parameter::pact::mark_modified(score, &mut next, edits);
     Ok(next)
 }
 fn apply(score: &mut Value, edits: &[Value]) -> Result<()> {

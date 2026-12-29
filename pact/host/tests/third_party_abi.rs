@@ -1,4 +1,4 @@
-use pact_host::{HostConfig, PactEngine};
+use pact_host::{sound, HostConfig, PactEngine};
 use pact_spec::{
     abi::{
         exports, ABI_VERSION, ERR_BUFFER_TOO_SMALL, ERR_INTERNAL, ERR_INVALID_ARG, ERR_NOT_FOUND,
@@ -280,8 +280,7 @@ fn build_third_party_gain_wasm(manifest_json: &[u8]) -> Vec<u8> {
     module.finish()
 }
 
-#[test]
-fn third_party_wasm_conforms_to_pact_abi_v1_format_transport_and_core_ref() {
+fn third_party_gain_bundle() -> PluginBundle {
     let manifest = Manifest {
         id: "com.thirdparty.gain".into(),
         name: "Third-Party Gain".into(),
@@ -330,8 +329,12 @@ fn third_party_wasm_conforms_to_pact_abi_v1_format_transport_and_core_ref() {
 
     let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
     let wasm = build_third_party_gain_wasm(&manifest_bytes);
+    PluginBundle::from_wasm(manifest, &wasm).unwrap()
+}
 
-    let mut bundle = PluginBundle::from_wasm(manifest, &wasm).unwrap();
+#[test]
+fn third_party_wasm_conforms_to_pact_abi_v1_format_transport_and_core_ref() {
+    let mut bundle = third_party_gain_bundle();
     bundle.redistributable = false;
     let core_ref = bundle.core_ref(Some("Stems/gain-frozen.wav".into()));
     assert_eq!(core_ref.id, "com.thirdparty.gain");
@@ -379,6 +382,47 @@ fn third_party_wasm_conforms_to_pact_abi_v1_format_transport_and_core_ref() {
     assert!((out_r[0] - (-0.5)).abs() < 1e-6);
 }
 
+#[test]
+fn a_host_can_play_a_preset_then_capture_the_live_controls_between_blocks() -> anyhow::Result<()> {
+    let mut bundle = third_party_gain_bundle();
+    bundle.manifest.params[0].default = 1.5;
+    bundle.default_state = Some(serde_json::json!({"params":{"gain":2.0}}));
+    let engine = PactEngine::new(HostConfig::default())?;
+    let mut defaults = sound::instantiate_preset(&engine, &bundle, None, 44_100., 64)?;
+    assert_eq!(defaults.get_param(0)?, 2.);
+    let mut patch = pact_spec::Preset {
+        id: "quiet".into(),
+        name: "Quiet".into(),
+        params: [("gain".into(), 0.5)].into(),
+        ..Default::default()
+    };
+    let mut inst = sound::instantiate_preset(&engine, &bundle, Some(&patch), 96_000., 64)?;
+    assert_eq!(inst.sample_rate(), 96_000.);
+    assert_eq!(inst.max_block(), 64);
+    let mut l = [0.; 16];
+    let mut r = [0.; 16];
+    inst.process(
+        &[&[0.25; 16], &[-0.5; 16]],
+        &mut [&mut l, &mut r],
+        16,
+        &[],
+        &Transport::default(),
+    )?;
+    assert_eq!(l, [0.125; 16]);
+    assert_eq!(r, [-0.25; 16]);
+    inst.set_param(0, 0.75)?;
+    let captured = sound::capture_instance(&mut inst, patch.clone())?;
+    assert_eq!(captured.params["gain"], 0.75);
+    let (state, params) = sound::recall_preset(&engine, &bundle, Some(&captured))?;
+    assert_eq!(state["params"]["gain"], 0.75);
+    assert_eq!(params["gain"], 0.75);
+    patch.params.insert("gain".into(), 5.);
+    assert!(sound::instantiate_preset(&engine, &bundle, Some(&patch), 96_000., 64).is_err());
+    assert_eq!(inst.get_param(0)?, 0.75);
+    assert_eq!(defaults.get_param(0)?, 2.);
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 struct Recorder {
     version: u32,
@@ -388,6 +432,7 @@ struct Recorder {
     track_info: bool,
     guest_alloc: bool,
     describe_traps: bool,
+    getter_only: bool,
 }
 
 impl Default for Recorder {
@@ -400,6 +445,7 @@ impl Default for Recorder {
             track_info: true,
             guest_alloc: false,
             describe_traps: false,
+            getter_only: false,
         }
     }
 }
@@ -503,7 +549,11 @@ fn recorder_wasm(manifest_json: &[u8], r: Recorder) -> Vec<u8> {
     if r.track_info {
         exports_sec.export(exports::SET_TRACK_INFO, ExportKind::Func, 10);
     }
-    exports_sec.export(exports::SET_STATE, ExportKind::Func, 11);
+    if r.getter_only {
+        exports_sec.export(exports::GET_STATE, ExportKind::Func, 2);
+    } else {
+        exports_sec.export(exports::SET_STATE, ExportKind::Func, 11);
+    }
     module.section(&exports_sec);
 
     let count = |f: &mut Function, global: u32| {
@@ -799,6 +849,51 @@ fn recorder(r: Recorder) -> anyhow::Result<pact_host::PactInstance> {
     engine
         .compile(&wasm)?
         .instantiate(48_000.0, 512, None, None)
+}
+
+#[test]
+fn custom_preset_state_belongs_to_the_guest_even_with_a_params_field() -> anyhow::Result<()> {
+    let manifest = recorder_manifest();
+    let wasm = recorder_wasm(&manifest, Recorder::default());
+    let mut bundle = PluginBundle::from_wasm(serde_json::from_slice(&manifest)?, &wasm).unwrap();
+    bundle.presets.push(pact_spec::Preset {
+        id: "custom".into(),
+        name: "Custom".into(),
+        state: Some(serde_json::json!({"params":"private", "table":[1,2,3]})),
+        ..Default::default()
+    });
+    let engine = PactEngine::new(HostConfig::default())?;
+    let core = engine.compile_bundle(&bundle)?;
+    assert!(core.has_state_setter());
+    assert!(!core.has_state_getter());
+    let mut inst = core.instantiate(48_000., 128, None, None)?;
+    assert!(inst.snapshot_sound(None)?.0.is_null());
+    let patch = bundle.presets[0].state.as_ref().unwrap();
+    inst.set_state(patch)?;
+    assert_eq!(&inst.snapshot_sound(Some(patch))?.0, patch);
+    assert_eq!(&inst.snapshot_sound(None)?.0, patch);
+    let captured = sound::capture_instance(&mut inst, bundle.presets[0].clone())?;
+    let (recalled, params) = sound::recall_preset(&engine, &bundle, Some(&captured))?;
+    assert_eq!(&recalled, patch);
+    assert!(params.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_getter_without_a_setter_keeps_telemetry_out_of_the_preset() -> anyhow::Result<()> {
+    let mut inst = recorder(Recorder {
+        getter_only: true,
+        ..Recorder::default()
+    })?;
+    assert_eq!(inst.get_state()?["id"], "com.thirdparty.recorder");
+    let metadata = pact_spec::Preset {
+        id: "init".into(),
+        name: "Init".into(),
+        ..Default::default()
+    };
+    let preset = sound::capture_instance(&mut inst, metadata)?;
+    assert_eq!(preset.state.unwrap(), serde_json::json!({"params":{}}));
+    Ok(())
 }
 
 #[test]

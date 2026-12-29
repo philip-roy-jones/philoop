@@ -5,7 +5,6 @@ use authoring_bridge::Pages;
 use std::collections::{BTreeSet, HashMap};
 
 mod browser;
-mod faceplate;
 mod instrument;
 mod mixer;
 mod parameter;
@@ -1145,6 +1144,7 @@ impl Studio {
             self.ctx.request_repaint();
         }
         self.fl_follow();
+        self.retain_plugin_editors();
     }
 }
 

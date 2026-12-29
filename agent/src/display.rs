@@ -218,14 +218,10 @@ pub fn song(path: &Path, view: &Value) -> Result<Value> {
                     }
                 }
                 if node["op"] == "pact" {
-                    if let Some(lanes) = node.get("automation") {
-                        data["score"][kind][id]["automation"] = lanes.clone();
-                    }
-                    if let Some(s) = node.get("state") {
-                        data["score"][kind][id]["state"] = s.clone();
-                    }
-                    if let Some(v) = node.get("view") {
-                        data["score"][kind][id]["view"] = v.clone();
+                    for key in ["automation", "state", "view", "preset"] {
+                        if let Some(value) = node.get(key) {
+                            data["score"][kind][id][key] = value.clone();
+                        }
                     }
                     if let Some(f) = node.get("files") {
                         data["score"][kind][id]["files"] = f.clone();
@@ -982,6 +978,7 @@ fn song_projection_keeps_pact_controls_and_pins_without_executable_content() -> 
     let plugin = json!({
         "op": "pact", "params": {"gain": 0.5}, "state": {"gain": 0.75},
         "files": {"bundle": "gain.pact"}, "view": "compact",
+        "preset": {"id":"factory:soft","source":"factory","name":"Soft","modified":false},
         "wasm_b64": "executable-sentinel", "artifact": "compiler-sentinel"
     });
     let view = json!({
@@ -999,6 +996,7 @@ fn song_projection_keeps_pact_controls_and_pins_without_executable_content() -> 
         assert_eq!(node["params"], plugin["params"]);
         assert_eq!(node["state"], plugin["state"]);
         assert_eq!(node["view"], plugin["view"]);
+        assert_eq!(node["preset"], plugin["preset"]);
         assert_eq!(node["bundle_pin"], "bundle-pin");
     }
     let serialized = serde_json::to_string(&projected)?;

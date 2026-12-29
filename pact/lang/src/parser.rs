@@ -3,7 +3,7 @@ use crate::{
     diag::{Diagnostic, SourceMap, Span},
     lexer::{Token, TokenKind},
 };
-use pact_spec::{ParamCurve, ParamKind, PluginCategory, TelemetryKind};
+use pact_spec::{ParamCurve, ParamKind, PluginCategory, Preset, TelemetryKind};
 
 pub fn parse(tokens: &[Token], map: &SourceMap<'_>) -> Result<Program, Vec<Diagnostic>> {
     let mut p = Parser {
@@ -175,7 +175,8 @@ impl<'a> Parser<'a> {
                     | TokenKind::Voice
                     | TokenKind::Fn
                     | TokenKind::Tool
-            ) {
+            ) || matches!(&self.cur().kind, TokenKind::Ident(s) if s == "preset")
+            {
                 break;
             }
             self.advance();
@@ -185,6 +186,7 @@ impl<'a> Parser<'a> {
     fn parse_program(&mut self) -> Option<Program> {
         let mut plugin: Option<PluginHeader> = None;
         let mut params = Vec::new();
+        let mut presets = Vec::new();
         let mut telemetry = Vec::new();
         let mut state = Vec::new();
         let mut voice: Option<VoiceBlock> = None;
@@ -209,6 +211,10 @@ impl<'a> Parser<'a> {
                 },
                 TokenKind::Param => match self.parse_param() {
                     Ok(p) => params.push(p),
+                    Err(()) => self.sync_top_level(),
+                },
+                TokenKind::Ident(ref s) if s == "preset" => match self.parse_preset() {
+                    Ok(p) => presets.push(p),
                     Err(()) => self.sync_top_level(),
                 },
                 TokenKind::Telemetry => match self.parse_telemetry() {
@@ -249,7 +255,7 @@ impl<'a> Parser<'a> {
                             "unexpected token `{}` at top level",
                             describe_token(&tok.kind)
                         ),
-                        Some("expected `plugin`, `param`, `telemetry`, `state`, `voice`, `fn`, or `tool`".into()),
+                        Some("expected `plugin`, `param`, `preset`, `telemetry`, `state`, `voice`, `fn`, or `tool`".into()),
                     );
                     self.advance();
                     self.sync_top_level();
@@ -260,6 +266,7 @@ impl<'a> Parser<'a> {
         plugin.map(|plugin| Program {
             plugin,
             params,
+            presets,
             telemetry,
             state,
             voice,
@@ -360,6 +367,73 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn parse_preset(&mut self) -> Result<PresetDecl, ()> {
+        self.advance();
+        let (id, span) = self.expect_str("preset id")?;
+        self.expect(&TokenKind::LParen, "`(`")?;
+        let mut metadata = Preset {
+            id,
+            name: self.expect_str("preset name")?.0,
+            ..Preset::default()
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        while self.eat(&TokenKind::Comma) && !self.check(&TokenKind::RParen) {
+            let (key, at) = self.expect_ident("preset property")?;
+            self.expect(&TokenKind::Colon, "`:`")?;
+            if !seen.insert(key.clone()) {
+                self.error(at, format!("duplicate preset property `{key}`"), None);
+            }
+            match key.as_str() {
+                "bank" => metadata.bank = self.expect_str("bank")?.0,
+                "author" => metadata.author = self.expect_str("author")?.0,
+                "description" => metadata.description = self.expect_str("description")?.0,
+                "tags" => metadata.tags = self.string_list("tag")?,
+                _ => {
+                    self.error(at, format!("unknown preset property `{key}`"), None);
+                    return Err(());
+                }
+            }
+        }
+        self.expect(&TokenKind::RParen, "`)`")?;
+        self.expect(&TokenKind::LBrace, "`{`")?;
+        let mut assignments = Vec::new();
+        while !self.check(&TokenKind::RBrace) && !self.at_eof() {
+            let (param, at) = self.expect_ident("preset parameter")?;
+            self.expect(&TokenKind::Eq, "`=`")?;
+            assignments.push((param, self.param_literal()?, at));
+            self.expect(&TokenKind::Semi, "`;`")?;
+        }
+        self.expect(&TokenKind::RBrace, "`}`")?;
+        Ok(PresetDecl {
+            metadata,
+            assignments,
+            span,
+        })
+    }
+
+    fn string_list(&mut self, what: &str) -> Result<Vec<String>, ()> {
+        self.expect(&TokenKind::LBracket, "`[`")?;
+        let mut values = Vec::new();
+        while !self.check(&TokenKind::RBracket) && !self.at_eof() {
+            values.push(self.expect_str(what)?.0);
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RBracket, "`]`")?;
+        Ok(values)
+    }
+
+    fn param_literal(&mut self) -> Result<f64, ()> {
+        if self.eat(&TokenKind::True) {
+            Ok(1.0)
+        } else if self.eat(&TokenKind::False) {
+            Ok(0.0)
+        } else {
+            Ok(self.parse_signed_number()?.0)
+        }
+    }
+
     fn parse_param(&mut self) -> Result<ParamDecl, ()> {
         let start = self.expect(&TokenKind::Param, "`param`")?;
         let (name, _) = self.expect_ident("parameter name")?;
@@ -368,17 +442,7 @@ impl<'a> Parser<'a> {
         let (kind, mut unit) = self.parse_param_type()?;
         self.expect(&TokenKind::Eq, "`=`")?;
 
-        let default = match self.cur().kind {
-            TokenKind::True => {
-                self.advance();
-                1.0
-            }
-            TokenKind::False => {
-                self.advance();
-                0.0
-            }
-            _ => self.parse_signed_number()?.0,
-        };
+        let default = self.param_literal()?;
 
         let mut min = 0.0;
         let mut max = 1.0;
@@ -421,14 +485,7 @@ impl<'a> Parser<'a> {
                         }
                         "labels" => {
                             self.expect(&TokenKind::Colon, "`:`")?;
-                            self.expect(&TokenKind::LBracket, "`[`")?;
-                            while !self.check(&TokenKind::RBracket) && !self.at_eof() {
-                                labels.push(self.expect_str("label")?.0);
-                                if !self.eat(&TokenKind::Comma) {
-                                    break;
-                                }
-                            }
-                            self.expect(&TokenKind::RBracket, "`]`")?;
+                            labels.extend(self.string_list("label")?);
                         }
                         _ => {
                             self.error(

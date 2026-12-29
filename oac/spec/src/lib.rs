@@ -4,10 +4,12 @@
 //!
 //! Works identically across VST3, CLAP, AU, and PACT audio plugins. Zero Wasm,
 //! audio-device, or GUI-framework dependencies.
+mod auto;
 pub mod manifest;
 pub mod theme;
 pub mod view;
 
+pub use auto::auto_view;
 pub use manifest::{
     BusSpec, Capabilities, Manifest, ParamCurve, ParamKind, ParamSpec, PluginCategory,
     TelemetryKind, TelemetrySpec, ToolSpec, MAX_CHANNELS, MAX_TELEMETRY_FLOATS,
