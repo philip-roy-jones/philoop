@@ -282,7 +282,7 @@ fn external_refresh_requests_coalesce_and_follow_a_burst_without_errors() {
     assert!(d.app.pages.failed.is_empty(), "{}", d.app.pages.failed);
     assert_eq!(d.app.song.as_ref().unwrap().tracks[0].gain, 0.25);
     d.space();
-    compare(&d.pull(128), &d.reference()[..128]);
+    compare(&d.pull(128), &d.prefix(128));
 }
 
 #[test]
@@ -303,7 +303,7 @@ fn failed_refresh_banner_clears_on_recovery_while_preserving_unconfirmed_edits()
     assert!(!d.app.pages.needs_refresh);
     assert!(d.app.pages.failed.is_empty(), "{}", d.app.pages.failed);
     d.space();
-    compare(&d.pull(128), &d.reference()[..128]);
+    compare(&d.pull(128), &d.prefix(128));
     d.space();
 
     d.app.unconfirmed.push(json!({"edit": {"op": "tempo"}}));

@@ -133,7 +133,7 @@ fn publish(target: Snapshot<'_>) -> Result<Published> {
     let mut created_dirs: Vec<PathBuf> = vec![];
     let sync = (|| -> Result<Published> {
         let (mut staged, identity) = {
-            let mut snap_db = open_database(&snap, false)?;
+            let mut snap_db = open_database(&snap, Access::Read)?;
             let tx = snap_db.transaction()?;
             let admission::Verified { identity, pins, .. } = admission::verify(&tx, 0)?;
             if let Snapshot::Existing(song) = target {

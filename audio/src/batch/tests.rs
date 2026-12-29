@@ -256,6 +256,7 @@ fn refuse_invalid_bases_before_publishing_any_output() -> Result<()> {
         }
         Ok(files)
     }
+    let patch = sha(&std::env::current_exe()?)?;
     for retention in ["all", "targets", "metrics"] {
         let root = tempfile::tempdir()?;
         let scratch = tempfile::tempdir()?;
@@ -265,6 +266,8 @@ fn refuse_invalid_bases_before_publishing_any_output() -> Result<()> {
         req["project"]["frames"] = json!(7);
         let store = root.path().join("store");
         let mut run = native(req.clone())?;
+        assert_eq!(run["environment"]["patch_sha256"], patch);
+        req["environment"]["patch_sha256"] = json!(patch);
         run.as_object_mut().unwrap().remove("storage");
         for node in run["nodes"].as_object_mut().unwrap().values_mut() {
             node.as_object_mut().unwrap().remove("computed_frames");

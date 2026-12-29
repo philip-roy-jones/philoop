@@ -704,6 +704,8 @@ enum Run {
 impl Run {
     fn revoke(self) {
         if let Self::Listening(file, scope, child) = self {
+            // EXTERNAL: A concurrent fork can keep the locked file open until exec.
+            let _ = file.unlock();
             drop(file);
             let _ = fs::remove_file(&scope);
             let _ = fs::remove_dir_all(scope.with_file_name("mcp").join("audio"));
@@ -1370,6 +1372,7 @@ fn natural_exit_ends_listening_without_an_authoring_poll() -> Result<()> {
     let lock = dir.path().join("owner.lock");
     let owner = fs::File::create_new(&lock)?;
     owner.try_lock()?;
+    let _inherited_by_fork = owner.try_clone()?;
     fs::write(&scope, b"{}")?;
     let mut c = program(&env::current_exe()?);
     c.arg("--list");

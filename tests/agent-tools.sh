@@ -18,6 +18,9 @@ for made in 'return 1' ':' 'echo /' 'echo "$root"' 'echo "$root/tools"'; do
 done
 scratch=$(fresh) || { echo 'agent tools: could not make a scratch folder' >&2; exit 1; }
 
+# The guard only inspects strings. Run it during the process lifetime checks.
+(
+failures=0
 guard() { git -c "alias.philoop-guard=!awk -f hooks/guard.awk" philoop-guard; }
 # A request for one shell command, escaped as JSON by awk: bash 3.2 on macOS
 # doesn't double backslashes in ${s//\\/\\\\}.
@@ -198,6 +201,9 @@ expect allow \
 [ "$(printf '{"tool_input":{"command":"taskkill /F /IM cargo.exe \\u0026\\u0026 echo"}}' | decision)" = deny ] ||
     fail 'guard should decode \u escapes'
 [ -z "$(printf '{"tool_name":"Bash","tool_input":{}}' | guard)" ] || fail 'guard should allow a request without a command'
+[ "$failures" -eq 0 ]
+) &
+guard_checks=$!
 
 out=$(tools/run.sh 'echo "hello from the run"; echo "to errors" >&2; exit 3' 2>&1)
 code=$?
@@ -298,11 +304,14 @@ if ! windows; then
     ln -s "$scratch/names" "$dev/listed/.dev-window"
     ln -s "$scratch/elsewhere" "$dev/link"
     touch -t 202001010000 "$dev/idle" "$dev/busy" "$dev/extra" "$dev/home" "$dev/listed" "$scratch/elsewhere"
-    # It ends by itself, so nothing ever signals an ID that may be reused.
-    # The : keeps bash running rather than handing over to sleep.
-    "$dev/busy/philoop" -c 'sleep 20; :' &
+    # Keep the copy running through cleanup without signaling a potentially reused PID.
+    "$dev/busy/philoop" -c '
+        echo ready > "$1.ready"
+        while [ ! -e "$1.done" ] && (( SECONDS < 60 )); do sleep 0.2; done
+        [ -e "$1.done" ]
+    ' _ "$scratch/busy" &
     busy=$!
-    sleep 1
+    waitfor "$scratch/busy.ready" 10 || fail 'the busy window did not start'
     # dev-window.sh relies on Linux refusing to open a running program for writing.
     if [ "$(uname -s)" = Linux ] && (: >> "$dev/busy/philoop") 2>/dev/null; then
         fail 'Linux let a running program be opened for writing'
@@ -393,8 +402,10 @@ if ! windows; then
         fail "dev-window.sh used the programs in the caller's $stray"
     case $out in *"Missing $root/$stray/release/"*) ;; *) fail "dev-window.sh looked for programs outside the checkout: $out" ;; esac
     [ ! -e "$root/$stray" ] || fail "dev-window.sh made $root/$stray"
-    wait "$busy" 2>/dev/null
+    touch "$scratch/busy.done"
+    wait "$busy" || fail 'the busy window exited before the cleanup checks finished'
 fi
 rm -rf -- "$scratch"
+wait "$guard_checks" || fail 'guard checks failed'
 
 [ "$failures" -eq 0 ] && echo 'agent tools: all checks passed' || { echo "agent tools: $failures failed"; exit 1; }

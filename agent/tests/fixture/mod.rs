@@ -5,7 +5,7 @@ use philoop_music::playlist::{
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, f64::consts::TAU, fs, path::Path};
+use std::{collections::BTreeMap, f64::consts::TAU, fs, path::Path, sync::LazyLock};
 
 pub const RATE: u32 = 48_000;
 pub const BPM: u64 = 120;
@@ -80,34 +80,71 @@ pub fn wav(samples: &[[f32; 2]]) -> Result<Vec<u8>> {
     Ok(bytes.into_inner())
 }
 
-pub fn write_sound(path: &Path, name: &str) -> Result<u64> {
-    let (_, samples) = sounds()
+struct Recording {
+    name: &'static str,
+    frames: u64,
+    bytes: Vec<u8>,
+    sha: String,
+}
+
+static RECORDINGS: LazyLock<Vec<Recording>> = LazyLock::new(|| {
+    sounds()
         .into_iter()
-        .find(|(sound, _)| *sound == name)
+        .map(|(name, samples)| {
+            let bytes = wav(&samples).expect("encode fixture WAV");
+            Recording {
+                name,
+                frames: samples.len() as u64,
+                sha: format!("{:x}", Sha256::digest(&bytes)),
+                bytes,
+            }
+        })
+        .collect()
+});
+
+pub fn write_sound(path: &Path, name: &str) -> Result<u64> {
+    let sound = RECORDINGS
+        .iter()
+        .find(|sound| sound.name == name)
         .ok_or_else(|| anyhow::anyhow!("No sound named {name}"))?;
-    fs::write(path, wav(&samples)?)?;
-    Ok(samples.len() as u64)
+    fs::write(path, &sound.bytes)?;
+    Ok(sound.frames)
 }
 
 pub fn fader(gain: f64) -> f64 {
     gain * philoop_music::mixer::fl_volume_gain(100. / 128.) * std::f64::consts::FRAC_1_SQRT_2
 }
 
-fn bars(list: &mut Playlist, track: &str, name: &str, events: &BTreeMap<String, Note>) {
+#[derive(Clone, Copy)]
+pub enum Patterns {
+    Independent,
+    Linked,
+}
+
+fn bars(
+    list: &mut Playlist,
+    track: &str,
+    name: &str,
+    events: &BTreeMap<String, Note>,
+    patterns: Patterns,
+) {
     for bar in 0..8 {
         let id = format!("{track}.{}", bar + 1);
-        list.patterns.insert(
-            id.clone(),
-            Pattern {
+        let pattern = match patterns {
+            Patterns::Independent => id.clone(),
+            Patterns::Linked => format!("{track}.1"),
+        };
+        list.patterns
+            .entry(pattern.clone())
+            .or_insert_with(|| Pattern {
                 name: name.into(),
                 events: events.clone(),
                 color: None,
-            },
-        );
+            });
         list.placements.insert(
-            id.clone(),
+            id,
             Placement {
-                pattern: id,
+                pattern,
                 tick: bar * BAR,
                 track: track.into(),
                 ..Default::default()
@@ -117,17 +154,21 @@ fn bars(list: &mut Playlist, track: &str, name: &str, events: &BTreeMap<String, 
 }
 
 pub fn score(root: &Path, media: &str) -> Result<(Value, Value)> {
+    score_with_drums(root, media, Patterns::Independent)
+}
+
+fn score_with_drums(root: &Path, media: &str, drums: Patterns) -> Result<(Value, Value)> {
     let dir = root.join(media);
     fs::create_dir_all(&dir)?;
     let mut score = json!({"tempo":[[0,BPM]],"tracks":{},"takes":{},"clips":{},
         "regions":{},"instruments":{},"effects":{},"notes":{}});
     let mut files = json!({});
     let mut list = Playlist::default();
-    for (i, (name, samples)) in sounds().into_iter().enumerate() {
+    for (i, sound) in RECORDINGS.iter().enumerate() {
+        let name = sound.name;
         let file = format!("{name}.wav");
-        let bytes = wav(&samples)?;
-        fs::write(dir.join(&file), &bytes)?;
-        files[format!("{media}/{file}")] = json!(format!("{:x}", Sha256::digest(&bytes)));
+        fs::write(dir.join(&file), &sound.bytes)?;
+        files[format!("{media}/{file}")] = json!(sound.sha);
         let id = name.to_lowercase();
         score["takes"][name] = json!(format!("{media}/{file}"));
         let (gain, pan) = match name {
@@ -145,7 +186,7 @@ pub fn score(root: &Path, media: &str) -> Result<(Value, Value)> {
             id.clone(),
             Sampler {
                 take: Some(name.into()),
-                frames: samples.len() as u64,
+                frames: sound.frames,
                 ..Sampler::empty()
             },
         );
@@ -173,7 +214,7 @@ pub fn score(root: &Path, media: &str) -> Result<(Value, Value)> {
                 (format!("{id}-{step}"), note)
             })
             .collect();
-        bars(&mut list, &id, name, &events);
+        bars(&mut list, &id, name, &events, drums);
     }
     score["tracks"]["keys"]["effects"] = json!(["colour"]);
     score["effects"]["colour"] = json!({"op":"patch","graph":{"nodes":{
@@ -196,7 +237,7 @@ pub fn score(root: &Path, media: &str) -> Result<(Value, Value)> {
             (format!("key{i}"), note)
         })
         .collect();
-    bars(&mut list, "keys", "Keys", &chord);
+    bars(&mut list, "keys", "Keys", &chord, Patterns::Independent);
     list.markers.insert("Opening".into(), 0);
     list.markers.insert("Turn".into(), 4 * BAR);
     score["playlist"] = serde_json::to_value(list)?;
@@ -204,11 +245,15 @@ pub fn score(root: &Path, media: &str) -> Result<(Value, Value)> {
 }
 
 pub fn create(path: &Path) -> Result<()> {
+    create_with_drums(path, Patterns::Independent)
+}
+
+pub fn create_with_drums(path: &Path, drums: Patterns) -> Result<()> {
     let root = path
         .parent()
         .ok_or_else(|| anyhow::anyhow!("Missing folder"))?;
     let media = format!("philoop-{}", uuid::Uuid::new_v4().simple());
-    let (score, files) = score(root, &media)?;
+    let (score, files) = score_with_drums(root, &media, drums)?;
     philoop_music::project(
         path,
         json!({"op":"create","rate":RATE,"score":score,"files":files,"shared":true}),

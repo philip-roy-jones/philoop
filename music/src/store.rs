@@ -1,3 +1,4 @@
+use crate::workspace::Access;
 use anyhow::{bail, ensure, Context, Result};
 use rusqlite::{params, Connection, TransactionBehavior};
 use serde_json::Value;
@@ -157,6 +158,9 @@ pub enum Event {
     Fatal(String),
 }
 
+const BUSY_TIMEOUT: Duration = Duration::from_secs(6);
+const POLL_INTERVAL: Duration = Duration::from_millis(50);
+
 struct Db {
     playlist: bool,
     routed_backing: bool,
@@ -165,15 +169,19 @@ struct Db {
     identity: String,
     seq: u64,
     generation: u64,
+    busy_wait: Duration,
 }
 
 // EXTERNAL: SQLite's read-only connection can observe a rollback journal during
 //   the short interval in which a peer releases its lock. Retry just that
 //   read on this background worker. Never retry a write or a stale token.
-pub(crate) fn needs_rollback(e: &anyhow::Error) -> bool {
+fn sqlite_code(e: &anyhow::Error) -> Option<i32> {
     e.downcast_ref::<rusqlite::Error>()
         .and_then(|err| err.sqlite_error())
-        .is_some_and(|err| err.extended_code == rusqlite::ffi::SQLITE_READONLY_ROLLBACK)
+        .map(|err| err.extended_code)
+}
+pub(crate) fn needs_rollback(e: &anyhow::Error) -> bool {
+    sqlite_code(e) == Some(rusqlite::ffi::SQLITE_READONLY_ROLLBACK)
 }
 pub(crate) fn retry_journal<T>(mut read: impl FnMut() -> Result<T>) -> Result<T> {
     for _ in 0..5 {
@@ -314,14 +322,29 @@ fn history(db: &Connection, actor: &str, last: u64) -> Result<History> {
 }
 
 impl Db {
-    fn connect(&self, write: bool) -> Result<Connection> {
-        let db = crate::workspace::admission::open(&self.path, write)?;
-        db.busy_timeout(Duration::from_secs(6))?;
+    fn new(path: &Path, actor: &str) -> Self {
+        Self {
+            playlist: false,
+            routed_backing: false,
+            path: path.to_owned(),
+            actor: actor.to_string(),
+            identity: String::new(),
+            seq: 0,
+            generation: 0,
+            busy_wait: Duration::ZERO,
+        }
+    }
+
+    fn connect(&self, access: Access) -> Result<Connection> {
+        let db = crate::workspace::admission::open(&self.path, access)?;
+        if access != Access::Poll {
+            db.busy_timeout(BUSY_TIMEOUT)?;
+        }
         Ok(db)
     }
-    fn load(&mut self) -> Result<(Value, History)> {
-        let data = crate::workspace::load(&self.path)?;
-        let mut db = self.connect(false)?;
+    fn load(&mut self, access: Access) -> Result<(Value, History)> {
+        let data = crate::workspace::load(&self.path, access)?;
+        let mut db = self.connect(access)?;
         let tx = db.transaction()?;
         let (identity, seq) = head(&tx)?;
         ensure!(
@@ -337,16 +360,11 @@ impl Db {
             imported <= seq,
             "workspace history rewound during verification"
         );
-        self.playlist = data["score"].get("playlist").is_some();
-        self.identity = identity;
-        self.seq = imported;
-        let backing = &data["score"]["tracks"]["backing"];
-        self.routed_backing =
-            backing.get("instruments").is_some() || backing.get("effects").is_some();
-        let h = if self.playlist {
+        let playlist = data["score"].get("playlist").is_some();
+        let h = if playlist {
             crate::workspace::reversal::groups(
                 &tx,
-                &self.identity,
+                &identity,
                 imported,
                 &self.actor,
                 &data["score"],
@@ -359,12 +377,18 @@ impl Db {
         } else {
             history(&tx, &self.actor, imported)?
         };
+        self.playlist = playlist;
+        self.identity = identity;
+        self.seq = imported;
+        let backing = &data["score"]["tracks"]["backing"];
+        self.routed_backing =
+            backing.get("instruments").is_some() || backing.get("effects").is_some();
         Ok((data, h))
     }
 
     fn write(&mut self, req: &Request) -> Result<()> {
         let _reservation = crate::workspace::reserve(&self.path.canonicalize()?)?;
-        let mut db = self.connect(true)?;
+        let mut db = self.connect(Access::Write)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (identity, seq) = head(&tx)?;
         ensure!(
@@ -444,8 +468,24 @@ impl Db {
         Ok(())
     }
 
+    fn poll(&mut self) -> Result<Option<Event>> {
+        match retry_journal(|| self.follow()) {
+            Err(e)
+                if sqlite_code(&e) == Some(rusqlite::ffi::SQLITE_BUSY)
+                    && self.busy_wait < BUSY_TIMEOUT =>
+            {
+                self.busy_wait += POLL_INTERVAL;
+                Ok(None)
+            }
+            result => {
+                self.busy_wait = Duration::ZERO;
+                result
+            }
+        }
+    }
+
     fn follow(&mut self) -> Result<Option<Event>> {
-        let mut db = self.connect(false)?;
+        let mut db = self.connect(Access::Poll)?;
         let tx = db.transaction()?;
         let (identity, seq) = head(&tx)?;
         ensure!(
@@ -476,7 +516,7 @@ impl Db {
                 drop(rows);
                 drop(query);
                 drop(tx);
-                let (data, h) = self.load()?;
+                let (data, h) = self.load(Access::Poll)?;
                 return Ok(Some(Event::Reset(data, h)));
             }
             edits.push(batch);
@@ -502,13 +542,13 @@ impl Db {
     fn run(&mut self, rx: Receiver<Work>, tx: &Sender<Event>) -> Result<()> {
         let mut verified = self.seq;
         loop {
-            let event = match rx.recv_timeout(Duration::from_millis(50)) {
+            let event = match rx.recv_timeout(POLL_INTERVAL) {
                 Ok(Work::Reload(seq)) => {
                     if verified >= seq {
                         continue;
                     }
                     self.generation += 1;
-                    let (data, h) = self.load()?;
+                    let (data, h) = self.load(Access::Read)?;
                     Event::Reset(data, h)
                 }
                 Ok(Work::Write(req)) => {
@@ -525,26 +565,73 @@ impl Db {
                             {
                                 return Ok(());
                             }
-                            let (data, h) = self.load()?;
+                            let (data, h) = self.load(Access::Read)?;
                             Event::Reset(data, h)
                         }
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    let Some(event) = retry_journal(|| self.follow())? else {
+                    let Some(event) = self.poll()? else {
                         continue;
                     };
                     self.generation += 1;
                     event
                 }
             };
+            self.busy_wait = Duration::ZERO;
             if matches!(event, Event::Reset(..)) {
                 verified = self.seq;
             }
             let _ = tx.send(event);
         }
     }
+}
+
+#[test]
+fn follower_defers_a_busy_read_but_reports_a_persistent_lock() -> Result<()> {
+    use serde_json::json;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("song.phlp");
+    let initial = crate::project(&path, json!({"op":"create"}))?;
+    let mut observer = Db::new(&path, "listener");
+    observer.load(Access::Read)?;
+    let mut writer = Connection::open(&path)?;
+    let lock = writer.transaction_with_behavior(TransactionBehavior::Exclusive)?;
+    assert!(observer.poll()?.is_none());
+    assert_eq!(observer.busy_wait, POLL_INTERVAL);
+    assert!(observer.poll()?.is_none());
+    assert_eq!(observer.busy_wait, 2 * POLL_INTERVAL);
+    assert_eq!(observer.seq, 0);
+    lock.rollback()?;
+    let saved = crate::project(
+        &path,
+        json!({"op":"edit","actor":"peer","expected":initial["token"],
+            "edits":[{"path":["tracks","backing","gain"], "value":0.5}]}),
+    )?;
+    assert!(matches!(observer.poll()?, Some(Event::External(_, 1, _))));
+    assert_eq!(
+        saved["token"],
+        format!("{}.{}", observer.identity, observer.seq)
+    );
+    assert_eq!(observer.busy_wait, Duration::ZERO);
+    assert!(observer.poll()?.is_none());
+
+    let lock = writer.transaction_with_behavior(TransactionBehavior::Exclusive)?;
+    observer.busy_wait = BUSY_TIMEOUT - POLL_INTERVAL;
+    assert!(observer.poll()?.is_none());
+    assert_eq!(observer.busy_wait, BUSY_TIMEOUT);
+    lock.rollback()?;
+    assert!(observer.poll()?.is_none());
+    assert_eq!(observer.busy_wait, Duration::ZERO);
+
+    let _lock = writer.transaction_with_behavior(TransactionBehavior::Exclusive)?;
+    observer.busy_wait = BUSY_TIMEOUT;
+    let Err(error) = observer.poll() else {
+        bail!("persistent lock was ignored");
+    };
+    assert_eq!(sqlite_code(&error), Some(rusqlite::ffi::SQLITE_BUSY));
+    Ok(())
 }
 
 pub struct Store {
@@ -625,16 +712,8 @@ impl Store {
         if actor.trim().is_empty() {
             bail!("empty actor")
         }
-        let mut db = Db {
-            playlist: false,
-            routed_backing: false,
-            path: path.to_owned(),
-            actor: actor.to_string(),
-            identity: String::new(),
-            seq: 0,
-            generation: 0,
-        };
-        let (data, h) = db.load()?;
+        let mut db = Db::new(path, actor);
+        let (data, h) = db.load(Access::Read)?;
         let (tx, requests) = mpsc::channel();
         let (events, rx) = mpsc::channel();
         let mut store = Self {

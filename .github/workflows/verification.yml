@@ -20,19 +20,37 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 0
+          # The proposed merge and both parents include the base used by xtask.
+          fetch-depth: 2
           persist-credentials: false
+      - name: Restore file-only dependencies for the audio comparisons
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: native-packages
+          save-if: false
+      - name: Keep the file-only Cargo fingerprints separate from the desktop cache
+        run: |
+          if [ -d target/release ]; then
+            mkdir -p target/verify-audio
+            mv target/release target/verify-audio/
+          fi
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: native-workspace
           save-if: false
       - name: Install desktop build dependencies
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev libxkbcommon-dev libwayland-dev
+      - name: Seed the base build with the restored release dependencies
+        run: |
+          mkdir -p target/verify-base
+          for deps in target/release target/verify-audio; do
+            if [ -d "$deps" ]; then
+              cp -a --reflink=auto "$deps" target/verify-base/
+            fi
+          done
       - name: Compare the proposed merge with its base
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
-          # Reuse dependencies across examples and desktop tests within each revision.
-          CARGO_BUILD_BUILD_DIR: '{workspace-root}/target'
         run: tools/run.sh "cargo xtask verify --base $BASE"
       - name: Upload the review even if a scenario failed
         if: always()
@@ -60,6 +78,11 @@ jobs:
         suite: [performance, mutate]
     steps:
       - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: matrix.suite == 'performance'
+        with:
+          shared-key: native-workspace
+          save-if: false
       - name: Install desktop build dependencies
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev libxkbcommon-dev libwayland-dev
       - name: Run verification
