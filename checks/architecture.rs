@@ -13,22 +13,27 @@ const MEMBERS: &[(&str, &str)] = &[
     ("philoop-engine", "audio"),
     ("pact-spec", "pact/spec"),
     ("pact-host", "pact/host"),
+    ("pact-ui", "pact/ui"),
     ("xtask", "checks"),
 ];
 
 fn local_edge(owner: &str, name: &str) -> bool {
     match owner {
-        "philoop" => matches!(name, "philoop-agent" | "philoop-music" | "philoop-engine"),
+        "philoop" => matches!(
+            name,
+            "philoop-agent" | "philoop-music" | "philoop-engine" | "pact-ui"
+        ),
         "philoop-agent" => matches!(name, "philoop-music" | "philoop-engine"),
         "philoop-music" => name == "philoop-engine",
         "philoop-engine" => matches!(name, "pact-spec" | "pact-host"),
         "pact-host" => name == "pact-spec",
+        "pact-ui" => name == "pact-host",
         _ => false,
     }
 }
 
 fn gui(name: &str) -> bool {
-    matches!(name, "iced" | "slint" | "tao" | "wry")
+    matches!(name, "pact-ui" | "iced" | "slint" | "tao" | "wry")
         || [
             "eframe", "egui", "rfd", "winit", "glutin", "wayland", "x11", "gtk",
         ]
@@ -43,10 +48,10 @@ fn device(name: &str) -> bool {
 }
 
 fn check_layer(owner: &str, name: &str) -> Result<()> {
-    if !matches!(owner, "philoop" | "xtask") {
+    if !matches!(owner, "philoop" | "pact-ui" | "xtask") {
         ensure!(
             !gui(name),
-            "{owner} depends on {name}. Keep GUI dependencies in philoop."
+            "{owner} depends on {name}. Keep GUI dependencies in philoop or pact-ui."
         );
     }
     if owner == "pact-spec" {
@@ -237,6 +242,10 @@ mod tests {
             ("philoop-music", "philoop-agent"),
             ("philoop-engine", "philoop-music"),
             ("pact-host", "philoop-engine"),
+            ("pact-host", "pact-ui"),
+            ("pact-ui", "philoop-engine"),
+            ("pact-ui", "philoop-agent"),
+            ("philoop-agent", "pact-ui"),
             ("pact-spec", "pact-host"),
             ("philoop-agent", "philoop"),
             ("xtask", "philoop"),
@@ -260,6 +269,7 @@ mod tests {
             assert!(declaration(owner, &dep).is_err(), "{owner} -> {name}");
         }
         declaration("philoop", &json!({"name":"egui"})).unwrap();
+        declaration("pact-ui", &json!({"name":"egui"})).unwrap();
         declaration("pact-host", &json!({"name":"wasmtime"})).unwrap();
         declaration("pact-host", &json!({"name":"wasm-encoder","kind":"dev"})).unwrap();
     }

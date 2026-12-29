@@ -5,6 +5,7 @@ mod agent_view;
 pub mod bundle;
 pub mod events;
 pub mod manifest;
+pub mod preset;
 
 pub use abi::ABI_VERSION;
 pub use agent_view::{AgentControl, AgentView};
@@ -20,3 +21,4 @@ pub use manifest::{
     BusSpec, Capabilities, Manifest, ParamCurve, ParamKind, ParamSpec, PluginCategory,
     TelemetryKind, TelemetrySpec, ToolSpec, MAX_CHANNELS, MAX_TELEMETRY_FLOATS,
 };
+pub use preset::{Preset, PresetFile, MAX_PRESETS, MAX_PRESET_BYTES, PRESET_FORMAT};

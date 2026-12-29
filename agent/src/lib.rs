@@ -472,6 +472,15 @@ impl Desk {
     /// interface pass false. The desktop requests display projections with true.
     pub fn request(&mut self, cmd: &Value, desktop: bool) -> Result<Value> {
         let op = field(cmd, "op")?;
+        if let Some(fields) = arrangement::fields(op) {
+            for k in cmd.as_object().into_iter().flat_map(|m| m.keys()) {
+                ensure!(
+                    matches!(k.as_str(), "op" | "token" | "direct") || fields.contains(&k.as_str()),
+                    "Unexpected field {k} for {op}. It takes {}.",
+                    fields.join(", ")
+                );
+            }
+        }
         if matches!(op, "open" | "new") {
             self.check_monitor_replacement()?;
         }
@@ -479,6 +488,17 @@ impl Desk {
         match op {
             "describe" => return mcp::describe_request(cmd),
             "pact_pack" => return pact::pack_op(cmd),
+            "list_presets" if cmd.get("pact_file").is_some() => {
+                ensure!(
+                    ["track", "effect", "token"]
+                        .iter()
+                        .all(|key| cmd.get(*key).is_none()),
+                    "Use pact_file alone for standalone preset discovery"
+                );
+                let path = Path::new(field(cmd, "pact_file")?);
+                let bundle = philoop_engine::pact::bundle_metadata(path)?;
+                return pact::catalog_response(&bundle, cmd);
+            }
             "plugin_inspect" if cmd.get("plugin_path").is_some() => {
                 if cmd.get("token").is_some() {
                     snapshot(self.path()?, Some(field(cmd, "token")?))?;
@@ -659,12 +679,18 @@ impl Desk {
                 }
                 return pact::inspect_op(Some(root), Some(&view), cmd);
             }
-            "save_plugin" => {
+            "save_plugin" | "save_preset" | "list_presets" => {
                 let path = self.path()?;
                 let expected = cmd.get("token").map(|_| field(cmd, "token")).transpose()?;
                 let view = snapshot(path, expected)?;
                 let root = path.parent().context("Missing folder")?;
+                if op == "list_presets" {
+                    return pact::list_presets(root, &view, cmd);
+                }
                 let songs: Vec<_> = std::iter::once(path).chain(self.saved.path()).collect();
+                if op == "save_preset" {
+                    return pact::save_preset(root, &view, cmd, &songs);
+                }
                 return pact::save_op(root, &view, cmd, &songs);
             }
             "refresh" => {
@@ -695,15 +721,6 @@ impl Desk {
                     .is_some_and(|m| m.keys().all(|k| keys.contains(&k.as_str()))),
                 "Unexpected fields for {op}"
             );
-        }
-        if let Some(fields) = arrangement::fields(op) {
-            for k in cmd.as_object().into_iter().flat_map(|m| m.keys()) {
-                ensure!(
-                    matches!(k.as_str(), "op" | "token" | "direct") || fields.contains(&k.as_str()),
-                    "Unexpected field {k} for {op}. It takes {}.",
-                    fields.join(", ")
-                );
-            }
         }
         let view = if op == "preview_revert" && cmd.get("target").is_some() {
             music::project(
@@ -736,6 +753,16 @@ impl Desk {
                 Ok(json!({"history":music::edit_history(&path,token,Some(actor))?,"token":token}))
             }
             "changes" => music::project(&path, json!({"op":"changes","since":field(cmd,"since")?})),
+            "preview_preset" => {
+                let edits = pact::load_preset_edits(root, &view, cmd)?;
+                let mut request = json!({"op":"preview","edits":edits});
+                for key in ["start", "stop", "targets", "region"] {
+                    if let Some(value) = cmd.get(key) {
+                        request[key] = value.clone();
+                    }
+                }
+                run(request)
+            }
             "preview" | "render" | "play_graph" => {
                 let mut request = cmd.clone();
                 request.as_object_mut().unwrap().remove("token");

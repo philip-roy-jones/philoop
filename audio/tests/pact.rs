@@ -617,6 +617,141 @@ fn loop_never_triggers_a_note_beyond_its_end() -> Result<()> {
 }
 
 #[test]
+fn pact_preset_recall_starts_from_wrapper_and_baked_defaults_then_applies_the_patch() -> Result<()>
+{
+    let mut bundle = parity_synth();
+    let cutoff = "filter/cutoff";
+    let release = "env/rel";
+    bundle
+        .manifest
+        .params
+        .iter_mut()
+        .find(|p| p.key == release)
+        .unwrap()
+        .default = 100.;
+    bundle.default_state = Some(json!({"params":{cutoff:240.}}));
+    let (default_state, defaults) = pact::recall_preset(&bundle, None)?;
+    assert_eq!(json!(defaults), json!({cutoff:240.,release:100.}));
+    assert_eq!(default_state["params"], json!(defaults));
+    let patch: pact::spec::Preset = serde_json::from_value(json!({
+        "id":"key", "name":"Key", "state":{"params":{cutoff:1200.}}, "params":{cutoff:3600.}
+    }))?;
+    let (state, params) = pact::recall_preset(&bundle, Some(&patch))?;
+    assert_eq!(json!(params), json!({cutoff:3600.,release:100.}));
+    let alias = bundle
+        .manifest
+        .param_by_key(release)
+        .unwrap()
+        .id
+        .to_string();
+    let captured = pact::capture_preset(&bundle, Some(&state), Some(&json!({alias:80.})), patch)?;
+    assert_eq!(captured.params[release], 80.);
+    assert_eq!(captured.params[cutoff], 3600.);
+    assert_eq!(
+        captured.state.as_ref().unwrap()["params"],
+        json!(captured.params)
+    );
+    bundle.default_state = None;
+    let (recalled, values) = pact::recall_preset(&bundle, Some(&captured))?;
+    assert_eq!(recalled, captured.state.unwrap());
+    assert_eq!(json!(values), json!(captured.params));
+    Ok(())
+}
+
+#[test]
+fn live_preset_selection_tracks_manual_edits_and_ignores_playback_automation() -> Result<()> {
+    use pact::presets::{PresetAction, PresetSession};
+    use pact::spec::{Event, Transport};
+
+    let mut bundle: pact::spec::PluginBundle =
+        serde_json::from_slice(include_bytes!("../../tests/fixtures/pact/acid-sub.pact"))?;
+    bundle.presets.push(serde_json::from_value(json!({
+        "id":"warm", "name":"Warm", "params":{"tone/drive":8.0}
+    }))?);
+    let id = bundle.manifest.param_by_key("tone/drive").unwrap().id;
+    let dir = tempfile::tempdir()?;
+    let mut session = PresetSession::with_library(
+        pact::shared_engine()?,
+        &bundle,
+        pact::library::PresetLibrary::new(dir.path()),
+        48_000.,
+        64,
+    )?;
+    assert!(session.instance().preset_selection().is_none());
+    let load = PresetAction::LoadId("factory:warm".into());
+    session.perform(load.clone())?;
+    let clean = session.selection().unwrap().clone();
+    assert!(!clean.modified);
+    assert!(session.set_param("missing", 2.).is_err());
+    assert!(session
+        .instance()
+        .invoke_tool("absent", &json!({}))
+        .is_err());
+    assert!(session
+        .instance()
+        .set_state(&json!({"params":{"missing":2.}}))
+        .is_err());
+    session.instance().process(
+        &[],
+        &mut [&mut [0.; 8], &mut [0.; 8]],
+        8,
+        &[Event::ParamChange {
+            frame: 0,
+            id,
+            value: 10.,
+        }],
+        &Transport::default(),
+    )?;
+    assert_eq!(session.instance().get_param(id)?, 10.);
+    assert_eq!(session.selection(), Some(&clean));
+    session.instance().set_param(id, 2.)?;
+    assert!(session.selection().unwrap().modified);
+    session.perform(load.clone())?;
+    assert_eq!(session.selection(), Some(&clean));
+    session
+        .instance()
+        .set_state(&json!({"params":{"tone/drive":4.}}))?;
+    assert!(session.selection().unwrap().modified);
+    session.perform(load)?;
+    assert_eq!(session.selection(), Some(&clean));
+    session.instance().invoke_tool("brighten", &json!({}))?;
+    assert_eq!(session.instance().get_param(id)?, 14.);
+    assert!(session.selection().unwrap().modified);
+    Ok(())
+}
+
+#[test]
+fn malformed_preset_states_cannot_bypass_validation_on_cached_cores() -> Result<()> {
+    let mut bundle: pact::spec::PluginBundle = serde_json::from_slice(TEST_FX)?;
+    let engine = pact::shared_engine()?;
+    engine.compile_bundle(&bundle)?;
+    let preset = pact::spec::Preset {
+        id: "soft".into(),
+        name: "Soft".into(),
+        ..Default::default()
+    };
+    for state in [
+        json!({"custom":true}),
+        json!({"params":[]}),
+        json!({"params":{"unknown":0.}}),
+        json!({"params":{"drive/drive":100.}}),
+        json!({"params":{"drive/drive":"loud"}}),
+    ] {
+        let mut bad = preset.clone();
+        bad.state = Some(state);
+        assert!(pact::recall_preset(&bundle, Some(&bad)).is_err());
+        bundle.presets.push(bad);
+        assert!(engine.compile_bundle(&bundle).is_err());
+        bundle.presets.clear();
+    }
+    for params in [json!([]), json!({"drive/drive":25.}), json!({"missing":0.})] {
+        assert!(pact::capture_preset(&bundle, None, Some(&params), preset.clone()).is_err());
+    }
+    engine.compile_bundle(&bundle)?;
+    Ok(())
+}
+
+#[test]
 fn saved_pact_defaults_match_live_then_score_then_explicit() -> Result<()> {
     let mut bundle = parity_synth();
     let key = "filter/cutoff";

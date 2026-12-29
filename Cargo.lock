@@ -3493,9 +3493,11 @@ dependencies = [
  "libloading",
  "libm",
  "pact-spec",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "uuid",
  "wasm-encoder",
  "wasmtime",
 ]
@@ -3508,6 +3510,18 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+]
+
+[[package]]
+name = "pact-ui"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "egui",
+ "pact-host",
+ "rfd",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -3637,6 +3651,7 @@ dependencies = [
  "eframe",
  "egui-phosphor",
  "hound",
+ "pact-ui",
  "philoop-agent",
  "philoop-engine",
  "philoop-music",

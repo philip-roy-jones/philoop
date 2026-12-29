@@ -2927,6 +2927,18 @@ fn changing_an_automated_pact_instrument_keeps_other_live_controls() -> Result<(
     )?;
     follow(&mut s, &edited)?;
     assert_eq!(s.pull(128)?, vec![[0.1875; 2]; 128]);
+    let recalled = edit(
+        &db,
+        &edited,
+        json!([
+            {"path":["instruments","keys","params"],"value":{"gain":0.875}},
+            {"path":["instruments","keys","preset"],"value":{
+                "id":"factory:bright","name":"Bright","source":"factory","modified":false
+            }}
+        ]),
+    )?;
+    follow(&mut s, &recalled)?;
+    assert_eq!(s.pull(128)?, vec![[0.1875; 2]; 128]);
     port.cancel_preview(true, "amp", &fxpin, "gain");
     assert_eq!(s.pull(128)?, vec![[0.375; 2]; 128]);
     Ok(())

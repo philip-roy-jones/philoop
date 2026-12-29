@@ -656,6 +656,7 @@ pub const FILED: &[&str] = &[
     "plugin_set",
     "plugin_tool",
     "plugin_view",
+    "load_preset",
 ];
 
 pub(crate) fn fields(op: &str) -> Option<&'static [&'static str]> {
@@ -664,6 +665,7 @@ pub(crate) fn fields(op: &str) -> Option<&'static [&'static str]> {
             "kind",
             "file",
             "pact_file",
+            "pact_presets",
             "params",
             "state",
             "name",
@@ -700,7 +702,14 @@ pub(crate) fn fields(op: &str) -> Option<&'static [&'static str]> {
         "send" => &["track", "to", "gain", "pre", "remove"],
         "automation" => &["track", "parameter", "lane", "remove"],
         "track_eq" => &["track", "band", "db", "hz", "width", "eq", "reset"],
-        "instrument" => &["track", "file", "pact_file", "params", "state"],
+        "instrument" => &[
+            "track",
+            "file",
+            "pact_file",
+            "pact_presets",
+            "params",
+            "state",
+        ],
         "load_sample" => &["track", "file"],
         "sampler" => &[
             "track",
@@ -726,11 +735,52 @@ pub(crate) fn fields(op: &str) -> Option<&'static [&'static str]> {
         "slip_clip" => &["clip", "delta"],
         "group_clips" => &["clips", "audio", "group"],
         "merge_clips" => &["clips", "id"],
-        "add_effect" => &["track", "kind", "pact_file", "params", "state", "slot"],
-        "replace_effect" => &["track", "slot", "kind", "pact_file", "params", "state"],
+        "add_effect" => &[
+            "track",
+            "kind",
+            "pact_file",
+            "pact_presets",
+            "params",
+            "state",
+            "slot",
+        ],
+        "replace_effect" => &[
+            "track",
+            "slot",
+            "kind",
+            "pact_file",
+            "pact_presets",
+            "params",
+            "state",
+        ],
         "plugin_set" => &["track", "effect", "params", "state"],
         "plugin_tool" => &["track", "effect", "tool", "arguments"],
         "plugin_view" => &["track", "effect", "view", "clear"],
+        "load_preset" => &["track", "effect", "id", "path", "library_dir"],
+        "preview_preset" => &[
+            "track",
+            "effect",
+            "id",
+            "path",
+            "library_dir",
+            "start",
+            "stop",
+            "targets",
+            "region",
+        ],
+        "list_presets" => &["track", "effect", "pact_file", "query", "library_dir"],
+        "save_preset" => &[
+            "track",
+            "effect",
+            "name",
+            "bank",
+            "author",
+            "description",
+            "tags",
+            "library_dir",
+            "path",
+            "overwrite",
+        ],
         "move_effect" => &["track", "from", "to"],
         "effect_mix" => &["effect", "mix"],
         "remove_effect" => &["track", "slot"],
@@ -1056,7 +1106,7 @@ fn take_name(score: &Value, title: &str) -> String {
         .unwrap()
 }
 
-const INSTRUMENT_FIELDS: [&str; 4] = ["file", "pact_file", "params", "state"];
+const INSTRUMENT_FIELDS: [&str; 5] = ["file", "pact_file", "pact_presets", "params", "state"];
 
 struct Sound {
     instrument: Instrument,
@@ -1113,8 +1163,13 @@ impl Desk {
         let file = opt::<PathBuf>(cmd, "file")?;
         if let Some(pact_file) = opt::<PathBuf>(cmd, "pact_file")? {
             ensure!(file.is_none(), "Provide either file (Sampler) or pact_file");
-            let staged =
-                crate::pact::stage_bundle(root, &view["files"], &self.folders(root), &pact_file)?;
+            let staged = crate::pact::stage_bundle(
+                root,
+                &view["files"],
+                &self.folders(root),
+                &pact_file,
+                cmd.get("pact_presets"),
+            )?;
             crate::pact::ensure_instrument(&staged.bundle)?;
             let spec = crate::pact::node_spec(
                 &staged.rel_path,
@@ -1130,6 +1185,10 @@ impl Desk {
                 file: Some((staged.copy, staged.rel_path, staged.pin)),
             });
         }
+        ensure!(
+            cmd.get("pact_presets").is_none(),
+            "pact_presets requires a PACT instrument"
+        );
         if let Some(src) = file {
             let title = src
                 .file_stem()
@@ -1171,9 +1230,19 @@ impl Desk {
         root: &Path,
     ) -> Result<Option<(crate::pact::StagedBundle, Value)>> {
         let Some(file) = opt::<PathBuf>(cmd, "pact_file")? else {
+            ensure!(
+                cmd.get("pact_presets").is_none(),
+                "pact_presets requires a PACT effect"
+            );
             return Ok(None);
         };
-        let staged = crate::pact::stage_bundle(root, &view["files"], &self.folders(root), &file)?;
+        let staged = crate::pact::stage_bundle(
+            root,
+            &view["files"],
+            &self.folders(root),
+            &file,
+            cmd.get("pact_presets"),
+        )?;
         crate::pact::ensure_effect(&staged.bundle)?;
         let spec = crate::pact::node_spec(
             &staged.rel_path,
@@ -1501,8 +1570,12 @@ impl Desk {
                 result["id"] = json!(id);
                 Ok(result)
             }
-            "plugin_set" => {
-                let edits = crate::pact::set_edits(root, view, cmd)?;
+            "plugin_set" | "load_preset" => {
+                let edits = if op == "load_preset" {
+                    crate::pact::load_preset_edits(root, view, cmd)?
+                } else {
+                    crate::pact::set_edits(root, view, cmd)?
+                };
                 if edits.is_empty() {
                     return unchanged();
                 }
@@ -1510,8 +1583,11 @@ impl Desk {
             }
             "plugin_tool" => {
                 let (reply, next_state, edits) = crate::pact::tool_edits(root, view, cmd)?;
-                let mut result =
-                    run(json!({"op":"edit","edits":edits,"playable":custom_voice(score)}))?;
+                let mut result = if edits.is_empty() {
+                    unchanged()?
+                } else {
+                    run(json!({"op":"edit","edits":edits,"playable":custom_voice(score)}))?
+                };
                 result["reply"] = reply;
                 result["state"] = next_state;
                 Ok(result)

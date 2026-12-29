@@ -561,6 +561,7 @@ fn compile_tracks(
             }
             if op == "pact" {
                 spec.as_object_mut().unwrap().remove("view");
+                spec.as_object_mut().unwrap().remove("preset");
                 let automation = score.device_automation(kind, id, score.frames);
                 if !automation.is_null() {
                     spec["automation"] = automation;

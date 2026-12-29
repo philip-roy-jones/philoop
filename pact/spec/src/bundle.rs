@@ -1,7 +1,7 @@
 //! Self-contained portable PACT (`.pact`) bundle that lives directly inside a
 //! DAW project (such as `.phlp`) and travels cleanly across Windows, macOS, and Linux.
 //!
-use crate::{abi::MAX_WASM_BYTES, Manifest};
+use crate::{abi::MAX_WASM_BYTES, preset, Manifest, Preset};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -174,6 +174,9 @@ pub struct PluginBundle {
     /// to a User Library). Hosts apply this before song-specific state/params.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_state: Option<serde_json::Value>,
+    /// Named factory sounds, in the order supplied by the plugin author.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub presets: Vec<Preset>,
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -201,6 +204,7 @@ impl PluginBundle {
             source: None,
             editor: None,
             default_state: None,
+            presets: Vec::new(),
         })
     }
 
@@ -221,6 +225,7 @@ impl PluginBundle {
             return Err(format!("unsupported bundle format {:?}", self.format));
         }
         self.manifest.validate()?;
+        preset::validate_bank(&self.manifest, &self.presets)?;
         if let Some(editor) = &self.editor {
             editor.decode()?;
         }
@@ -396,6 +401,102 @@ mod tests {
         assert_eq!(cutoff.format_default(1250.0), "1.25 kHz");
         let wave = m.param_by_key("osc/wave").unwrap();
         assert_eq!(wave.format_default(1.0), "Saw");
+    }
+
+    #[test]
+    fn factory_presets_and_standalone_files_preserve_the_sound_and_pin_the_core() {
+        let mut bundle = PluginBundle::from_wasm(sample_manifest(), b"\0asm\x01\0\0\0").unwrap();
+        let legacy = serde_json::to_value(&bundle).unwrap();
+        assert!(legacy.get("presets").is_none());
+        assert_eq!(
+            serde_json::from_value::<PluginBundle>(legacy).unwrap(),
+            bundle
+        );
+
+        let lead = json!({
+            "id":"lead-1", "name":"Éclat", "bank":"Leads", "tags":["bright"],
+            "description":"Brass with bite", "author":"Rui",
+            "params":{"osc/wave":2.0}, "state":{"voices":[1,3,5]}
+        });
+        let init = json!({"id":"init","name":"Init"});
+        bundle.editor = Some(WebEditor::from_files(editor_files()).unwrap());
+        bundle.presets = serde_json::from_value(json!([lead, init])).unwrap();
+        bundle.decode_wasm().unwrap();
+        let encoded = serde_json::to_vec(&bundle).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<PluginBundle>(&encoded).unwrap(),
+            bundle
+        );
+        assert_eq!(
+            serde_json::to_value(&bundle.presets).unwrap(),
+            json!([lead, init])
+        );
+        let file = crate::PresetFile::new(&bundle, bundle.presets[0].clone());
+        let mut json = serde_json::to_value(&file).unwrap();
+        assert_eq!(json["format"], "pact.preset/1");
+        assert!(json.get("wasm_b64").is_none());
+        assert!(json.get("editor").is_none());
+        assert_eq!(
+            serde_json::from_value::<crate::PresetFile>(json.clone()).unwrap(),
+            file
+        );
+        json["source"] = json!("code");
+        assert!(serde_json::from_value::<crate::PresetFile>(json).is_err());
+        bundle.manifest.name = "Renamed".into();
+        bundle.manifest.version = "2".into();
+        bundle.editor = None;
+        file.validate(&bundle).unwrap();
+        for property in ["plugin_id", "wasm_sha256", "format"] {
+            let mut bad = serde_json::to_value(&file).unwrap();
+            bad[property] = json!("different");
+            let bad: crate::PresetFile = serde_json::from_value(bad).unwrap();
+            assert!(bad.validate(&bundle).is_err());
+        }
+    }
+
+    #[test]
+    fn preset_validation_is_strict_even_during_metadata_only_discovery() {
+        let mut manifest = sample_manifest();
+        manifest.params[0].readonly = true;
+        let mut bundle = PluginBundle::from_wasm(manifest, b"\0asm\x01\0\0\0").unwrap();
+        let good = json!({"id":"valid","name":"Valid"});
+        bundle.presets = serde_json::from_value(json!([good, good])).unwrap();
+        assert!(bundle.decode_wasm().is_err());
+        for invalid in [
+            json!({"id":""}),
+            json!({"id":"../lead"}),
+            json!({"id":"factory:lead"}),
+            json!({"name":" "}),
+            json!({"tags":[""]}),
+            json!({"bank":"\n"}),
+            json!({"author":"a".repeat(257)}),
+            json!({"description":"a".repeat(4097)}),
+            json!({"params":{"filter/cutoff":500}}),
+            json!({"params":{"2":1}}),
+            json!({"params":{"osc/wave":0.5}}),
+            json!({"params":{"osc/wave":3}}),
+            json!({"state":[]}),
+            json!({"state":{"table":"a".repeat(crate::abi::MAX_STATE_BYTES)}}),
+        ] {
+            let mut raw = good.clone();
+            raw.as_object_mut()
+                .unwrap()
+                .extend(invalid.as_object().unwrap().clone());
+            bundle.presets = vec![serde_json::from_value(raw).unwrap()];
+            assert!(bundle.decode_wasm().is_err());
+        }
+        let mut preset: Preset = serde_json::from_value(good).unwrap();
+        let key = "osc/wave";
+        for (kind, value) in [
+            (ParamKind::Float, f64::NAN),
+            (ParamKind::Float, f64::INFINITY),
+            (ParamKind::Int, 1.5),
+            (ParamKind::Bool, 2.),
+        ] {
+            bundle.manifest.params[1].kind = kind;
+            preset.params.insert(key.into(), value);
+            assert!(preset.validate(&bundle.manifest).is_err());
+        }
     }
 
     #[test]

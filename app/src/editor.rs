@@ -1119,6 +1119,7 @@ impl Studio {
             self.ctx.request_repaint();
         }
         self.fl_follow();
+        self.retain_plugin_editors();
     }
 }
 

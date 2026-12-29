@@ -92,6 +92,13 @@ impl Studio {
                         self.exporting = false;
                         self.status = "WAV export cancelled".into();
                     }
+                    if let Some(win) = authoring_bridge::preset_window(&cmd) {
+                        self.plugin_problem(
+                            &win,
+                            "Wait for the current edit to finish, then try again.".into(),
+                        );
+                        return;
+                    }
                     let message = "Finish the edit and wait for it to save. Stop playback before switching songs.";
                     if let Some(id) = session {
                         self.bridge.revoke_session(id);
@@ -347,6 +354,9 @@ impl Studio {
     pub fn urgent_input(&mut self, ctx: &Context, input: &mut RawInput) {
         use eframe::egui::Event;
         self.editor.windows.paused = self.editing_paused();
+        if !self.editor.windows.paused {
+            self.route_plugin_input(ctx, input);
+        }
         self.editor.windows.keys(ctx, input);
         self.reference_epoch =
             if input.focused && !self.playing() && !self.agent.busy() && !self.opening() {

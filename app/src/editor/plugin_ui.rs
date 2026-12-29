@@ -12,6 +12,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
+mod presets;
+
 const BACK: Color32 = rgb(0x272d31);
 const HEAD: Color32 = rgb(0x21272b);
 const CAPTION: Color32 = rgb(0x99a3a9);
@@ -142,6 +144,15 @@ struct AutomationSearch {
     focus: bool,
 }
 
+fn automatable_controls<'a>(manifest: &'a Manifest, spec: &Value) -> BTreeMap<u32, &'a ParamSpec> {
+    manifest
+        .params
+        .iter()
+        .filter(|p| can_automate(manifest, spec, p))
+        .map(|p| (p.id, p))
+        .collect()
+}
+
 impl AutomationSearch {
     fn show(
         &mut self,
@@ -219,12 +230,20 @@ pub(crate) struct State {
     pub(crate) feedback: philoop_music::PluginFeedback,
     released: Vec<Released>,
     editors: HashMap<Win, (Arc<CachedBundle>, webview::Connection)>,
+    preset_panels: HashMap<Win, PresetPanel>,
     #[cfg(test)]
     next_editor: Option<webview::Connection>,
     bundles: HashMap<(PathBuf, String, String), Arc<CachedBundle>>,
     graph_search: HashMap<String, String>,
     automation_search: Option<AutomationSearch>,
     settings_open: HashSet<Win>,
+}
+
+#[derive(Default)]
+struct PresetPanel {
+    pin: String,
+    surface: pact_ui::EditorSurface,
+    presets: pact_ui::PresetEditor,
 }
 
 impl State {
@@ -240,6 +259,7 @@ impl State {
         self.released.clear();
         self.feedback = Default::default();
         self.bundles.clear();
+        self.preset_panels.clear();
         self.graph_search.clear();
         self.automation_search = None;
         self.settings_open.clear();
@@ -562,98 +582,146 @@ impl Studio {
         }
     }
 
+    pub(crate) fn route_plugin_input(&mut self, ctx: &Context, input: &mut RawInput) {
+        for editor in self.editor.plugins.preset_panels.values_mut() {
+            editor.surface.route_input(ctx, input);
+        }
+    }
+
     pub(super) fn pact_surface(
         &mut self,
         ui: &mut Ui,
         s: &Song,
         d: &Pages,
         target: Target<'_>,
-        canvas: Rect,
+        canvas_rect: Rect,
     ) {
+        let win = target.window();
+        let pin = target.spec(d)["bundle_pin"].as_str().unwrap_or_default();
+        let editor = self
+            .editor
+            .plugins
+            .preset_panels
+            .entry(win.clone())
+            .or_default();
+        if editor.pin != pin {
+            *editor = PresetPanel {
+                pin: pin.into(),
+                ..Default::default()
+            };
+        }
+        let mut surface = std::mem::take(&mut editor.surface);
+        surface.show(ui, canvas_rect, |child| {
+            self.draw_plugin(child, s, d, target, canvas_rect);
+        });
+        if let Some(editor) = self.editor.plugins.preset_panels.get_mut(&win) {
+            editor.surface = surface;
+        }
+        if self
+            .editor
+            .plugins
+            .automation_search
+            .as_ref()
+            .is_some_and(|search| search.window == win)
+        {
+            self.show_automation_search(ui.ctx(), s, d, target);
+        }
+    }
+
+    fn show_automation_search(&mut self, ctx: &Context, s: &Song, d: &Pages, target: Target<'_>) {
         let spec = target.spec(d);
-        let bundle = self.pact_bundle(s, spec);
+        let Some((track, prefix)) = target.automation() else {
+            return;
+        };
+        let Some(mut search) = self.editor.plugins.automation_search.take() else {
+            return;
+        };
+        let Ok(bundle) = self.pact_bundle(s, spec) else {
+            return;
+        };
+        let eligible = automatable_controls(&bundle.manifest, spec);
+        let result = search.show(ctx, &bundle.manifest.name, &eligible, |key| {
+            d.playlist
+                .automation
+                .get(track)
+                .is_some_and(|lanes| lanes.contains_key(&format!("{prefix}{key}")))
+        });
+        if let Some(key) = result.inner {
+            self.open_automation(track.into(), format!("{prefix}{key}"));
+        } else if !result.dismissed {
+            self.editor.plugins.automation_search = Some(search);
+        }
+    }
+
+    fn draw_plugin(&mut self, ui: &mut Ui, s: &Song, d: &Pages, target: Target<'_>, canvas: Rect) {
+        let spec = target.spec(d);
         ui.painter().block(canvas, 0, BACK);
+        let bundle = match self.pact_bundle(s, spec) {
+            Ok(bundle) => bundle,
+            Err(err) => {
+                ui.label(RichText::new(err).color(ORANGE));
+                return;
+            }
+        };
+        let Some(root) = s.workspace.parent() else {
+            return;
+        };
+        let Some(canvas) = self.plugin_header(ui, target, spec, root, canvas) else {
+            return;
+        };
         let mut body = ui.new_child(
             UiBuilder::new()
                 .max_rect(canvas)
                 .layout(Layout::top_down(Align::Center)),
         );
         body.set_clip_rect(canvas.intersect(ui.clip_rect()));
-        body.add_space(
-            (canvas.height() * 0.5 - if spec.get("view").is_some() { 79. } else { 52. }).max(6.),
-        );
-        let bundle = match bundle {
-            Ok(bundle) => bundle,
-            Err(err) => {
-                body.label(RichText::new(err).color(ORANGE));
-                return;
-            }
-        };
-        body.label(
-            RichText::new(&bundle.manifest.name)
-                .size(20.)
-                .strong()
-                .color(INK),
-        );
-        body.label(RichText::new(&bundle.manifest.vendor).color(CAPTION));
-        body.add_space(12.);
-        let win = target.window();
-        if let Some(search) = self
-            .editor
-            .plugins
-            .automation_search
-            .as_mut()
-            .filter(|s| s.window == win)
-        {
-            if let Some((track, prefix)) = target.automation() {
-                let manifest = &bundle.manifest;
-                let controls = manifest
-                    .params
-                    .iter()
-                    .filter(|p| can_automate(manifest, spec, p))
-                    .map(|p| (p.id, p))
-                    .collect();
-                let lanes = d.playlist.automation.get(track);
-                let result = search.show(ui.ctx(), &manifest.name, &controls, |key| {
-                    lanes.is_some_and(|m| m.contains_key(&format!("{prefix}{key}")))
-                });
-                if result.dismissed || result.inner.is_some() {
-                    self.editor.plugins.automation_search = None;
+        ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .min_scrolled_height(0.)
+            .show(&mut body, |body| {
+                body.add_space(
+                    (canvas.height() * 0.5 - if spec.get("view").is_some() { 79. } else { 52. })
+                        .max(6.),
+                );
+                body.label(
+                    RichText::new(&bundle.manifest.name)
+                        .size(20.)
+                        .strong()
+                        .color(INK),
+                );
+                body.label(RichText::new(&bundle.manifest.vendor).color(CAPTION));
+                body.add_space(12.);
+                let win = target.window();
+                if bundle.editor.is_none() {
+                    body.label(RichText::new("This plugin has no editor.").color(CAPTION));
+                    return;
                 }
-                if let Some(key) = result.inner {
-                    self.open_automation(track.to_owned(), format!("{prefix}{key}"));
+                if let Some(view) = bundle.view(spec) {
+                    body.label(RichText::new(format!("Agent View · {}", view.title)).color(LIT));
+                    let back = body.button("Back to full editor");
+                    self.pages.probe(
+                        &format!("pact-view-{}-back", target.id()),
+                        back.rect.center(),
+                    );
+                    if back.clicked() {
+                        let field = target.cmd_field();
+                        self.edit(json!({"op":"plugin_view",field:target.id(),"clear":true}));
+                    }
                 }
-            }
-        }
-        if bundle.editor.is_none() {
-            body.label(RichText::new("This plugin has no editor.").color(CAPTION));
-            return;
-        }
-        if let Some(view) = bundle.view(spec) {
-            body.label(RichText::new(format!("Agent View · {}", view.title)).color(LIT));
-            let back = body.button("Back to full editor");
-            self.pages.probe(
-                &format!("pact-view-{}-back", target.id()),
-                back.rect.center(),
-            );
-            if back.clicked() {
-                let field = target.cmd_field();
-                self.edit(json!({"op":"plugin_view",field:target.id(),"clear":true}));
-            }
-        }
-        let editors = &mut self.editor.plugins.editors;
-        if let Some((_, connection)) = editors.get(&win) {
-            if body.button("Show editor").clicked() {
-                connection.focus();
-            }
-        } else {
-            let open = body.button("Open editor");
-            self.pages
-                .probe(&format!("pact-editor-{}", target.id()), open.rect.center());
-            if open.clicked() {
-                self.open_pact_editor(win, d, bundle);
-            }
-        }
+                let editors = &mut self.editor.plugins.editors;
+                if let Some((_, connection)) = editors.get(&win) {
+                    if body.button("Show editor").clicked() {
+                        connection.focus();
+                    }
+                } else {
+                    let open = body.button("Open editor");
+                    self.pages
+                        .probe(&format!("pact-editor-{}", target.id()), open.rect.center());
+                    if open.clicked() {
+                        self.open_pact_editor(win, d, bundle);
+                    }
+                }
+            });
     }
 
     fn webview_automation(

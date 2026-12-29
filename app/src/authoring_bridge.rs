@@ -1,3 +1,4 @@
+use crate::windows::Win;
 use eframe::egui::Context;
 pub use philoop::harness::{effort_label, valid_model_id};
 use serde::Deserialize;
@@ -334,6 +335,8 @@ pub struct Event {
     pub song: Option<Song>,
     pub status: Option<String>,
     pub error: Option<String>,
+    #[serde(skip)]
+    pub rejected_preset: Option<Win>,
     pub exported: bool,
     pub opened: bool,
     pub reverted: bool,
@@ -364,11 +367,23 @@ pub struct Event {
     pub setup_finished: bool,
     pub saved_song: Option<PathBuf>,
     pub saved_plugin: Option<PathBuf>,
+    pub saved_preset: Option<PathBuf>,
     pub saved_digest: Option<String>,
     pub digest: Option<String>,
     pub title: Option<String>,
     #[serde(skip)]
     pub working: Option<philoop::untitled::Working>,
+}
+
+pub(crate) fn preset_window(cmd: &Value) -> Option<Win> {
+    if !matches!(cmd["op"].as_str(), Some("save_preset" | "load_preset")) {
+        return None;
+    }
+    match (cmd["track"].as_str(), cmd["effect"].as_str()) {
+        (Some(track), None) => Some(Win::Instrument(track.into())),
+        (None, Some(effect)) => Some(Win::Effect(effect.into())),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -479,6 +494,7 @@ impl Bridge {
                 | "open"
                 | "refresh"
                 | "save_plugin"
+                | "save_preset"
                 | "export"
                 | "review"
                 | "run_harness"
@@ -536,10 +552,18 @@ fn author(
 ) {
     let emit =
         |data: Value, command: Option<&Value>, working: Option<philoop::untitled::Working>| {
-            let mut event: Event = serde_json::from_value(data).unwrap_or_else(|e| Event {
-                error: Some(format!("Invalid authoring response. {e}")),
-                ..Default::default()
-            });
+            let mut event = match serde_json::from_value::<Event>(data) {
+                Ok(mut event) => {
+                    if event.error.is_some() && event.receipt.is_none() {
+                        event.rejected_preset = command.and_then(preset_window);
+                    }
+                    event
+                }
+                Err(e) => Event {
+                    error: Some(format!("Invalid authoring response. {e}")),
+                    ..Default::default()
+                },
+            };
             event.completed = command.is_some();
             event.direct = command.is_some_and(|cmd| cmd["direct"] == true);
             event.refresh = command.is_some_and(|cmd| cmd["op"] == "refresh");
@@ -576,6 +600,7 @@ fn author(
                             "export" => Some("WAV export failed"),
                             "save_song" => Some("Save song failed"),
                             "save_plugin" => Some("Save plugin failed"),
+                            "save_preset" => Some("Save preset failed"),
                             _ => None,
                         };
                         let message = match title {

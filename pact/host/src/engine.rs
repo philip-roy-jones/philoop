@@ -76,6 +76,12 @@ impl CompiledCore {
             .is_some()
     }
 
+    pub fn has_state_getter(&self) -> bool {
+        self.module
+            .get_export(pact_spec::abi::exports::GET_STATE)
+            .is_some()
+    }
+
     pub fn sha256(&self) -> &str {
         &self.sha256
     }
@@ -203,6 +209,14 @@ impl PactEngine {
             .map_err(|e| anyhow::anyhow!("invalid PACT bundle: {e}"))?;
         let core = self.compile(&wasm)?;
         check_contract(&bundle.manifest, crate::instance::descriptor(&core)?)?;
+        if !core.has_state_setter() {
+            for preset in &bundle.presets {
+                if let Some(state) = &preset.state {
+                    pact_spec::preset::validate_host_state(&bundle.manifest, state)
+                        .map_err(|e| anyhow::anyhow!("invalid PACT preset {:?}: {e}", preset.id))?;
+                }
+            }
+        }
         Ok(core)
     }
 }

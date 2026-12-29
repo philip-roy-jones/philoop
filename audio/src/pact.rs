@@ -13,6 +13,8 @@ use pact_spec::{
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, fs, path::Path, sync::OnceLock};
 
+pub use pact_host::sound::{apply_bundle_and_spec_state, apply_spec_state, parameter};
+pub use pact_host::{library, presets};
 pub use pact_spec as spec;
 mod feedback;
 pub use feedback::EditorFeedback;
@@ -32,9 +34,14 @@ pub fn shared_engine() -> Result<&'static PactEngine> {
 
 /// Read, deserialize, and SHA-256 verify a `.pact` [`PluginBundle`] from disk.
 pub fn load_bundle(path: &Path) -> Result<PluginBundle> {
-    let bundle = read_bundle(path, None)?;
+    let bundle = bundle_metadata(path)?;
     shared_engine()?.compile_bundle(&bundle)?;
     Ok(bundle)
+}
+
+/// Verify the package, controls and factory bank without instantiating the DSP.
+pub fn bundle_metadata(path: &Path) -> Result<PluginBundle> {
+    read_bundle(path, None)
 }
 
 /// The UI reads only metadata from bytes already admitted on the worker.
@@ -76,68 +83,22 @@ fn read_bundle(path: &Path, pin: Option<&str>) -> Result<PluginBundle> {
     Ok(bundle)
 }
 
-/// Stable keys take precedence over numeric aliases, even for read-only
-/// controls whose key happens to be another control's decimal ID.
-pub fn parameter<'a>(manifest: &'a Manifest, key: &str) -> Option<&'a spec::ParamSpec> {
-    manifest
-        .param_by_key(key)
-        .or_else(|| manifest.param_by_id(key.parse().ok()?))
+/// Resolve a sound on a fresh instance. None recalls the bundle's defaults.
+pub fn recall_preset(
+    bundle: &PluginBundle,
+    preset: Option<&spec::Preset>,
+) -> Result<(Value, serde_json::Map<String, Value>)> {
+    pact_host::sound::recall_preset(shared_engine()?, bundle, preset)
 }
 
-/// Apply explicit parameter edits. A read-only key or ID is a write error.
-pub fn apply_spec_state(
-    inst: &mut PactInstance,
-    state: Option<&Value>,
-    params: Option<&Value>,
-) -> Result<()> {
-    if let Some(s) = state.filter(|v| !v.is_null()) {
-        inst.set_state(s)?;
-    }
-    apply_params(inst, params, false)
-}
-
-fn apply_params(inst: &mut PactInstance, params: Option<&Value>, restoring: bool) -> Result<()> {
-    if let Some(map) = params.and_then(Value::as_object) {
-        for (k, v) in map {
-            let num = if let Some(f) = v.as_f64() {
-                f
-            } else if let Some(b) = v.as_bool() {
-                if b {
-                    1.0
-                } else {
-                    0.0
-                }
-            } else {
-                continue;
-            };
-            let manifest = inst.manifest();
-            if let Some(p) = parameter(manifest, k) {
-                if restoring && p.readonly {
-                    continue;
-                }
-                inst.set_param(p.id, num)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Apply a bundle's baked `default_state` (if present) before applying optional
-/// song-level `state` and `params` overrides onto a live [`PactInstance`].
-pub fn apply_bundle_and_spec_state(
-    inst: &mut PactInstance,
+/// Capture a song's current plugin state and writable controls as a preset.
+pub fn capture_preset(
     bundle: &PluginBundle,
     state: Option<&Value>,
     params: Option<&Value>,
-) -> Result<()> {
-    for saved in [bundle.default_state.as_ref(), state]
-        .into_iter()
-        .flatten()
-        .filter(|v| !v.is_null())
-    {
-        inst.restore_state(saved)?;
-    }
-    apply_params(inst, params, true)
+    preset: spec::Preset,
+) -> Result<spec::Preset> {
+    pact_host::sound::capture_preset(shared_engine()?, bundle, state, params, preset)
 }
 
 /// Inspect a `.pact` bundle's manifest, current params, and structured JSON state.
@@ -196,8 +157,7 @@ pub fn invoke_bundle_tool(
     let mut inst = compiled.instantiate(48_000.0, 128, None, None)?;
     apply_bundle_and_spec_state(&mut inst, bundle, state, params)?;
     let reply = inst.invoke_tool(tool_name, args)?;
-    let next_state = inst.get_state()?;
-    let next_params = inst.writable_params()?;
+    let (next_state, next_params) = inst.snapshot_sound(state.or(bundle.default_state.as_ref()))?;
     Ok((reply, next_state, next_params))
 }
 

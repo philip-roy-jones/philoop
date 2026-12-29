@@ -1,5 +1,5 @@
 [workspace]
-members = ["app", "agent", "music", "audio", "pact/spec", "pact/host", "checks"]
+members = ["app", "agent", "music", "audio", "pact/spec", "pact/host", "pact/ui", "checks"]
 resolver = "2"
 
 [workspace.package]
@@ -11,6 +11,7 @@ publish = false
 [workspace.dependencies]
 pact-spec = { path = "pact/spec" }
 pact-host = { path = "pact/host" }
+pact-ui = { path = "pact/ui" }
 philoop-agent = { path = "agent" }
 philoop-music = { path = "music" }
 philoop-engine = { path = "audio", default-features = false }

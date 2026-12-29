@@ -675,7 +675,8 @@ impl Score {
                 if a["op"] == "pact"
                     && b["op"] == "pact"
                     && a.as_object()?.keys().chain(b.as_object()?.keys()).all(|k| {
-                        matches!(k.as_str(), "state" | "params" | "view") || a.get(k) == b.get(k)
+                        matches!(k.as_str(), "state" | "params" | "view" | "preset")
+                            || a.get(k) == b.get(k)
                     })
                 {
                     keys.insert((kind.to_owned(), id.clone()));
