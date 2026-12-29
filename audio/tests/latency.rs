@@ -147,6 +147,50 @@ fn automated_mix_follows_the_output_of_a_delayed_chain_across_loop_turns() -> Re
 }
 
 #[test]
+fn removing_mix_automation_reveals_the_in_progress_manual_ramp() -> Result<()> {
+    let mut s = Session::new(48000, 4, Output::Manual)?;
+    s.pcm(1, vec![[1.; 2]; 10])?;
+    s.submit(
+        0,
+        1,
+        vec![
+            bus(1, None),
+            Edit::Insert {
+                id: 1,
+                effect: Box::new(Gate),
+            },
+            hit(1, 10),
+        ],
+    )?;
+    s.play(0, vec![[0, 10]], false)?;
+    assert_eq!(s.pull(1)?, [[0.; 2]]);
+    let mix = Patch::new(
+        serde_json::json!({"nodes":{"wet":{"op":"control","value":0.25}},"outputs":["wet"]}),
+        48000,
+        10,
+    )?;
+    s.submit(
+        1,
+        2,
+        vec![
+            Edit::Mix {
+                id: 1,
+                mix: 0.,
+                ramp: 8,
+            },
+            Edit::MixAutomation {
+                id: 1,
+                patch: Some(Box::new(mix)),
+            },
+        ],
+    )?;
+    assert_eq!(s.pull(4)?, [[0.75; 2]; 4]);
+    s.submit(2, 3, vec![Edit::MixAutomation { id: 1, patch: None }])?;
+    assert_eq!(s.pull(5)?, [0.625, 0.75, 0.875, 1., 1.].map(|v| [v; 2]));
+    Ok(())
+}
+
+#[test]
 fn chained_inserts_align_fanout_sends_local_hits_and_downstream_automation() -> Result<()> {
     let mut s = Session::new(48000, 64, Output::Manual)?;
     let input = signal(513);

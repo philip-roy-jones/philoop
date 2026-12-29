@@ -180,7 +180,7 @@ impl Bus {
         pos: u64,
         tail: bool,
         frames: &mut [Stereo],
-        mut delays: Option<&mut latency::Delays>,
+        delays: Option<&mut latency::Delays>,
         clock: &latency::Clock,
     ) -> Result<(), (usize, Fault)> {
         // SAFETY: Casting a finite f64 sum to stereo f32 can overflow. An insert
@@ -212,42 +212,63 @@ impl Bus {
                 result = Err((len, cause));
             }
         }
-        let mut mix;
-        let automated = if self.mix_automation.is_some() && self.effect.is_some() && len > 0 {
-            mix = [[0.; 2]; MIX_FRAMES];
-            let values = &mut mix[..len];
-            for value in values.iter_mut() {
-                *value = [self.advance_wet(); 2];
-            }
-            let patch = self.mix_automation.as_deref_mut().unwrap();
-            let lag = delays.as_ref().map_or(0, |d| d.output_lag());
-            if lag != 0 {
-                clock.process(lag, patch, values)?;
-            } else if tail {
-                patch.process_tail(pos, values)?;
-            } else {
-                patch.process_block(pos, values)?;
-            }
-            Some(values)
+        let frames = &mut frames[..len];
+        if self.mix_automation.is_some() && self.effect.is_some() && len > 0 {
+            self.finish_automated(pos, tail, frames, delays, clock)?;
+        } else if self.wet == 1. && self.wet_elapsed == self.wet_length {
+            self.finish(frames, delays, |_, _| 1.)?;
         } else {
-            None
-        };
-        for (i, frame) in frames[..len].iter_mut().enumerate() {
+            self.finish(frames, delays, |bus, _| bus.advance_wet())?;
+        }
+        result
+    }
+
+    /// Keep the lane buffer off the stack of buses without mix automation.
+    #[inline(never)]
+    fn finish_automated(
+        &mut self,
+        pos: u64,
+        tail: bool,
+        frames: &mut [Stereo],
+        delays: Option<&mut latency::Delays>,
+        clock: &latency::Clock,
+    ) -> Result<(), (usize, Fault)> {
+        let mut mix = [[0.; 2]; MIX_FRAMES];
+        let values = &mut mix[..frames.len()];
+        for value in values.iter_mut() {
+            *value = [self.advance_wet(); 2];
+        }
+        let patch = self.mix_automation.as_deref_mut().unwrap();
+        let lag = delays.as_ref().map_or(0, |d| d.output_lag());
+        if lag != 0 {
+            clock.process(lag, patch, values)?;
+        } else if tail {
+            patch.process_tail(pos, values)?;
+        } else {
+            patch.process_block(pos, values)?;
+        }
+        self.finish(frames, delays, |_, i| values[i][0].clamp(0., 1.))
+    }
+
+    fn finish(
+        &mut self,
+        frames: &mut [Stereo],
+        mut delays: Option<&mut latency::Delays>,
+        mut wet: impl FnMut(&mut Self, usize) -> f32,
+    ) -> Result<(), (usize, Fault)> {
+        for (i, frame) in frames.iter_mut().enumerate() {
             if !finite(*frame) {
                 return Err((i, Fault::NonFinite));
             }
             let dry = std::mem::take(&mut self.sum[i]);
             let dry = delays.as_mut().map_or(dry, |d| d.dry(dry));
-            let wet = match &automated {
-                Some(values) => values[i][0].clamp(0., 1.),
-                None => self.advance_wet(),
-            };
-            *frame = self.trim(dry, *frame, wet);
+            let mix = wet(self, i);
+            *frame = self.trim(dry, *frame, mix);
             if !finite(*frame) {
                 return Err((i, Fault::NonFinite));
             }
         }
-        result
+        Ok(())
     }
     fn advance_wet(&mut self) -> f32 {
         if self.wet_elapsed < self.wet_length {

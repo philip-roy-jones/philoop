@@ -663,12 +663,18 @@ impl Ramps {
         len
     }
 
+    /// Keep the empty check at the call site so static blocks and steps
+    /// skip the stack setup for merging continuous automation.
+    #[inline]
+    pub(crate) fn merge(&self, start: u64, len: usize, events: &mut Vec<Event>) {
+        if !self.0.is_empty() {
+            self.merge_active(start, len, events);
+        }
+    }
+
     /// Merge backwards into preallocated storage, keeping release events
     /// before parameters and note attacks after them at each sample.
-    pub(crate) fn merge(&self, start: u64, len: usize, events: &mut Vec<Event>) {
-        if self.0.is_empty() {
-            return;
-        }
+    fn merge_active(&self, start: u64, len: usize, events: &mut Vec<Event>) {
         let mut read = events.len();
         let mut write = read + len * self.0.len();
         events.resize(
@@ -1787,6 +1793,32 @@ fn effect_batches_stereo_and_steps_until_tempo_and_block_boundaries() -> Result<
     assert_eq!(tail, [[0.5, -0.25]; 3]);
     assert_eq!(fx.process_calls, 6, "the transport holds at frame 169");
     assert_eq!(fx.tick(170, [1.; 2]), [0.5; 2]);
+    Ok(())
+}
+
+#[test]
+fn held_effect_steps_resume_in_an_event_free_block() -> Result<()> {
+    let bundle = serde_json::from_slice(include_bytes!("../../tests/fixtures/pact/gain.pact"))?;
+    let mut fx = PactEffect::open(&bundle, 48000, None, None, HostInfo::default(), false)?
+        .with_automation(&json!({"gain":{"points":[[0,0.25],[4,0.75]]}}))?;
+    let port = fx.connect_editor();
+    let mut frames = [[1.; 2]; MIX_FRAMES];
+    crate::callback_tests::assert_no_alloc(|| {
+        fx.relocate(2);
+        fx.override_value(0, Some(0.5));
+        fx.process_block(2, &mut frames).unwrap();
+    });
+    assert_eq!(frames, [[0.5; 2]; MIX_FRAMES]);
+    assert_eq!(port.parameter("gain"), Some(0.5));
+    frames.fill([1.; 2]);
+    crate::callback_tests::assert_no_alloc(|| {
+        fx.override_value(0, None);
+        fx.process_block(2 + MIX_FRAMES as u64, &mut frames)
+            .unwrap();
+    });
+    assert_eq!(frames, [[0.75; 2]; MIX_FRAMES]);
+    assert_eq!(port.parameter("gain"), Some(0.75));
+    assert_eq!(fx.process_calls, 2);
     Ok(())
 }
 
