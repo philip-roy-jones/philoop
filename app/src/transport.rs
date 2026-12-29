@@ -185,6 +185,26 @@ impl Studio {
         }
     }
 
+    /// The audio session already stopped and fenced the old output. Keep
+    /// the last displayed position and leave deferred Play requests alone.
+    pub(super) fn interrupt_playback(&mut self) {
+        match self.transport.playback {
+            Playback::Song {
+                origin,
+                pending: None,
+                ..
+            } => {
+                self.transport.playback = Playback::Paused { origin };
+                self.status = "Audio disconnected. Press Play to resume.".into();
+            }
+            Playback::SamplePreview { .. } | Playback::AudioNote { .. } => {
+                self.transport.playback = Playback::Stopped;
+                self.status = "Audio disconnected. Preview stopped.".into();
+            }
+            _ => {}
+        }
+    }
+
     fn pause_song(&mut self, paused: Playback) {
         let here = self.position;
         self.stop_transport();
