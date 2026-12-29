@@ -183,7 +183,9 @@ impl Studio {
         control.generation = update.generation;
         control.received = update.serial;
         control.pending = state["pending"].as_u64().unwrap_or_default() as usize;
-        let current = update.playback_epoch == Some(control.epoch());
+        let epoch = control.epoch();
+        let current = update.playback_epoch == Some(epoch);
+        let interrupted = update.output_lost == Some(epoch) && control.play_epoch != Some(epoch);
         let moved = update.serial >= control.moved;
         if generation_changed {
             if !following || update.error.is_some() {
@@ -193,7 +195,9 @@ impl Studio {
                 self.stop()
             }
         }
-        if current {
+        if interrupted {
+            self.interrupt_playback();
+        } else if current && state["failed"] != true {
             self.update_playback(&state, moved);
         }
         let mut refresh = !following
