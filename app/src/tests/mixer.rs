@@ -55,17 +55,23 @@ fn pause(d: &mut Desktop) {
 }
 
 pub(super) fn right_click(d: &mut Desktop, key: &str) {
+    right_click_with(d, key, Modifiers::NONE);
+}
+
+pub(super) fn right_click_with(d: &mut Desktop, key: &str, modifiers: Modifiers) {
     d.frame(vec![]);
     let at = at(d, key);
+    d.app.probes.modifiers = modifiers;
     d.motion(at);
     for pressed in [true, false] {
         d.frame(vec![Input::PointerButton {
             pos: at,
             button: PointerButton::Secondary,
             pressed,
-            modifiers: Modifiers::NONE,
+            modifiers,
         }]);
     }
+    d.app.probes.modifiers = Modifiers::NONE;
     d.frame(vec![]);
     d.check();
 }
@@ -582,7 +588,9 @@ fn post_and_pre_sends_follow_mute_solo_and_undo() {
     assert!(track(&d, "kick").sends[0].pre);
     let pre = hear(&mut d);
     assert!(pre != post);
-    clicks(&mut d, "mixer-solo-kick");
+    let t = token(&d);
+    right_click(&mut d, "mixer-mute-kick");
+    settle(&mut d, &t);
     for id in ["kick", "bus-1", "bus-2"] {
         assert!(track(&d, id).heard);
     }
@@ -602,12 +610,12 @@ fn post_and_pre_sends_follow_mute_solo_and_undo() {
     undo(&mut d);
     compare(&hear(&mut d), &solo);
     let t = token(&d);
-    ctrl_click(&mut d, "mixer-solo-hat");
+    right_click_with(&mut d, "mixer-mute-hat", Modifiers::CTRL);
     settle(&mut d, &t);
     assert!(track(&d, "hat").solo && track(&d, "kick").solo);
     assert!(hear(&mut d) != solo);
     let t = token(&d);
-    ctrl_click(&mut d, "mixer-solo-kick");
+    right_click_with(&mut d, "mixer-mute-kick", Modifiers::CTRL);
     settle(&mut d, &t);
     assert!(track(&d, "hat").solo && !track(&d, "kick").solo);
     let t = token(&d);
@@ -1013,7 +1021,10 @@ fn mixer_and_graph_remain_interactive_across_receipts() {
     for dy in [8., 14., 22., 36., 49.] {
         d.motion(a - vec2(0., dy));
         let (target, value) = d.app.gesture.as_ref().unwrap().held();
-        assert_eq!(target, &Parameter::Pan("keys".into()));
+        assert_eq!(
+            target,
+            &Parameter::Track("keys".into(), philoop_music::parameter::Strip::Pan)
+        );
         levels.insert(value.to_string());
     }
     assert!(levels.len() >= 4, "Rendered pans {levels:?}");
@@ -1251,6 +1262,263 @@ fn play_probe(d: &mut Desktop) -> Value {
     d.space();
     d.wait(|s| s.playing());
     d.status()["epoch"].clone()
+}
+
+#[test]
+fn automation_follows_live_edits_bypass_and_undo_without_restarting() {
+    let (mut d, x) = signal(false);
+    let epoch = play_probe(&mut d);
+    compare(&d.pull(512), &x[..512]);
+    let t = token(&d);
+    assert!(d
+        .app
+        .edit(json!({"op":"automation","track":"probe","parameter":"gain",
+        "lane":{"points":[[0,0.0],[128,1.0]]}})));
+    settle(&mut d, &t);
+    let expected: Vec<_> = x
+        .iter()
+        .enumerate()
+        .map(|(i, sample)| sample.map(|v| v * (i as f32 / 3200.).min(1.)))
+        .collect();
+    compare(&d.pull(1024), &expected[512..1536]);
+    lab_clock(&d, &epoch, 1536);
+    let t = token(&d);
+    assert!(d
+        .app
+        .edit(json!({"op":"automation","track":"probe","parameter":"gain",
+        "lane":{"points":[[0,0.0],[128,1.0]],"bypass":true}})));
+    settle(&mut d, &t);
+    compare(&d.pull(512), &x[1536..2048]);
+    undo(&mut d);
+    compare(&d.pull(512), &expected[2048..2560]);
+    lab_clock(&d, &epoch, 2560);
+    undo(&mut d);
+    compare(&d.pull(512), &x[2560..3072]);
+}
+
+pub(super) fn only_envelope(d: &mut Desktop, expected: &str) {
+    envelopes(d, &[expected]);
+}
+
+pub(super) fn envelopes(d: &mut Desktop, expected: &[&str]) {
+    d.app.pages.probes.clear();
+    d.frame(vec![]);
+    let mut shown = d
+        .app
+        .pages
+        .probes
+        .keys()
+        .filter_map(|key| key.strip_prefix("automation-grid-"))
+        .collect::<Vec<_>>();
+    let mut expected = expected.to_vec();
+    expected.sort_unstable();
+    shown.sort_unstable();
+    assert_eq!(shown, expected);
+}
+
+#[test]
+fn automation_menu_shows_several_controls_on_one_track_and_on_master_without_writing() {
+    let (mut d, _) = signal(false);
+    d.app.editor.bottom.height = Some(320.);
+    d.frame(vec![]);
+    let old = token(&d);
+    envelopes(&mut d, &[]);
+    right_click(&mut d, "mixer-fader-probe");
+    let menu = texts(&mut d);
+    assert!(menu.iter().any(|text| text == "Automate"));
+    for label in ["Edit automation", "Show on track", "Show in separate lane"] {
+        assert!(!menu.iter().any(|text| text == label), "{label}");
+    }
+    click(&mut d, "automate");
+    only_envelope(&mut d, "probe-gain");
+    for _ in 0..2 {
+        right_click(&mut d, "mixer-pan-probe");
+        click(&mut d, "automate");
+        envelopes(&mut d, &["probe-gain", "probe-pan"]);
+        assert!(at(&d, "automation-grid-probe-gain").y < at(&d, "automation-grid-probe-pan").y);
+    }
+    let pan = at(&d, "mixer-pan-probe");
+    d.motion(pan);
+    d.button(pan, true);
+    envelopes(&mut d, &["probe-gain", "probe-pan"]);
+    d.button(pan, false);
+    right_click(&mut d, "mixer-fader-backing");
+    click(&mut d, "automate");
+    envelopes(&mut d, &["probe-gain", "probe-pan", "backing-gain"]);
+    right_click(&mut d, "mixer-pan-probe");
+    click(&mut d, "automate");
+    envelopes(&mut d, &["probe-gain", "probe-pan", "backing-gain"]);
+    assert!(data(&d).playlist.automation.is_empty());
+    assert!(!d.app.automation_armed());
+    assert_eq!(token(&d), old);
+}
+
+#[test]
+fn native_knobs_switches_and_patch_controls_reveal_their_own_lanes() {
+    for (probe, target) in [
+        ("mixer-sep-probe", "probe-stereo_sep"),
+        ("mixer-eq-hz-1", "probe-eq/1/hz"),
+        ("mixer-eq-db-1", "probe-eq/1/db"),
+        ("mixer-eq-width-1", "probe-eq/1/width"),
+        ("mixer-invert-probe", "probe-invert_phase"),
+        ("mixer-slot-mix-2", "probe-slot/amp/mix"),
+        ("mixer-slot-light-2", "probe-slot/amp/bypass"),
+        ("node-amp-Gain", "probe-effect/amp/Gain"),
+        ("tempo", "backing-tempo"),
+    ] {
+        let (mut d, _) = signal(false);
+        if probe.contains("slot") || probe.contains("amp") {
+            rack(&mut d);
+        }
+        if probe.contains("amp") {
+            click(&mut d, "mixer-slot-2");
+            d.frame(vec![]);
+        }
+        let before = token(&d);
+        right_click(&mut d, probe);
+        assert!(shows(&mut d, "Automate"), "{probe}");
+        click(&mut d, "automate");
+        only_envelope(&mut d, target);
+        assert_eq!(token(&d), before);
+    }
+}
+
+#[test]
+fn recording_a_patch_knob_previews_the_drag_and_retains_the_original_setting() {
+    let (mut d, _) = signal(false);
+    rack(&mut d);
+    let original = d.reference();
+    click(&mut d, "automation");
+    click(&mut d, "automation-write");
+    click(&mut d, "mixer-slot-2");
+    pause(&mut d);
+    let before = token(&d);
+    let _epoch = play_probe(&mut d);
+    let a = at(&d, "node-amp-Gain");
+    d.motion(a);
+    d.button(a, true);
+    d.motion(a - vec2(0., 35.));
+    d.motion(a - vec2(0., 45.));
+    assert!(d.app.gesture.is_some());
+    let during = d.pull(2048);
+    assert_ne!(during[1024..], original[1024..2048]);
+    d.wait(|s| s.position >= 2048);
+    d.motion(a - vec2(0., 55.));
+    d.button(a - vec2(0., 55.), false);
+    settle(&mut d, &before);
+    assert_eq!(
+        score(&d)["effects"]["amp"]["graph"]["nodes"]["Gain"]["value"],
+        0.5
+    );
+    let lane = &data(&d).playlist.automation["probe"]["effect/amp/Gain"];
+    assert!(lane.points.len() >= 2);
+    assert!(lane.value(80).unwrap() > 0.5);
+    undo(&mut d);
+    assert!(data(&d).playlist.automation.is_empty());
+}
+
+#[test]
+fn track_menu_reveals_mute_and_recording_the_light_writes_a_step() {
+    let (mut d, _) = signal(false);
+    let before = token(&d);
+    right_click(&mut d, "mixer-probe");
+    click(&mut d, "automate-probe-mute");
+    only_envelope(&mut d, "probe-mute");
+    assert_eq!(before, token(&d));
+    click(&mut d, "automation-write");
+    let _epoch = play_probe(&mut d);
+    d.pull(1200);
+    d.wait(|s| s.position >= 1200);
+    click(&mut d, "mixer-mute-probe");
+    settle(&mut d, &before);
+    let lane = &data(&d).playlist.automation["probe"]["mute"];
+    assert_eq!(lane.mode, philoop_music::automation::Mode::Step);
+    assert_eq!(lane.value(0), Some(0.));
+    assert_eq!(lane.value(960), Some(1.));
+    assert_ne!(score(&d)["tracks"]["probe"]["mute"], true);
+}
+
+#[test]
+fn ordinary_mixer_adjustments_leave_automation_lanes_alone() {
+    let (mut d, _) = signal(false);
+    click(&mut d, "automation");
+    let old = token(&d);
+    drag(&mut d, "mixer-pan-probe", vec2(0., -30.));
+    settle(&mut d, &old);
+    envelopes(&mut d, &[]);
+    assert!(data(&d).playlist.automation.is_empty());
+    assert_ne!(score(&d)["tracks"]["probe"]["pan"], 0.);
+}
+
+#[test]
+fn edit_automation_reopens_live_and_bypassed_mixer_curves_without_changing_them() {
+    let (mut d, _) = signal(false);
+    d.app.editor.bottom.height = Some(320.);
+    d.frame(vec![]);
+    for (parameter, start, end) in [("gain", 1., 0.5), ("pan", 0., -0.5)] {
+        let old = token(&d);
+        assert!(d.app.edit(
+            json!({"op":"automation","track":"probe","parameter":parameter,
+            "lane":{"points":[[0,start],[960,end]],"bends":{"0":0.5},"bypass":parameter == "pan"}})
+        ));
+        settle(&mut d, &old);
+    }
+    let original = data(&d).playlist.automation.clone();
+    let old = token(&d);
+    for control in ["mixer-fader-probe", "mixer-pan-probe", "mixer-fader-probe"] {
+        right_click(&mut d, control);
+        assert!(shows(&mut d, "Edit automation"));
+        assert!(!shows(&mut d, "Automate"));
+        click(&mut d, "edit-automation");
+        envelopes(&mut d, &["probe-gain", "probe-pan"]);
+    }
+    assert!(!d.app.automation_armed());
+    assert_eq!(data(&d).playlist.automation, original);
+    assert_eq!(token(&d), old);
+}
+
+#[test]
+fn automation_write_records_one_fader_gesture_and_escape_discards_it() {
+    let (mut d, x) = signal(false);
+    d.app.editor.bottom.height = Some(320.);
+    d.frame(vec![]);
+    click(&mut d, "automation");
+    click(&mut d, "automation-write");
+    assert!(d.app.automation_armed());
+    let epoch = play_probe(&mut d);
+    let old = token(&d);
+    let gain = score(&d)["tracks"]["probe"]["gain"].clone();
+    for cancel in [true, false] {
+        let start = at(&d, "mixer-fader-probe");
+        d.motion(start);
+        d.button(start, true);
+        d.motion(start + vec2(0., 16.));
+        assert!(d.app.gesture.is_some());
+        d.pull(1200);
+        d.wait(|s| s.position >= if cancel { 1200 } else { 2400 });
+        d.motion(start + vec2(0., 34.));
+        if cancel {
+            d.key(Key::Escape, Modifiers::NONE);
+        }
+        d.button(start + vec2(0., 34.), false);
+        if cancel {
+            saved(&mut d);
+            assert_eq!(token(&d), old);
+            assert!(data(&d).playlist.automation.is_empty());
+        }
+    }
+    settle(&mut d, &old);
+    lab_clock(&d, &epoch, 2400);
+    only_envelope(&mut d, "probe-gain");
+    assert_eq!(score(&d)["tracks"]["probe"]["gain"], gain);
+    let lane = &data(&d).playlist.automation["probe"]["gain"];
+    assert!(lane.points.len() >= 2);
+    assert!(lane.value(96).unwrap() < lane.value(48).unwrap());
+    let rendered = d.reference();
+    compare(&d.pull(512), &rendered[2400..2912]);
+    undo(&mut d);
+    assert!(data(&d).playlist.automation.is_empty());
+    compare(&d.reference()[..x.len()], &x);
 }
 
 fn lab_peak(a: &[[f32; 2]], b: &[[f32; 2]]) -> f32 {
@@ -1806,22 +2074,9 @@ fn track_eq_and_strip_dsp_controls_are_audible_and_resettable() {
 }
 
 #[test]
-fn exclusive_solo_toggles_off_from_button_right_click_and_key() {
+fn exclusive_solo_toggles_off_from_right_click_and_key() {
     let mut d = open();
     let original = d.prefix(8192);
-
-    let t = token(&d);
-    click(&mut d, "mixer-solo-snare");
-    settle(&mut d, &t);
-    assert_eq!(score(&d)["tracks"]["snare"]["solo"], true);
-    let t = token(&d);
-    click(&mut d, "mixer-solo-snare");
-    settle(&mut d, &t);
-    assert!(
-        data(&d).view.tracks.iter().all(|r| !r.solo && r.heard),
-        "second click on Mixer S should unsolo"
-    );
-    compare(&hear(&mut d), &original[..8192]);
 
     let t = token(&d);
     right_click(&mut d, "mixer-mute-snare");
@@ -1834,6 +2089,7 @@ fn exclusive_solo_toggles_off_from_button_right_click_and_key() {
         data(&d).view.tracks.iter().all(|r| !r.solo && r.heard),
         "second right-click on Mixer mute light should unsolo"
     );
+    compare(&hear(&mut d), &original[..8192]);
 
     click(&mut d, "mixer-snare");
     let t = token(&d);
@@ -1849,14 +2105,14 @@ fn exclusive_solo_toggles_off_from_button_right_click_and_key() {
     );
 
     let t = token(&d);
-    click(&mut d, "mixer-solo-snare");
+    right_click(&mut d, "mixer-mute-snare");
     settle(&mut d, &t);
     let t = token(&d);
-    ctrl_click(&mut d, "mixer-solo-kick");
+    right_click_with(&mut d, "mixer-mute-kick", Modifiers::COMMAND);
     settle(&mut d, &t);
     assert_eq!(data(&d).view.tracks.iter().filter(|r| r.solo).count(), 2);
     let t = token(&d);
-    click(&mut d, "mixer-solo-snare");
+    right_click(&mut d, "mixer-mute-snare");
     settle(&mut d, &t);
     assert_eq!(
         data(&d)
@@ -1869,7 +2125,7 @@ fn exclusive_solo_toggles_off_from_button_right_click_and_key() {
         ["snare"]
     );
     let t = token(&d);
-    click(&mut d, "mixer-solo-snare");
+    right_click(&mut d, "mixer-mute-snare");
     settle(&mut d, &t);
     assert!(data(&d).view.tracks.iter().all(|r| !r.solo));
     compare(&hear(&mut d), &original[..8192]);

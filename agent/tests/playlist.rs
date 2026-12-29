@@ -716,6 +716,228 @@ fn invalid_clip_notes_are_atomic() -> Result<()> {
 }
 
 #[test]
+fn mixer_automation_is_audible_bypassable_and_reversible() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut desk, v) = song(dir.path())?;
+    let guide = desk.request(&json!({"op":"describe","operation":"automation"}), false)?;
+    assert_eq!(guide["example"]["op"], "automation");
+    assert_eq!(
+        guide["fields"],
+        json!(["track", "parameter", "lane", "remove"])
+    );
+    let unity = bars(&desk, &v, 1)?;
+    let manual = act(
+        &mut desk,
+        json!({"op":"track","track":"master","gain":0.5}),
+        &v,
+    )?;
+    let original = bars(&desk, &manual, 1)?;
+    let mut write = json!({"op":"automation","track":"master","parameter":"gain",
+        "lane":{"points":[[240,0.0],[1920,1.0],[40000,0.5]],"mode":"step"}});
+    let automated = act(&mut desk, write.clone(), &manual)?;
+    assert_eq!(automated["score"]["tracks"], manual["score"]["tracks"]);
+    assert_eq!(automated["frames"], manual["frames"]);
+    let lane = &automated["score"]["playlist"]["automation"]["backing"]["gain"];
+    assert_eq!(lane["bypass"], false);
+    assert_eq!(lane["points"], write["lane"]["points"]);
+    let mix = bars(&desk, &automated, 1)?;
+    assert!(silent(&mix[..BAR / 2]));
+    assert!(loud(&mix[BAR / 2..]));
+    assert!(close(&mix[BAR / 2..], &unity[BAR / 2..]));
+    write["lane"]["bypass"] = json!(true);
+    let bypass = act(&mut desk, write, &automated)?;
+    assert!(close(&bars(&desk, &bypass, 1)?, &original));
+    let restored = reverse(&mut desk, &bypass, &bypass)?;
+    assert_eq!(restored["digest"], automated["digest"]);
+    let removed = act(
+        &mut desk,
+        json!({"op":"automation","track":"backing","parameter":"gain","remove":true}),
+        &restored,
+    )?;
+    assert_eq!(removed["digest"], manual["digest"]);
+    Ok(())
+}
+
+#[test]
+fn mixer_automation_bends_are_audible_and_undoable() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut desk, v) = song(dir.path())?;
+    let unity = bars(&desk, &v, 1)?;
+    let guide = desk.request(&json!({"op":"describe","operation":"automation"}), false)?;
+    let mut command = guide["example"].clone();
+    command["track"] = json!("master");
+    let automated = act(&mut desk, command, &v)?;
+    let points = &automated["score"]["playlist"]["automation"]["backing"]["gain"];
+    assert_eq!(points["bends"]["0"], 0.5);
+    let heard = bars(&desk, &automated, 1)?;
+    assert!(loud(&heard[BAR / 2..]));
+    for (frame, (source, sample)) in unity.iter().zip(heard).enumerate() {
+        let progress = frame as f64 / BAR as f64;
+        let gain = (-3. * progress).exp_m1() / (-3.0_f64).exp_m1();
+        assert!((sample[0] - source[0] * gain as f32).abs() < 2e-6);
+    }
+    let restored = reverse(&mut desk, &automated, &automated)?;
+    assert_eq!(restored["digest"], v["digest"]);
+    Ok(())
+}
+
+#[test]
+fn mixer_automation_follows_clones_and_is_removed_with_its_targets() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut desk, v) = song(dir.path())?;
+    let setup = run(
+        &mut desk,
+        &v,
+        json!([
+            {"op":"add_track","kind":"bus","id":"verb"},
+            {"op":"send","track":"keys","to":"verb"},
+            {"op":"automation","track":"keys","parameter":"send:verb","lane":{"points":[[0,0.2],[240,1.0]]}},
+            {"op":"automation","track":"keys","parameter":"pan","lane":{"points":[[0,-1.0],[960,1.0]]}},
+            {"op":"automation","track":"verb","parameter":"gain","lane":{"points":[[0,0.3]]}},
+            {"op":"clone_track","track":"keys","id":"double"}
+        ]),
+    )?;
+    let lanes = &setup["score"]["playlist"]["automation"];
+    assert_eq!(lanes["keys"]["pan"]["mode"], "linear");
+    assert_eq!(lanes["double"], lanes["keys"]);
+    let disconnected = act(
+        &mut desk,
+        json!({"op":"send","track":"double","to":"verb","remove":true}),
+        &setup,
+    )?;
+    let next = &disconnected["score"]["playlist"]["automation"];
+    assert!(next["double"].get("send:verb").is_none());
+    assert_eq!(next["double"]["pan"], lanes["double"]["pan"]);
+    assert_eq!(next["keys"], lanes["keys"]);
+    let deleted = act(
+        &mut desk,
+        json!({"op":"delete_track","track":"verb"}),
+        &disconnected,
+    )?;
+    assert_eq!(
+        deleted["score"]["playlist"]["automation"],
+        json!({"keys":{"pan":lanes["keys"]["pan"]},"double":{"pan":lanes["double"]["pan"]}})
+    );
+    let restored = reverse(&mut desk, &deleted, &deleted)?;
+    assert_eq!(restored["digest"], disconnected["digest"]);
+    let reset = act(
+        &mut desk,
+        json!({"op":"track","track":"keys","reset":true}),
+        &restored,
+    )?;
+    assert!(reset["score"]["playlist"]["automation"]
+        .get("keys")
+        .is_none());
+    Ok(())
+}
+
+#[test]
+fn patch_and_slot_lanes_clone_and_disappear_with_their_own_device() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut desk, v) = song(dir.path())?;
+    let setup = run(
+        &mut desk,
+        &v,
+        json!([
+            {"op":"automation","track":"keys","parameter":"effect/colour/Brightness","lane":{"points":[[0,200],[960,8000]]}},
+            {"op":"automation","track":"keys","parameter":"slot/colour/mix","lane":{"points":[[0,0.2],[240,1.0]]}},
+            {"op":"automation","track":"keys","parameter":"slot/colour/bypass","lane":{"mode":"step","points":[[0,0],[960,1]]}},
+            {"op":"clone_track","track":"keys","id":"copy"}
+        ]),
+    )?;
+    let copy = &setup["score"]["playlist"]["automation"]["copy"];
+    let fx = setup["score"]["tracks"]["copy"]["effects"][0]
+        .as_str()
+        .context("Missing copied effect")?;
+    assert_ne!(fx, "colour");
+    assert_eq!(
+        copy[format!("effect/{fx}/Brightness")]["points"],
+        json!([[0, 200.], [960, 8000.]])
+    );
+    assert_eq!(
+        copy[format!("slot/{fx}/mix")]["points"],
+        json!([[0, 0.2], [240, 1.0]])
+    );
+    assert_eq!(copy[format!("slot/{fx}/bypass")]["mode"], "step");
+    let removed = act(
+        &mut desk,
+        json!({"op":"remove_effect","track":"keys","slot":1}),
+        &setup,
+    )?;
+    assert!(removed["score"]["playlist"]["automation"]
+        .get("keys")
+        .is_none());
+    assert_eq!(&removed["score"]["playlist"]["automation"]["copy"], copy);
+    Ok(())
+}
+
+#[test]
+fn tempo_automation_drives_song_length_and_grid_and_bypass_restores_the_map() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut desk, original) = song(dir.path())?;
+    let mut op = json!({"op":"automation","track":"master","parameter":"tempo","lane":{"mode":"step","points":[[0,120],[960,60]]}});
+    let changed = act(&mut desk, op.clone(), &original)?;
+    let clock = philoop_music::Clock::new(48000, u64::MAX, &changed["score"])?;
+    assert_eq!(clock.position(&json!({"beat":2}))?, 72000);
+    assert_eq!(original["score"]["tempo"], changed["score"]["tempo"]);
+    assert!(changed["frames"].as_u64() > original["frames"].as_u64());
+    op["lane"]["bypass"] = json!(true);
+    let restored = act(&mut desk, op, &changed)?;
+    assert_eq!(restored["frames"], original["frames"]);
+    Ok(())
+}
+
+#[test]
+fn invalid_mixer_automation_is_rejected_atomically() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut desk, v) = song(dir.path())?;
+    for (track, parameter, points) in [
+        ("absent", "gain", json!([[0, 1]])),
+        ("keys", "gain", json!([])),
+        ("keys", "gain", json!([[0, 1], [0, 0]])),
+        ("keys", "gain", json!([[1, 0], [0, 1]])),
+        ("keys", "gain", json!([[0, 2]])),
+        ("keys", "gain", json!([[0, -0.01]])),
+        ("keys", "pan", json!([[0, -1.01]])),
+        ("keys", "send:absent", json!([[0, 1]])),
+        ("keys", "unknown", json!([[0, 1]])),
+        ("keys", "mute", json!([[0, 1]])),
+        ("keys", "eq/3/db", json!([[0, 1]])),
+        ("keys", "eq/0/hz", json!([[0, 0]])),
+        ("keys", "eq/2/width", json!([[0, 1.1]])),
+        ("keys", "stereo_sep", json!([[0, -1.1]])),
+        ("keys", "effect/colour/nonexistent", json!([[0, 1]])),
+        ("keys", "slot/colour/mix", json!([[0, -0.1]])),
+        ("keys", "slot/colour/bypass", json!([[0, 1]])),
+        ("keys", "tempo", json!([[0, 90]])),
+        ("backing", "tempo", json!([[0, 0]])),
+    ] {
+        let lane = json!({"points":points});
+        let write = json!({"op":"automation","track":track,"parameter":parameter,"lane":lane});
+        assert!(act(&mut desk, write.clone(), &v).is_err(), "{write}");
+        let raw = json!({"op":"arrange","edits":[
+            {"path":["playlist","automation"],"value":{track:{parameter:lane}}}
+        ]});
+        assert!(act(&mut desk, raw.clone(), &v).is_err(), "{raw}");
+    }
+    for cmd in [
+        json!({"op":"automation","track":"keys","parameter":"gain"}),
+        json!({"op":"automation","track":"keys","parameter":"gain","lane":{"points":[[0,1]]},"remove":true}),
+        json!({"op":"automation","track":"keys","parameter":"gain","lane":{"points":[[0,1]],"mode":"hold"}}),
+        json!({"op":"automation","track":"keys","parameter":"gain","lane":{"points":[[0,1],[960,0]],"bends":{"0":1.1}}}),
+        json!({"op":"automation","track":"keys","parameter":"gain","lane":{"points":[[0,1],[960,0]],"bends":{"960":0.5}}}),
+        json!({"op":"automation","track":"keys","parameter":"gain","lane":{"points":[[0,1],[960,0]],"mode":"step","bends":{"0":0.5}}}),
+    ] {
+        assert!(act(&mut desk, cmd.clone(), &v).is_err(), "{cmd}");
+    }
+    assert_eq!(
+        desk.request(&json!({"op":"inspect"}), false)?["token"],
+        v["token"]
+    );
+    Ok(())
+}
+
+#[test]
 fn automation_and_nested_undo_on_a_track_effect() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (mut desk, v) = song(dir.path())?;
@@ -2185,6 +2407,62 @@ fn native_rate_wav_and_aiff_load_like_fl_studio_without_import_resampling() -> R
 
     assert_eq!(std::fs::read(&wav44)?, wav44_before);
     assert_eq!(std::fs::read(&aiff44)?, aiff44_before);
+    Ok(())
+}
+
+#[test]
+fn sampler_automation_latches_at_each_trigger_and_tracks_replaced_media() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("switches.phlp");
+    let take = dir.path().join("stereo.wav");
+    let mut desk = Desk::default();
+    let mut v = desk.request(&json!({"op":"new","path":path,"bpm":120}), false)?;
+    assert!(act(
+        &mut desk,
+        json!({"op":"automation","track":"backing","parameter":"sampler/normalize",
+            "lane":{"mode":"step","points":[[0,1]]}}),
+        &v,
+    )
+    .is_err());
+    for (frames, level) in [(4800, 0.25), (2400, 0.125)] {
+        std::fs::write(&take, fixture::wav(&vec![[level, level * 0.5]; frames])?)?;
+        v = act(
+            &mut desk,
+            json!({"op":"load_sample","track":"sampler","file":take}),
+            &v,
+        )?;
+        if frames == 4800 {
+            v = act(
+                &mut desk,
+                json!({"op":"add_clip","track":"sampler","id":"notes","tick":0}),
+                &v,
+            )?;
+            v = act(
+                &mut desk,
+                json!({"op":"notes","clip":"notes","set":{
+                    "one":{"tick":0,"duration":240,"pitch":60,"velocity":127},
+                    "two":{"tick":960,"duration":240,"pitch":60,"velocity":127}
+                }}),
+                &v,
+            )?;
+            let ops = [
+                ("swap_stereo", "step", 0., 1.),
+                ("invert_phase", "step", 0., 1.),
+                ("normalize", "step", 0., 1.),
+                ("length", "linear", 1., 0.5),
+                ("pitch_cents", "linear", 0., 1200.),
+            ].map(|(key, mode, a, b)| {
+                    json!({"op":"automation","track":"sampler",
+                    "parameter":format!("sampler/{key}"),"lane":{"mode":mode,"points":[[0,a],[48,b]]}})
+            });
+            v = run(&mut desk, &v, json!(ops))?;
+        }
+        let audio = desk.preview(v["token"].as_str().unwrap(), &json!([0, 28000]))?;
+        assert_eq!(audio[frames - 10], [level, level * 0.5]);
+        assert_eq!(audio[24010], [-0.5, -1.]);
+        assert_eq!(audio[24000 + frames / 4 - 10], [-0.5, -1.]);
+        assert_eq!(audio[24000 + frames / 4 + 10], [0.; 2]);
+    }
     Ok(())
 }
 

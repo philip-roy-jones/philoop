@@ -3,7 +3,7 @@ use crate::pact as runtime;
 use audio::Signal;
 use pact_spec::{
     abi::{RENDER_OFFLINE, RENDER_REALTIME},
-    Event, PluginCategory, TrackInfo,
+    PluginCategory, TrackInfo,
 };
 use store::Product;
 
@@ -51,6 +51,7 @@ pub(super) fn process(
     }
 
     let mut events = runtime::parse_midi_events(&node["events"])?;
+    let ramps = runtime::Ramps::read(inst.manifest(), &node["automation"])?;
     events.extend(runtime::step_events(inst.manifest(), &node["automation"])?);
     runtime::sort_timeline_events(&mut events);
 
@@ -58,13 +59,18 @@ pub(super) fn process(
     let mut zero_in = vec![0.0f32; block_size];
     let mut out_l = vec![0.0f32; block_size];
     let mut out_r = vec![0.0f32; block_size];
-    let mut block_events = Vec::new();
+    let mut block_events = Vec::with_capacity(pact_spec::abi::MAX_EVENTS_PER_BLOCK);
     let mut ev_idx = 0usize;
     let time = runtime::Tempo::read(node.get("tempo"), node.get("meter"))?;
 
     let mut start = 0usize;
     while start < frames {
         let (_, count) = time.run(start as u64, (frames - start).min(block_size));
+        let count = ramps.block_len(start as u64, count, 0, &events[ev_idx..]);
+        ensure!(
+            count > 0,
+            "Too many simultaneous PACT events at frame {start}"
+        );
         let transport = time.transport(start as u64, job.rate as f64, true, None);
         let end = (start + count) as u64;
         block_events.clear();
@@ -73,79 +79,10 @@ pub(super) fn process(
                 break;
             }
             let local_frame = (te.frame - start as u64) as u32;
-            let shifted = match te.event {
-                Event::NoteOn {
-                    channel,
-                    key,
-                    note_id,
-                    velocity,
-                    ..
-                } => Event::NoteOn {
-                    frame: local_frame,
-                    channel,
-                    key,
-                    note_id,
-                    velocity,
-                },
-                Event::NoteOff {
-                    channel,
-                    key,
-                    note_id,
-                    velocity,
-                    ..
-                } => Event::NoteOff {
-                    frame: local_frame,
-                    channel,
-                    key,
-                    note_id,
-                    velocity,
-                },
-                Event::NoteChoke {
-                    channel,
-                    key,
-                    note_id,
-                    ..
-                } => Event::NoteChoke {
-                    frame: local_frame,
-                    channel,
-                    key,
-                    note_id,
-                },
-                Event::ParamChange { id, value, .. } => Event::ParamChange {
-                    frame: local_frame,
-                    id,
-                    value,
-                },
-                Event::MidiCc {
-                    channel, cc, value, ..
-                } => Event::MidiCc {
-                    frame: local_frame,
-                    channel,
-                    cc,
-                    value,
-                },
-                Event::PitchBend { channel, value, .. } => Event::PitchBend {
-                    frame: local_frame,
-                    channel,
-                    value,
-                },
-                Event::NoteExpression {
-                    channel,
-                    expression,
-                    note_id,
-                    value,
-                    ..
-                } => Event::NoteExpression {
-                    frame: local_frame,
-                    channel,
-                    expression,
-                    note_id,
-                    value,
-                },
-            };
-            block_events.push(shifted);
+            block_events.push(runtime::with_event_frame(te.event, local_frame));
             ev_idx += 1;
         }
+        ramps.merge(start as u64, count, &mut block_events);
 
         if is_instrument {
             inst.process(

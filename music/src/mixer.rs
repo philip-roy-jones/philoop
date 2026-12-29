@@ -1,3 +1,4 @@
+use crate::parameter::{EqField, Mixer, Slot, Strip};
 use crate::playlist::FX_SLOTS;
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -47,38 +48,7 @@ pub fn fl_volume_norm(gain: f64) -> f64 {
     }
 }
 
-/// FL Studio's project panning law (Project general settings).
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum PanLaw {
-    /// Constant-power balance: 0 dB at center, the far side falls off.
-    #[default]
-    Circular,
-    /// Linear balance (0 dB at center and hard pan).
-    Triangular,
-}
-
-impl PanLaw {
-    /// Left/right linear gains for a stereo balance control (track faders
-    /// and individual notes): strictly `[1.0, 1.0]` at center so chained
-    /// tracks stay unity.
-    pub fn balance(self, pan: f64) -> [f64; 2] {
-        let p = pan.clamp(-1.0, 1.0);
-        if p == 0.0 {
-            return [1.0, 1.0];
-        }
-        match self {
-            Self::Circular => {
-                if p > 0.0 {
-                    [(1.0 - p).sqrt(), 1.0]
-                } else {
-                    [1.0, (1.0 + p).sqrt()]
-                }
-            }
-            Self::Triangular => [1.0 - p.max(0.0), 1.0 + p.min(0.0)],
-        }
-    }
-}
+pub use philoop_engine::automation::PanLaw;
 
 fn default_eq_width() -> f64 {
     DEFAULT_EQ_WIDTH
@@ -120,23 +90,15 @@ impl EqBand {
 
     /// Whether every parameter is in range.
     pub fn valid(&self) -> bool {
-        self.db.is_finite()
-            && self.db.abs() <= EQ_MAX_DB
-            && self.hz.is_finite()
-            && (EQ_MIN_HZ..=EQ_MAX_HZ).contains(&self.hz)
-            && self.width.is_finite()
-            && (0.0..=1.0).contains(&self.width)
+        EqField::Db.scale().contains(self.db)
+            && EqField::Hz.scale().contains(self.hz)
+            && EqField::Width.scale().contains(self.width)
     }
 
     /// Maps FL's normalized `0.0..=1.0` width knob to biquad Q (peaking) or
     /// shelf slope S (low/high shelf).
     pub fn q_or_slope(width: f64, shelf: bool) -> f64 {
-        let w = width.clamp(0.0, 1.0);
-        if shelf {
-            (1.2 - 0.9 * w).clamp(0.25, 1.2)
-        } else {
-            2.0_f64.powf(2.0 - 4.0 * w)
-        }
+        philoop_engine::automation::eq_q_or_slope(width, shelf)
     }
 
     /// Maps a normalized knob position `0.0..=1.0` logarithmically to Hz.
@@ -199,7 +161,7 @@ pub fn track_eq(track: &Value) -> Result<[EqBand; 3]> {
 /// Converts FL Studio's stereo separation (`-1.0` = 100% separated, `0.0` =
 /// original, `+1.0` = 100% merged/mono) into `(mid_gain, side_gain)`.
 pub fn stereo_sep_gains(sep: f64) -> (f64, f64) {
-    let s = sep.clamp(-1.0, 1.0);
+    let s = Strip::Separation.scale().clamp(sep);
     if s >= 0.0 {
         (1.0, 1.0 - s)
     } else {
@@ -210,7 +172,12 @@ pub fn stereo_sep_gains(sep: f64) -> (f64, f64) {
 /// Validates a track's strip fields beyond `gain`/`pan`/`mute`/`solo`/`name`:
 /// its separator and DSP toggles, color, stereo separation, delay and EQ.
 pub fn validate_track_dsp(_score: &Value, id: &str, track: &Value) -> Result<()> {
-    for flag in ["separator", "fx_enabled", "swap_stereo", "invert_phase"] {
+    for flag in [
+        "separator",
+        Strip::Effects.key(),
+        Strip::Swap.key(),
+        Strip::Invert.key(),
+    ] {
         if let Some(v) = track.get(flag) {
             ensure!(v.is_boolean(), "track {id}: {flag} must be boolean");
         }
@@ -221,9 +188,10 @@ pub fn validate_track_dsp(_score: &Value, id: &str, track: &Value) -> Result<()>
             "track {id}: color must be #RRGGBB"
         );
     }
-    if let Some(v) = track.get("stereo_sep") {
+    if let Some(v) = track.get(Strip::Separation.key()) {
         ensure!(
-            v.as_f64().is_some_and(|x| x.is_finite() && x.abs() <= 1.0),
+            v.as_f64()
+                .is_some_and(|x| Strip::Separation.scale().contains(x)),
             "track {id}: stereo_sep must be in -1..=1"
         );
     }
@@ -242,9 +210,9 @@ pub fn validate_track_dsp(_score: &Value, id: &str, track: &Value) -> Result<()>
 /// polarity inversion, or manual delay).
 pub fn has_strip_dsp(track: &Value) -> bool {
     let eq = track_eq(track).is_ok_and(|b| b.iter().any(|x| !x.is_flat()));
-    let sep = track["stereo_sep"].as_f64().unwrap_or(0.0) != 0.0;
-    let swap = track["swap_stereo"] == true;
-    let invert = track["invert_phase"] == true;
+    let sep = track[Strip::Separation.key()].as_f64().unwrap_or(0.0) != 0.0;
+    let swap = track[Strip::Swap.key()] == true;
+    let invert = track[Strip::Invert.key()] == true;
     let delay = track["delay_samples"].as_u64().unwrap_or(0) > 0;
     eq || sep || swap || invert || delay
 }
@@ -258,13 +226,90 @@ pub fn has_track_eq(track: &Value) -> bool {
 /// (3-band EQ -> stereo separation -> swap stereo -> reverse polarity -> delay).
 /// Returns `None` when every control is at its default, emitting zero overhead.
 pub fn strip_dsp_patch(track: &Value) -> Option<Value> {
-    if !has_strip_dsp(track) {
+    strip_patch(track, false, |_| None)
+}
+
+impl crate::score::Score {
+    pub(crate) fn strip_patch(&self, id: &str) -> Option<Value> {
+        let track = self.effective_track_dsp(id);
+        let Some(lanes) = self.automation.get(id) else {
+            return strip_dsp_patch(&track);
+        };
+        let has_eq = lanes
+            .keys()
+            .any(|name| matches!(Mixer::parse(name), Some(Mixer::Eq(..))));
+        strip_patch(&track, has_eq, |name| {
+            let lane = lanes.get(name)?;
+            let held = if let Some(Mixer::Eq(i, field)) = Mixer::parse(name) {
+                self.rides
+                    .override_value("dsp", id, &format!("{i}.{}", field.key()))
+            } else {
+                self.rides.override_value("tracks", id, name)
+            };
+            held.is_none().then_some(lane.as_ref())
+        })
+    }
+
+    pub(crate) fn rack_enabled(&self, id: &str) -> bool {
+        self.raw["tracks"][id][Strip::Effects.key()] != false
+            || self
+                .automation
+                .get(id)
+                .is_some_and(|lanes| lanes.contains_key(Strip::Effects.key()))
+    }
+
+    /// Wet fraction for an insert, shared by the live bus and Batch's blend
+    /// patch. The live bus feeds its manual mix ramp through input zero.
+    pub(crate) fn wet_controls(&self, id: &str, fx: &str, base: Option<f32>) -> Option<Value> {
+        let lanes = self.automation.get(id)?;
+        let mix = lanes.get(&Mixer::Slot(fx, Slot::Mix).key()).filter(|_| {
+            self.rides
+                .override_value("fx_mix", fx, Slot::Mix.key())
+                .is_none()
+        });
+        let bypass = lanes.get(&Mixer::Slot(fx, Slot::Bypass).key());
+        let enabled = lanes.get(Strip::Effects.key());
+        if mix.is_none() && bypass.is_none() && enabled.is_none() {
+            return None;
+        }
+        let mut nodes = json!({"one":{"op":"control","value":1}});
+        let control = |lane: &crate::automation::Lane| json!({"op":"control","value":0,"curve":crate::arrange::curve(lane)});
+        nodes["mix"] = match (mix, base) {
+            (Some(lane), _) => control(lane),
+            (None, Some(value)) => json!({"op":"control","value":value}),
+            (None, None) => json!({"op":"input","channel":0}),
+        };
+        nodes["bypass"] = bypass.map_or_else(|| json!({"op":"control","value":0}), |v| control(v));
+        nodes["enabled"] =
+            enabled.map_or_else(|| json!({"op":"control","value":1}), |v| control(v));
+        nodes["active"] = json!({"op":"sub","a":"one","b":"bypass"});
+        nodes["through"] = json!({"op":"mul","a":"active","b":"enabled"});
+        nodes["kw"] = json!({"op":"mul","a":"through","b":"mix"});
+        Some(nodes)
+    }
+}
+
+fn strip_patch<'a>(
+    track: &Value,
+    has_eq: bool,
+    lane: impl Fn(&str) -> Option<&'a crate::automation::Lane>,
+) -> Option<Value> {
+    let sep_lane = lane(Strip::Separation.key());
+    let swap_lane = lane(Strip::Swap.key());
+    let invert_lane = lane(Strip::Invert.key());
+    let mute_lane = lane(Strip::Mute.key());
+    if !has_eq
+        && [sep_lane, swap_lane, invert_lane, mute_lane]
+            .iter()
+            .all(Option::is_none)
+        && !has_strip_dsp(track)
+    {
         return None;
     }
     let eq = track_eq(track).ok()?;
-    let sep = track["stereo_sep"].as_f64().unwrap_or(0.0);
-    let swap = track["swap_stereo"] == true;
-    let invert = track["invert_phase"] == true;
+    let sep = track[Strip::Separation.key()].as_f64().unwrap_or(0.0);
+    let swap = track[Strip::Swap.key()] == true;
+    let invert = track[Strip::Invert.key()] == true;
     let delay = track["delay_samples"].as_u64().unwrap_or(0) as usize;
     let mut nodes = json!({
         "in_l": {"op": "input", "channel": 0},
@@ -273,14 +318,28 @@ pub fn strip_dsp_patch(track: &Value) -> Option<Value> {
     let mut l = "in_l".to_owned();
     let mut r = "in_r".to_owned();
     let kinds = ["low_shelf", "peak", "high_shelf"];
-    if eq.iter().any(|b| !b.is_flat()) {
+    if has_eq || eq.iter().any(|b| !b.is_flat()) {
         for i in 0..3 {
             let b = eq[i];
             let shelf = i != 1;
+            let [db, hz, width] = [EqField::Db, EqField::Hz, EqField::Width]
+                .map(|field| lane(&Mixer::Eq(i, field).key()));
             nodes[format!("eq{i}_hz")] = json!({"op": "control", "value": b.hz});
             nodes[format!("eq{i}_db")] = json!({"op": "control", "value": b.db});
-            nodes[format!("eq{i}_q")] =
-                json!({"op": "control", "value": EqBand::q_or_slope(b.width, shelf)});
+            if let Some(lane) = hz {
+                nodes[format!("eq{i}_hz")]["curve"] = crate::arrange::curve(lane);
+            }
+            if let Some(lane) = db {
+                nodes[format!("eq{i}_db")]["curve"] = crate::arrange::curve(lane);
+            }
+            nodes[format!("eq{i}_q")] = if let Some(lane) = width {
+                let key = format!("eq{i}_width");
+                nodes[&key] =
+                    json!({"op":"control","value":b.width,"curve":crate::arrange::curve(lane)});
+                json!({"op":"eq_width","input":key,"shelf":shelf})
+            } else {
+                json!({"op": "control", "value": EqBand::q_or_slope(b.width, shelf)})
+            };
             let nl = format!("eq{i}_l");
             let nr = format!("eq{i}_r");
             nodes[&nl] = json!({
@@ -295,11 +354,23 @@ pub fn strip_dsp_patch(track: &Value) -> Option<Value> {
             r = nr;
         }
     }
-    if sep != 0.0 {
-        let (mg, sg) = stereo_sep_gains(sep);
+    if sep != 0.0 || sep_lane.is_some() {
         nodes["half"] = json!({"op": "control", "value": 0.5});
-        nodes["sep_m"] = json!({"op": "control", "value": mg});
-        nodes["sep_s"] = json!({"op": "control", "value": sg});
+        if let Some(lane) = sep_lane {
+            nodes["one"] = json!({"op":"control","value":1});
+            nodes["sep"] = json!({"op":"control","value":sep,"curve":crate::arrange::curve(lane)});
+            nodes["sep_abs"] = json!({"op":"abs","input":"sep"});
+            nodes["sep_neg"] = json!({"op":"sub","a":"sep_abs","b":"sep"});
+            nodes["sep_pos"] = json!({"op":"add","a":"sep_abs","b":"sep"});
+            nodes["sep_mid"] = json!({"op":"mul","a":"sep_neg","b":"half"});
+            nodes["sep_side"] = json!({"op":"mul","a":"sep_pos","b":"half"});
+            nodes["sep_m"] = json!({"op":"sub","a":"one","b":"sep_mid"});
+            nodes["sep_s"] = json!({"op":"sub","a":"one","b":"sep_side"});
+        } else {
+            let (mg, sg) = stereo_sep_gains(sep);
+            nodes["sep_m"] = json!({"op": "control", "value": mg});
+            nodes["sep_s"] = json!({"op": "control", "value": sg});
+        }
         nodes["sum"] = json!({"op": "add", "a": l, "b": r});
         nodes["diff"] = json!({"op": "sub", "a": l, "b": r});
         nodes["mid"] = json!({"op": "mul", "a": "sum", "b": "half"});
@@ -311,11 +382,30 @@ pub fn strip_dsp_patch(track: &Value) -> Option<Value> {
         l = "sep_l".into();
         r = "sep_r".into();
     }
-    if swap {
+    if let Some(lane) = swap_lane {
+        nodes["one"] = json!({"op":"control","value":1});
+        nodes["swap"] = json!({"op":"control","value":0,"curve":crate::arrange::curve(lane)});
+        nodes["keep"] = json!({"op":"sub","a":"one","b":"swap"});
+        for (side, input, other) in [("l", &l, &r), ("r", &r, &l)] {
+            nodes[format!("keep_{side}")] = json!({"op":"mul","a":input,"b":"keep"});
+            nodes[format!("other_{side}")] = json!({"op":"mul","a":other,"b":"swap"});
+            nodes[format!("swap_{side}")] =
+                json!({"op":"add","a":format!("keep_{side}"),"b":format!("other_{side}")});
+        }
+        l = "swap_l".into();
+        r = "swap_r".into();
+    } else if swap {
         std::mem::swap(&mut l, &mut r);
     }
-    if invert {
-        nodes["neg"] = json!({"op": "control", "value": -1.0});
+    if invert || invert_lane.is_some() {
+        if let Some(lane) = invert_lane {
+            nodes["one"] = json!({"op":"control","value":1});
+            nodes["invert"] = json!({"op":"control","value":0,"curve":crate::arrange::curve(lane)});
+            nodes["twice"] = json!({"op":"add","a":"invert","b":"invert"});
+            nodes["neg"] = json!({"op":"sub","a":"one","b":"twice"});
+        } else {
+            nodes["neg"] = json!({"op": "control", "value": -1.0});
+        }
         nodes["inv_l"] = json!({"op": "mul", "a": l, "b": "neg"});
         nodes["inv_r"] = json!({"op": "mul", "a": r, "b": "neg"});
         l = "inv_l".into();
@@ -326,6 +416,15 @@ pub fn strip_dsp_patch(track: &Value) -> Option<Value> {
         nodes["dly_r"] = json!({"op": "delay", "input": r, "frames": delay, "feedback": 0.0});
         l = "dly_l".into();
         r = "dly_r".into();
+    }
+    if let Some(lane) = mute_lane {
+        nodes["one"] = json!({"op":"control","value":1});
+        nodes["mute"] = json!({"op":"control","value":0,"curve":crate::arrange::curve(lane)});
+        nodes["pass"] = json!({"op":"sub","a":"one","b":"mute"});
+        nodes["pass_l"] = json!({"op":"mul","a":l,"b":"pass"});
+        nodes["pass_r"] = json!({"op":"mul","a":r,"b":"pass"});
+        l = "pass_l".into();
+        r = "pass_r".into();
     }
     Some(json!({"op": "patch", "graph": {"nodes": nodes, "outputs": [l, r]}}))
 }
@@ -639,7 +738,7 @@ pub fn commit_slots_edits(
             id.clone(),
             FxMeta {
                 slot: idx as u8,
-                mix: mix.clamp(0.0, 1.0),
+                mix: Slot::Mix.scale().clamp(*mix),
             },
         );
     }

@@ -276,6 +276,7 @@ pub(super) fn request(path: &Path, r: &Value, registry: Registry) -> Result<Valu
         let p = project_score(&v, &score)?;
         let dir = root(path)?;
         let files = check_files(&p, &dir, &v["files"])?;
+        super::revision::check_lanes(&score, &dir, &files)?;
         super::revision::check_pact_edits(&v["score"], &score, &dir, &files)?;
         v = view(p, files)?;
     }
@@ -322,6 +323,19 @@ pub(super) fn request(path: &Path, r: &Value, registry: Registry) -> Result<Valu
         );
     }
     let [a, b] = interval(&v, r)?;
+    if matches!(op, "prepare_mix" | "mix_route" | "mix_sync") {
+        for (id, lanes) in crate::arrange::rows(&v["score"]["playlist"], "automation")? {
+            ensure!(
+                object(lanes)?
+                    .iter()
+                    .all(|(key, lane)| lane["bypass"] == true
+                        || crate::automation::device_target(id, key).is_some()
+                        || key.starts_with("sampler/")
+                        || matches!(key.as_str(), "tempo" | "swing_mix")),
+                "A stem bank uses static faders. Use preview or export for mixer automation."
+            );
+        }
+    }
     if op == "mix_route" || op == "mix_sync" {
         let bank = &r["bank"];
         ensure!(

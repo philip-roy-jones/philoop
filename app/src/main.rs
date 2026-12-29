@@ -663,6 +663,7 @@ impl Studio {
         }
         self.tick_preview(std::time::Instant::now());
         self.fl_frame();
+        self.sample_automation();
         self.pages.track_press(ctx);
         let song = self.song.clone();
         if let Some(s) = &song {

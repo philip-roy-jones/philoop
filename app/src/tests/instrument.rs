@@ -141,6 +141,19 @@ fn a_samplers_window_loads_a_sample_and_shows_its_length() {
 }
 
 #[test]
+fn sampler_knobs_and_switches_open_lanes_without_changing_the_sample() {
+    for field in philoop_music::parameter::sampler::Field::ALL {
+        let mut d = pages::open();
+        open_window(&mut d, "kick");
+        let before = token(&d);
+        super::mixer::right_click(&mut d, &format!("sampler-{}-kick", field.field()));
+        click(&mut d, &format!("automate-kick-{}", field.key()));
+        super::mixer::only_envelope(&mut d, &format!("kick-{}", field.key()));
+        assert_eq!(token(&d), before);
+    }
+}
+
+#[test]
 fn sampler_waveform_dsp_toggles_trim_pitch_and_cut_itself() {
     let mut d = pages::open();
     open_window(&mut d, "kick");
@@ -202,11 +215,11 @@ fn sampler_waveform_dsp_toggles_trim_pitch_and_cut_itself() {
     let s = &data(&d).playlist.samplers["kick"];
     assert!(s.normalize && s.normalize_gain > 1.1, "{s:?}");
     let t = token(&d);
-    click(&mut d, "sampler-swap-kick");
+    click(&mut d, "sampler-swap_stereo-kick");
     settle(&mut d, &t);
     assert!(data(&d).playlist.samplers["kick"].swap_stereo);
     let t = token(&d);
-    click(&mut d, "sampler-invert-kick");
+    click(&mut d, "sampler-invert_phase-kick");
     settle(&mut d, &t);
     assert!(data(&d).playlist.samplers["kick"].invert_phase);
     let t = token(&d);
@@ -217,24 +230,13 @@ fn sampler_waveform_dsp_toggles_trim_pitch_and_cut_itself() {
     drag(&mut d, "sampler-length-kick", vec2(0., 50.));
     settle(&mut d, &t);
     assert!(data(&d).playlist.samplers["kick"].length.is_some());
-    let len_pos = at(&d, "sampler-length-kick");
     let t = token(&d);
-    d.motion(len_pos);
-    for pressed in [true, false] {
-        d.frame(vec![
-            Input::PointerMoved(len_pos),
-            Input::PointerButton {
-                pos: len_pos,
-                button: PointerButton::Secondary,
-                pressed,
-                modifiers: Modifiers::NONE,
-            },
-        ]);
-    }
+    super::mixer::right_click(&mut d, "sampler-length-kick");
+    click(&mut d, "sampler-length-reset");
     settle(&mut d, &t);
     assert_eq!(data(&d).playlist.samplers["kick"].length, None);
     let t = token(&d);
-    drag(&mut d, "sampler-pitch-kick", vec2(0., -50.));
+    drag(&mut d, "sampler-pitch_cents-kick", vec2(0., -50.));
     settle(&mut d, &t);
     let cents = data(&d).playlist.samplers["kick"].pitch_cents;
     assert!((90..=110).contains(&cents), "pitch_cents={cents}");
@@ -305,13 +307,13 @@ fn dropping_sample_preserves_sampler_settings_and_non_samples_are_refused_cleanl
     click(&mut d, "sampler-reverse-kick");
     settle(&mut d, &t);
     let t = token(&d);
-    click(&mut d, "sampler-swap-kick");
+    click(&mut d, "sampler-swap_stereo-kick");
     settle(&mut d, &t);
     let t = token(&d);
-    click(&mut d, "sampler-invert-kick");
+    click(&mut d, "sampler-invert_phase-kick");
     settle(&mut d, &t);
     let t = token(&d);
-    drag(&mut d, "sampler-pitch-kick", vec2(0., -50.));
+    drag(&mut d, "sampler-pitch_cents-kick", vec2(0., -50.));
     settle(&mut d, &t);
     let before = data(&d).playlist.samplers["kick"].clone();
     assert!(before.reverse && before.swap_stereo && before.invert_phase);

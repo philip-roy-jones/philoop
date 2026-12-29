@@ -112,6 +112,7 @@ pub(super) fn render_faceplate(
     telemetry: &BTreeMap<String, Vec<f32>>,
     probe_prefix: &str,
     mut probe: impl FnMut(&str, Pos2),
+    control: oac_ui::ControlFn<'_>,
 ) -> Vec<SurfaceAction> {
     let pal = Palette::from_theme(theme);
     let mut actions = Vec::new();
@@ -122,6 +123,7 @@ pub(super) fn render_faceplate(
         telemetry,
         probe_prefix,
         probe: &mut probe,
+        control,
         actions: &mut actions,
         seq: 0,
     };
@@ -144,18 +146,19 @@ pub(super) fn render_faceplate(
     actions
 }
 
-struct Ctx<'a, F: FnMut(&str, Pos2)> {
+struct Ctx<'a, 'b, F: FnMut(&str, Pos2)> {
     pal: &'a Palette,
     manifest: &'a Manifest,
     params: &'a BTreeMap<String, f64>,
     telemetry: &'a BTreeMap<String, Vec<f32>>,
     probe_prefix: &'a str,
     probe: &'a mut F,
+    control: oac_ui::ControlFn<'b>,
     actions: &'a mut Vec<SurfaceAction>,
     seq: usize,
 }
 
-impl<F: FnMut(&str, Pos2)> Ctx<'_, F> {
+impl<F: FnMut(&str, Pos2)> Ctx<'_, '_, F> {
     fn next_salt(&mut self) -> usize {
         self.seq += 1;
         self.seq
@@ -709,6 +712,7 @@ impl<F: FnMut(&str, Pos2)> Ctx<'_, F> {
                 let mem_key = resp.id.with("pact-fp-knob");
                 let (val, changed, commit) = drag_scalar(ui, &resp, mem_key, spec, saved, 145.0);
                 self.record_probe(&format!("param-{}", spec.key), rect.center());
+                (self.control)(&resp, spec, None);
 
                 let norm = spec.normalize(val) as f32;
                 paint_monolithic_knob(
@@ -770,6 +774,7 @@ impl<F: FnMut(&str, Pos2)> Ctx<'_, F> {
                 let mem_key = resp.id.with("pact-fp-fader");
                 let (val, changed, commit) = drag_scalar(ui, &resp, mem_key, spec, saved, h);
                 self.record_probe(&format!("param-{}", spec.key), rect.center());
+                (self.control)(&resp, spec, None);
 
                 let norm = spec.normalize(val) as f32;
                 let p = ui.painter();
@@ -861,6 +866,7 @@ impl<F: FnMut(&str, Pos2)> Ctx<'_, F> {
             .corner_radius(CornerRadius::same(4)),
         );
         self.record_probe(&format!("param-{}", spec.key), resp.rect.center());
+        (self.control)(&resp, spec, None);
         if resp.clicked() && !spec.readonly {
             self.actions.push(SurfaceAction::SetParam {
                 key: spec.key.clone(),
@@ -896,6 +902,7 @@ impl<F: FnMut(&str, Pos2)> Ctx<'_, F> {
                     }
                 });
             self.record_probe(&format!("param-{}", spec.key), resp.response.rect.center());
+            (self.control)(&resp.response, spec, None);
         });
         if let Some(v) = picked.filter(|_| !spec.readonly) {
             let plain = if spec.kind == ParamKind::Enum {
@@ -928,17 +935,18 @@ impl<F: FnMut(&str, Pos2)> Ctx<'_, F> {
             }
             let (rect, resp) = ui.allocate_exact_size(vec2(side, side), Sense::click_and_drag());
             self.record_probe(&format!("xy-{}-{}", xs.key, ys.key), rect.center());
+            (self.control)(&resp, xs, Some(ys));
             let mut nx = xs.normalize(self.param_val(xs)) as f32;
             let mut ny = ys.normalize(self.param_val(ys)) as f32;
             let mut changed = false;
-            if (resp.dragged() || resp.clicked()) && !xs.readonly && !ys.readonly {
+            let commit = resp.drag_stopped() || resp.clicked();
+            if (resp.dragged() || commit) && !xs.readonly && !ys.readonly {
                 if let Some(pos) = resp.interact_pointer_pos() {
                     nx = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
                     ny = (1.0 - (pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
                     changed = true;
                 }
             }
-            let commit = resp.drag_stopped() || resp.clicked();
             let p = ui.painter();
             p.rect_filled(rect, CornerRadius::same(5), self.pal.screen);
             p.rect_stroke(
@@ -964,7 +972,7 @@ impl<F: FnMut(&str, Pos2)> Ctx<'_, F> {
             }
             p.circle_filled(dot, 5.0, accent);
             p.circle_stroke(dot, 5.0, Stroke::new(1.2_f32, self.pal.text));
-            if changed || commit {
+            if changed {
                 self.actions.push(SurfaceAction::SetParam {
                     key: xs.key.clone(),
                     value: xs.denormalize(f64::from(nx)),
@@ -1278,7 +1286,7 @@ fn drag_scalar(
             })
             .unwrap_or(saved);
         let changed = (final_val - saved).abs() > 1e-9;
-        return (final_val, changed, changed);
+        return (final_val, changed, true);
     }
     (saved, false, false)
 }

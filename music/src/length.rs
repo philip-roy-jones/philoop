@@ -141,7 +141,10 @@ pub(crate) fn floor(project: &Value) -> Result<u64> {
     let silent = node["op"] == "patch"
         && node["graph"]["nodes"].as_object().is_some_and(|nodes| {
             nodes.values().all(|n| {
-                n["op"] == "control" && n["value"].as_f64() == Some(0.) && n.get("events").is_none()
+                n["op"] == "control"
+                    && n["value"].as_f64() == Some(0.)
+                    && n.get("events").is_none()
+                    && n.get("curve").is_none()
             })
         });
     Ok(if silent { 1 } else { frames })

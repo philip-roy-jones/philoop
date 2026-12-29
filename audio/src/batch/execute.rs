@@ -29,6 +29,11 @@ impl Processor<'_> {
                     .sample(n, j.rate, range)?,
             ),
             "mix" => Product::new(audio::mix(n, range, inputs)?),
+            "fader" => Product::new(audio::fader(
+                n,
+                range,
+                &inputs[text(&n["inputs"], "audio")],
+            )?),
             "patch" => Product::new(audio::patch(n, j.rate, j.frames, inputs)?),
             "plugin" => plugin::process(
                 j,
@@ -553,7 +558,7 @@ pub fn preview(
     let pinned = job.request["action"] == "pinned";
     if pinned
         && fields(&plan["nodes"]).values().any(|r| {
-            !matches!(text(r, "op"), "sample" | "mix")
+            !matches!(text(r, "op"), "sample" | "mix" | "fader")
                 && !matches!(text(r, "action"), "read" | "skip")
         })
     {

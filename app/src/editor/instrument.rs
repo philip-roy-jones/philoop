@@ -1,6 +1,8 @@
 use super::*;
 use crate::controls::{Knob, Number, GREEN, ORANGE};
 use philoop::TrackView;
+use philoop_music::parameter::sampler::{apply, fraction, Field};
+use philoop_music::parameter::Performance;
 use philoop_music::playlist::{Panel, Sampler};
 
 const MISC_STRIP: f32 = 38.;
@@ -114,7 +116,11 @@ impl Studio {
 
     fn sampler_body(&mut self, ui: &mut Ui, s: &Song, d: &Pages, c: &TrackView) {
         let id = c.id.as_str();
-        let sampler = d.playlist.samplers.get(id).cloned().unwrap_or_default();
+        let Some(base) = d.playlist.samplers.get(id) else {
+            return;
+        };
+        let mut sampler = base.clone();
+        apply(&mut sampler, |key| self.automation_value(id, key));
         let frames = sampler.frames;
         let width = ui.available_width();
         let (file, _) = ui.allocate_exact_size(vec2(width, 34.), Sense::hover());
@@ -200,38 +206,29 @@ impl Studio {
 
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 10.;
-            let mut reverse = sampler.reverse;
-            let r_resp = ui.checkbox(&mut reverse, "Reverse");
-            self.pages
-                .probe(&format!("sampler-reverse-{id}"), r_resp.rect.center());
-            if r_resp.changed() {
-                self.edit(json!({"op":"sampler","track":id,"reverse":reverse}));
-            }
-            let mut normalize = sampler.normalize;
-            let n_resp = ui.checkbox(&mut normalize, "Normalize");
-            self.pages
-                .probe(&format!("sampler-normalize-{id}"), n_resp.rect.center());
-            if n_resp.changed() {
-                self.edit(json!({"op":"sampler","track":id,"normalize":normalize}));
-            }
-            let mut swap = sampler.swap_stereo;
-            let s_resp = ui.checkbox(&mut swap, "Swap stereo");
-            self.pages
-                .probe(&format!("sampler-swap-{id}"), s_resp.rect.center());
-            if s_resp.changed() {
-                self.edit(json!({"op":"sampler","track":id,"swap_stereo":swap}));
-            }
-            let mut invert = sampler.invert_phase;
-            let i_resp = ui.checkbox(&mut invert, "Reverse polarity");
-            self.pages
-                .probe(&format!("sampler-invert-{id}"), i_resp.rect.center());
-            if i_resp.changed() {
-                self.edit(json!({"op":"sampler","track":id,"invert_phase":invert}));
+            for &field in Field::SWITCHES {
+                let key = field.field();
+                let mut value = field.value(&sampler) != 0.;
+                let response = ui.checkbox(&mut value, field.name());
+                self.pages
+                    .probe(&format!("sampler-{key}-{id}"), response.rect.center());
+                let automated = self.automate_control(
+                    ui,
+                    &response,
+                    id,
+                    field.key(),
+                    f64::from(value),
+                    response.changed(),
+                    response.changed(),
+                );
+                if !automated && response.changed() {
+                    self.edit(json!({"op":"sampler","track":id,key:value}));
+                }
             }
         });
         ui.add_space(6.);
 
-        let (preview_start, preview_len) = self.sampler_knobs_strip(ui, &sampler, id);
+        let (preview_start, preview_len) = self.sampler_knobs_strip(ui, base, &sampler, id);
         ui.add_space(6.);
 
         self.misc_row(ui, d, c);
@@ -240,7 +237,13 @@ impl Studio {
         self.sampler_waveform(ui, d, c, &sampler, preview_start, preview_len);
     }
 
-    fn sampler_knobs_strip(&mut self, ui: &mut Ui, sampler: &Sampler, id: &str) -> (u64, u64) {
+    fn sampler_knobs_strip(
+        &mut self,
+        ui: &mut Ui,
+        base: &Sampler,
+        sampler: &Sampler,
+        id: &str,
+    ) -> (u64, u64) {
         let frames = sampler.frames;
         let max_start = frames.saturating_sub(1);
         let cur_start = sampler.start.min(max_start);
@@ -254,93 +257,107 @@ impl Studio {
 
         let y = strip.top() + 17.;
         let cap_y = strip.top() + 36.;
-        let step_x = (strip.width() / 4.).max(54.);
+        let range_col = Field::KNOBS.len();
+        let step_x = (strip.width() / (range_col + 1) as f32).max(54.);
         let cx = |col: usize| strip.left() + step_x * (col as f32 + 0.5);
-
-        let start_rect = Rect::from_center_size(pos2(cx(0), y), vec2(22., 22.));
-        let start_key = format!("sampler-start-{id}");
-        let start_live = Knob::level(
-            "Sample start",
-            cur_start as f64,
-            0.0..=(max_start.max(1) as f64),
-            0.0,
-        )
-        .enabled(frames > 1)
-        .format(|v| {
-            let f = v.round() as u64;
-            if frames > 0 {
-                format!("{f} frames ({:.0}%)", f as f64 / frames as f64 * 100.)
-            } else {
-                "0 frames".into()
-            }
-        })
-        .probe(&start_key)
-        .show(ui, Id::new(("sampler-start", id)), start_rect);
-        if let Some(h) = start_live.hint {
-            self.hint(h);
-        }
-        let preview_start = (start_live.value.round() as u64).min(max_start);
-        if start_live.commit && frames > 1 && preview_start != sampler.start {
-            let mut cmd = json!({"op":"sampler","track":id,"start":preview_start});
-            if let Some(len) = sampler.length {
-                let max_l = frames.saturating_sub(preview_start).max(1);
-                if len > max_l {
-                    cmd["length"] = json!(max_l);
-                }
-            }
-            self.edit(cmd);
-        }
-
-        let len_rect = Rect::from_center_size(pos2(cx(1), y), vec2(22., 22.));
-        let len_key = format!("sampler-length-{id}");
-        let len_live = Knob::level(
-            "Sample length",
-            cur_len as f64,
-            1.0..=(avail_len.max(2) as f64),
-            avail_len as f64,
-        )
-        .enabled(avail_len > 1)
-        .format(|v| {
-            let f = v.round() as u64;
-            format!("{f} frames ({:.0}%)", f as f64 / avail_len as f64 * 100.)
-        })
-        .probe(&len_key)
-        .show(ui, Id::new(("sampler-length", id)), len_rect);
-        if let Some(h) = len_live.hint {
-            self.hint(h);
-        }
-        let preview_len = (len_live.value.round() as u64).clamp(1, avail_len);
-        if len_live.menu && sampler.length.is_some() {
-            self.edit(json!({"op":"sampler","track":id,"length":null}));
-        } else if len_live.commit && avail_len > 1 {
-            let next_opt = (preview_len < avail_len).then_some(preview_len);
-            if next_opt != sampler.length {
-                self.edit(json!({"op":"sampler","track":id,"length":next_opt}));
-            }
-        }
-
+        let caption = |col: usize, text: &str| {
+            p.text(
+                pos2(cx(col), cap_y),
+                Align2::CENTER_CENTER,
+                text,
+                FontId::proportional(8.),
+                CAPTION,
+            );
+        };
         let range_st = sampler.pitch_range.clamp(1, 48);
-        let max_cents = f64::from(range_st) * 100.0;
-        let pitch_norm = (f64::from(sampler.pitch_cents) / max_cents).clamp(-1.0, 1.0);
-        let pitch_rect = Rect::from_center_size(pos2(cx(2), y), vec2(22., 22.));
-        let pitch_key = format!("sampler-pitch-{id}");
-        let pitch_live = Knob::pan("Pitch", pitch_norm)
-            .format(move |v| format!("{:+.0} cents", v * max_cents))
-            .probe(&pitch_key)
-            .show(ui, Id::new(("sampler-pitch", id)), pitch_rect);
-        if let Some(h) = pitch_live.hint {
-            self.hint(h);
-        }
-        if pitch_live.commit {
-            let cents = (pitch_live.value * max_cents)
-                .round()
-                .clamp(-4800.0, 4800.0) as i32;
-            if cents != sampler.pitch_cents {
-                self.edit(json!({"op":"sampler","track":id,"pitch_cents":cents}));
+        let max_cents = (f64::from(range_st) * 100.).max(f64::from(sampler.pitch_cents).abs());
+        let mut preview_start = cur_start;
+        let mut preview_len = cur_len;
+
+        for (col, &field) in Field::KNOBS.iter().enumerate() {
+            let name = field.name();
+            let key = field.field();
+            let probe = format!("sampler-{key}-{id}");
+            let knob = match field {
+                Field::Start => {
+                    Knob::level(name, cur_start as f64, 0.0..=max_start.max(1) as f64, 0.)
+                        .enabled(frames > 1)
+                        .format(|v| {
+                            let f = v.round() as u64;
+                            if frames > 0 {
+                                format!("{f} frames ({:.0}%)", fraction(f, frames) * 100.)
+                            } else {
+                                "0 frames".into()
+                            }
+                        })
+                }
+                Field::Length => Knob::level(
+                    name,
+                    cur_len as f64,
+                    1.0..=avail_len.max(2) as f64,
+                    avail_len as f64,
+                )
+                .enabled(avail_len > 1)
+                .format(|v| {
+                    let f = v.round() as u64;
+                    format!("{f} frames ({:.0}%)", fraction(f, avail_len) * 100.)
+                }),
+                Field::PitchCents => Knob::pan(name, field.value(sampler) / max_cents)
+                    .format(move |v| format!("{:+.0} cents", v * max_cents)),
+                _ => {
+                    let target = field.target(sampler);
+                    Knob::level(
+                        name,
+                        target.value,
+                        target.min..=target.max,
+                        field.value(&Sampler::default()),
+                    )
+                    .format(move |v| format!("{v:.2} {}", target.unit))
+                }
+            };
+            let rect = Rect::from_center_size(pos2(cx(col), y), vec2(22., 22.));
+            let live = knob
+                .probe(&probe)
+                .show(ui, Id::new((field.key(), id)), rect);
+            caption(
+                col,
+                &name.trim_start_matches("Sample ").to_ascii_uppercase(),
+            );
+            let value = match field {
+                Field::Start => {
+                    preview_start = (live.value.round() as u64).min(max_start);
+                    fraction(preview_start, frames)
+                }
+                Field::Length => {
+                    preview_len = (live.value.round() as u64).clamp(1, avail_len);
+                    fraction(preview_len, frames)
+                }
+                Field::PitchCents => (live.value * max_cents).round(),
+                _ => live.value,
+            };
+            if self.sampler_control(ui, id, field, &live, value) || !live.commit {
+                continue;
+            }
+
+            let mut next = base.clone();
+            field.apply(&mut next, value);
+            if field == Field::Length {
+                next.length = (preview_len < avail_len.min(frames.saturating_sub(base.start)))
+                    .then_some(preview_len);
+            }
+            if &next != base {
+                let mut cmd = json!({"op":"sampler","track":id,key:field.setting(&next)});
+                if field == Field::Start {
+                    let max_len = frames.saturating_sub(next.start);
+                    if base.length.is_some_and(|len| len > max_len) {
+                        cmd[Field::Length.field()] = json!(max_len);
+                    }
+                }
+                self.edit(cmd);
             }
         }
 
-        let range_rect = Rect::from_center_size(pos2(cx(3), y), vec2(38., 20.));
+        let range_rect = Rect::from_center_size(pos2(cx(range_col), y), vec2(38., 20.));
         let range_key = format!("sampler-pitch-range-{id}");
         let range_live = Number::new("Pitch range", f64::from(range_st), 1.0..=48.0)
             .format(|v| format!("{:.0}", v.round()))
@@ -354,26 +371,32 @@ impl Studio {
             if next_range != sampler.pitch_range {
                 let limit = i32::from(next_range) * 100;
                 let mut cmd = json!({"op":"sampler","track":id,"pitch_range":next_range});
-                if sampler.pitch_cents.abs() > limit {
-                    cmd["pitch_cents"] = json!(sampler.pitch_cents.clamp(-limit, limit));
+                if base.pitch_cents.abs() > limit {
+                    cmd[Field::PitchCents.field()] = json!(base.pitch_cents.clamp(-limit, limit));
                 }
                 self.edit(cmd);
             }
         }
 
-        for (col, caption) in [(0, "START"), (1, "LENGTH"), (2, "PITCH"), (3, "RANGE")] {
-            p.text(
-                pos2(cx(col), cap_y),
-                Align2::CENTER_CENTER,
-                caption,
-                FontId::proportional(8.),
-                CAPTION,
-            );
-        }
+        caption(range_col, "RANGE");
         (
             preview_start,
             preview_len.min(frames.saturating_sub(preview_start)),
         )
+    }
+
+    fn sampler_control(
+        &mut self,
+        ui: &mut Ui,
+        track: &str,
+        field: Field,
+        live: &crate::controls::Live,
+        value: f64,
+    ) -> bool {
+        if let Some(hint) = &live.hint {
+            self.hint(hint);
+        }
+        self.bind_live(ui, track, field.key(), live, value)
     }
 
     fn sampler_waveform(
@@ -639,14 +662,22 @@ impl Studio {
             );
         }
         let swing_key = format!("instrument-swing-{id}");
-        let swing_live = Knob::level("Swing mix", c.swing_mix, 0.0..=1.0, 1.0)
+        let field = Performance::Swing;
+        let scale = field.scale();
+        let swing = self
+            .automation_value(id, field.key())
+            .unwrap_or(c.swing_mix);
+        let swing_live = Knob::level(field.name(), swing, scale.min..=scale.max, scale.default)
             .probe(&swing_key)
             .show(ui, Id::new(("instrument-swing", id)), swing_r);
-        if let Some(h) = swing_live.hint {
+        if let Some(h) = &swing_live.hint {
             self.hint(h);
         }
+        if self.bind_live(ui, id, field.key(), &swing_live, swing_live.value) {
+            return;
+        }
         if swing_live.commit && (swing_live.value - c.swing_mix).abs() > 1e-9 {
-            self.edit(json!({"op":"track","track":id,"swing_mix":swing_live.value}));
+            self.edit(json!({"op":"track","track":id,(field.key()):swing_live.value}));
         }
     }
 
@@ -666,6 +697,10 @@ impl Studio {
 
     fn instrument_panel(&mut self, ui: &mut Ui, d: &Pages, id: &str) {
         let spec = &d.score["instruments"][id];
+        if spec["op"] == "patch" {
+            self.patch_controls(ui, d, plugin_ui::Target::Track(id));
+            return;
+        }
         let panel = d.playlist.panels.get(id);
         let params = &philoop_music::playlist::instrument_controls(spec);
         if params.is_empty() {

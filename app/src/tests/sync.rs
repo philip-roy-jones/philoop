@@ -392,7 +392,8 @@ fn only_committed_gains_reach_a_deferred_song_start() {
 
     let mut d = Desktop::open("basic", Output::Manual);
     let original = d.render(256);
-    let gain = crate::editor::Parameter::Gain("backing".into());
+    let gain =
+        crate::editor::Parameter::Track("backing".into(), philoop_music::parameter::Strip::Gain);
     let mut saved = 1.;
     let mut revision = 0;
     let mut case = 0_u32;
@@ -469,10 +470,11 @@ fn mixer_changes_must_use_the_same_control_for_preview_and_save() {
         assert!(!d.app.edit(command));
         assert!(d.app.status.contains("Parameter"));
     }
-    let pan = crate::editor::Parameter::Pan("kick".into());
+    let pan = crate::editor::Parameter::Track("kick".into(), philoop_music::parameter::Strip::Pan);
     pan.hold(&mut d.app, 1.25);
     assert_eq!(d.app.gesture.as_ref().unwrap().held(), (&pan, 1.));
-    let gain = crate::editor::Parameter::Gain("kick".into());
+    let gain =
+        crate::editor::Parameter::Track("kick".into(), philoop_music::parameter::Strip::Gain);
     assert!(!gain.finish(&mut d.app, 1., 0.25));
     assert!(d.app.gesture.is_none());
     pan.hold(&mut d.app, 0.5);
@@ -485,7 +487,8 @@ fn mixer_changes_must_use_the_same_control_for_preview_and_save() {
 #[test]
 fn submitting_a_control_always_ends_its_preview() {
     let mut d = super::pages::open();
-    let level = crate::editor::Parameter::Gain("kick".into());
+    let level =
+        crate::editor::Parameter::Track("kick".into(), philoop_music::parameter::Strip::Gain);
     let initial = super::pages::token(&d);
     for blocked in [true, false] {
         level.hold(&mut d.app, 0.25);

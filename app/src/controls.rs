@@ -699,6 +699,9 @@ impl<'a> Light<'a> {
         self
     }
     pub fn show(self, ui: &mut Ui, id: Id, r: Rect) -> Lit {
+        self.show_padded(ui, id, r, 0.)
+    }
+    pub fn show_padded(self, ui: &mut Ui, id: Id, r: Rect, padding: f32) -> Lit {
         let sense = if self.enabled {
             Sense::CLICK
         } else {
@@ -711,7 +714,7 @@ impl<'a> Light<'a> {
         let solo = enabled && response.secondary_clicked();
         let p = ui.painter();
         let c = r.center();
-        let radius = r.width().min(r.height()) / 2.;
+        let radius = r.width().min(r.height()) / 2. - padding;
         let body = radius - 1.5;
         if self.on && enabled {
             p.circle_filled(c, radius + 2., GREEN.gamma_multiply(0.16));

@@ -61,7 +61,9 @@ impl Baseline {
             if same && !keys[name].is_null() && !self.keys[name].is_null() {
                 if keys[name] == self.keys[name] {
                     at = job.frames;
-                } else if (block > 0 || caps["range"] == true || n["op"] == "mix")
+                } else if (block > 0
+                    || caps["range"] == true
+                    || matches!(text(n, "op"), "mix" | "fader"))
                     && !self.files_changed(job, n)
                 {
                     let causal = block > 0 || caps["event_causal"] == true;
@@ -143,7 +145,7 @@ fn resume(
             return Ok(None);
         };
         json!({"frame":p["frame"],"bytes":p["size"],"object_key":info["key"]})
-    } else if !partial && (caps["range"] == true || n["op"] == "mix") {
+    } else if !partial && (caps["range"] == true || matches!(text(n, "op"), "mix" | "fader")) {
         let frame = safe.saturating_sub(num(&caps["history"]));
         if frame == 0 {
             return Ok(None);
@@ -448,7 +450,7 @@ pub fn build(job: &Job, base: Option<&Baseline>) -> Result<Value> {
             };
             row["reasons"] = reasons(job, name, base, changed);
             match text(n, "op") {
-                "pact" => row["channels"] = json!(2),
+                "pact" | "fader" => row["channels"] = json!(2),
                 "patch" => row["channels"] = json!(list(&n["graph"]["outputs"]).len()),
                 "sample" => {
                     let wave = audio::Wave::open(&job.root.join(text(&n["files"], "audio")))?;

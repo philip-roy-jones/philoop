@@ -495,7 +495,10 @@ fn deadline_matrix() {
                     assert!(start.elapsed() < duration + Duration::from_secs(10));
                     let t = Instant::now();
                     let pan = 0.48 + 0.36 * (count as f64 / 12.).sin();
-                    let parameter = crate::editor::Parameter::Pan("backing".into());
+                    let parameter = crate::editor::Parameter::Track(
+                        "backing".into(),
+                        philoop_music::parameter::Strip::Pan,
+                    );
                     if drag && t.duration_since(start) < duration - Duration::from_millis(300) {
                         if !held {
                             d.grab();

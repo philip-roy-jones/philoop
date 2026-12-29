@@ -508,6 +508,189 @@ fn a_sampler_track_repitches_c4_c5_and_c6_like_fl_resample() -> Result<()> {
 }
 
 #[test]
+fn mixer_automation_preserves_manual_switches_and_mutes_pre_sends() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("switches.phlp");
+    let dry = [0.75, -0.25];
+    let pin = stereo_wav(dir.path(), "signal.wav", &[dry; 1024])?;
+    let v = create(
+        &db,
+        &json!({
+            "files":{"signal.wav":pin},
+            "score":{
+                "tempo":[[0,120]],
+                "tracks":{
+                    "lead":{"kind":"audio","name":"Lead","position":0,"mute":true,"gain":0.,
+                        "fx_enabled":false,"sends":{"aux":1.},"pre_sends":["aux"]},
+                    "aux":track("bus","Aux",1)
+                },
+                "takes":{"Signal":"signal.wav"},
+                "clips":{"a":{"take":"Signal","track":"lead","span":[0,1024]}},
+                "effects":{"zero":gain_patch(0.)},
+                "playlist":{"patterns":{},"placements":{},"bypassed":{"zero":["lead",0]},
+                    "automation":{"lead":{
+                        "slot/zero/mix":{"points":[[0,0.],[4,1.]]},
+                        "slot/zero/bypass":{"mode":"step","points":[[0,0],[6,1],[8,0]]},
+                        "fx_enabled":{"mode":"step","points":[[0,1],[8,0]]},
+                        "mute":{"mode":"step","points":[[0,0],[10,1],[12,0]]},
+                        "swap_stereo":{"mode":"step","points":[[0,0],[12,1]]},
+                        "invert_phase":{"mode":"step","points":[[0,0],[14,1]]},
+                        "stereo_sep":{"points":[[0,0.],[14,0.],[16,1.],[20,-1.]]}
+                    }}
+                }
+            }
+        }),
+    )?;
+    let mut live = Session::open_native(&db, "musician", Stop::default())?;
+    live.prepare(128, Output::Manual, Registry::default())?;
+    live.command(json!({"op":"play","epoch":0}))?;
+    let audio = live.pull(1024)?;
+    assert_eq!(audio, render_batch(dir.path(), &v, 1024)?);
+    assert_eq!(audio[0], dry);
+    assert_eq!(audio[50], dry.map(|v| 0.5 * v));
+    assert_eq!(audio[149], [0.; 2]);
+    assert_eq!(audio[150], dry);
+    assert_eq!(audio[249], dry);
+    assert_eq!(audio[250], [0.; 2]);
+    assert_eq!(audio[300], [-0.25, 0.75]);
+    assert_eq!(audio[350], [0.25, -0.75]);
+    assert_eq!(audio[400], [-0.25; 2]);
+    assert_eq!(audio[450], [0.25, -0.75]);
+    assert_eq!(audio[500], [0.5, -0.5]);
+    let next = edit(
+        &db,
+        &v,
+        json!([
+            {"path":["playlist","automation","lead","slot/zero/bypass","bypass"],"value":true}
+        ]),
+    )?;
+    follow(&mut live, &next)?;
+    assert!(live.prepared());
+    live.command(json!({"op":"play","epoch":live.status()["epoch"]}))?;
+    let after = live.pull(1024)?;
+    assert_eq!(after[149], dry);
+    assert_eq!(after, render_batch(dir.path(), &next, 1024)?);
+    Ok(())
+}
+
+#[test]
+fn mixer_automation_sweeps_the_master_eq_and_returns_to_manual_controls() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("equalizer.phlp");
+    let tone = wav(
+        dir.path(),
+        "tone.wav",
+        (0..4096).map(|i| if i % 16 < 8 { 0.2 } else { -0.2 }),
+    )?;
+    let v = create(
+        &db,
+        &json!({
+            "files":{"tone.wav":tone},
+            "score":{
+                "tempo":[[0,120]],
+                "tracks":{"lead":track("audio", "Lead", 0)},
+                "takes":{"Tone":"tone.wav"},
+                "clips":{"a":{"take":"Tone","track":"lead","span":[0,4096]}},
+                "playlist":{"patterns":{},"placements":{},"automation":{"backing":{
+                    "eq/1/hz":{"points":[[0,1000.],[80,3000.]]},
+                    "eq/1/db":{"points":[[0,0.],[20,0.],[80,12.]],"bends":{"20":0.25}},
+                    "eq/1/width":{"points":[[0,0.],[80,1.]]}
+                }}}
+            }
+        }),
+    )?;
+    let mut live = Session::open_native(&db, "musician", Stop::default())?;
+    live.prepare(128, Output::Manual, Registry::default())?;
+    live.command(json!({"op":"play","epoch":0}))?;
+    let batch = render_batch(dir.path(), &v, 4096)?;
+    assert_eq!(live.pull(2500)?, batch[..2500]);
+    assert_eq!(batch[0], [0.2; 2]);
+    assert!(batch[2000..].iter().any(|x| x[0].abs() > 0.4));
+    live.ride(
+        "hold",
+        &[json!({"path":["tracks","backing","eq","1","db"],"value":0.})],
+    )?;
+    assert_eq!(live.pull(250)?[249][0].abs(), 0.2);
+    live.ride("cancel", &[])?;
+    assert!(live.pull(500)?.iter().any(|x| x[0].abs() > 0.4));
+    Ok(())
+}
+
+#[test]
+fn batch_reproduces_faders_and_sends_at_the_original_song_position() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("ride.phlp");
+    let mut song = full_velocity(routed(dir.path())?);
+    let score = &mut song["score"];
+    score["tracks"]["drums"]["sends"]["verb"] = json!(0.);
+    score["playlist"]["automation"] = json!({
+        "drums":{
+            "gain":{"points":[[50,0.2],[750,1.]]},
+            "pan":{"points":[[0,-1.],[960,1.]]},
+            "send:verb":{"points":[[0,1.],[960,0.]]}
+        },
+        "keys":{"pan":{"bypass":true,"points":[[0,-1.]]}},
+        "bass":{"send:verb":{"mode":"step","points":[[0,0.],[100,0.8]]}},
+        "backing":{"gain":{"points":[[0,0.3],[9000,1.]]}}
+    });
+    let mut view = create(&db, &song)?;
+    assert_eq!(view["frames"], SONG);
+    let bank =
+        json!({"op":"prepare_mix","expected":view["token"],"out":dir.path().join("bank.wav")});
+    assert!(project(&db, bank)
+        .unwrap_err()
+        .to_string()
+        .contains("static faders"));
+    let nodes = &view["project"]["nodes"];
+    assert_eq!(nodes["score/track/keys"]["op"], "patch");
+    assert_eq!(
+        nodes["score/pre/drums/verb"]["inputs"]["audio"],
+        "score/stem/drums"
+    );
+    assert_eq!(
+        nodes["score/send/bass/verb"]["inputs"]["audio"],
+        "score/track/bass"
+    );
+    assert_eq!(
+        nodes["score/track/backing"]["automation"]["gain"]["points"][1][0],
+        225000
+    );
+    for pass in 0..2 {
+        if pass == 1 {
+            view = edit(
+                &db,
+                &view,
+                json!([
+                    {"path":["playlist","pan_law"],"value":"triangular"},
+                    {"path":["tracks","drums","mute"],"value":true}
+                ]),
+            )?;
+            assert!(view["project"]["nodes"]
+                .get("score/pre/drums/verb")
+                .is_none());
+        }
+        let mut request = json!({
+            "op":"preview","expected":view["token"],"start":1831,"stop":7601,
+            "targets":["score/mix","score/track/drums","score/stem/drums","score/track/verb"]
+        });
+        let native = project(&db, request.clone())?;
+        request["store"] = json!(dir.path().join("store"));
+        let batch = project(&db, request)?;
+        for target in native["targets"].as_object().unwrap().keys() {
+            let read =
+                |v: &Value| serde_json::from_value::<Vec<[f32; 2]>>(v["targets"][target].clone());
+            let expected = read(&native)?;
+            let actual = read(&batch)?;
+            assert_eq!(actual.len(), expected.len());
+            for (i, (a, b)) in expected.iter().zip(&actual).enumerate() {
+                assert_eq!(a, b, "Batch mismatch in {target} at frame {}", 1831 + i);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn routed_tracks_play_live_as_rendered_and_as_the_batch_graph() -> Result<()> {
     let _render = RENDERS.shared();
     let dir = tempfile::tempdir()?;
@@ -1424,6 +1607,87 @@ fn songs_with_an_earlier_playlist_are_refused_untouched() -> Result<()> {
         "{error:#}"
     );
     assert_eq!(std::fs::read_dir(dir.path())?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn sampler_knob_preview_latches_at_the_next_hit_and_cancel_restores_saved_lanes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("preview.phlp");
+    let pin = wav(
+        dir.path(),
+        "tap.wav",
+        (0..4000).map(|i| if i < 2000 { 0.25 } else { 0.125 }),
+    )?;
+    let song = json!({
+        "files":{"tap.wav":pin}, "score":{
+            "tempo":[[0,120]], "tracks":{"kit":track("instrument","Kit",0)},
+            "takes":{"Tap":"tap.wav"}, "playlist":{
+                "samplers":{"kit":{"take":"Tap","frames":4000}},
+                "patterns":{"p":{"name":"Hits","events":{
+                    "a":note(0,24,60,127),"b":note(240,24,60,127),"c":note(480,24,60,127)}}},
+                "placements":{"a":{"track":"kit","pattern":"p","tick":0}},
+                "automation":{"kit":{"sampler/length":{"points":[[0,0.5]]}}}
+            }
+        }
+    });
+    let v = create(&db, &song)?;
+    let mut live = Session::open_native(&db, "musician", Stop::default())?;
+    live.prepare(128, Output::Manual, Registry::default())?;
+    live.command(json!({"op":"play","epoch":0}))?;
+    let knob =
+        |key: &str, value: f64| json!({"path":["playlist","samplers","kit",key],"value":value});
+    assert_eq!(live.pull(512)?[511], [0.25; 2]);
+    live.ride(
+        "hold",
+        &[
+            knob("start", 0.5),
+            knob("length", 0.25),
+            knob("pitch_cents", 1200.),
+        ],
+    )?;
+    assert!(live.ride("hold", &[knob("length", 1.1)]).is_err());
+    assert!(live.ride("hold", &[knob("reverse", 1.)]).is_err());
+    let held = live.pull(7680)?;
+    assert_eq!(held[1500 - 512], [0.25; 2]);
+    assert_eq!(held[6200 - 512], [0.125; 2]);
+    assert_eq!(held[6600 - 512], [0.; 2]);
+    live.ride("cancel", &[])?;
+    let restored = live.pull(7000)?;
+    assert_eq!(restored[13900 - 8192], [0.25; 2]);
+    assert_eq!(restored[14100 - 8192], [0.; 2]);
+    assert_eq!(live.status()["token"], v["token"]);
+    Ok(())
+}
+
+#[test]
+fn automated_sampler_keeps_its_trimmed_tail_and_matches_the_batch_graph() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("hits.phlp");
+    let pin = stereo_wav(dir.path(), "hit.wav", &[[0.25, 0.125]; 4000])?;
+    let song = json!({
+        "files":{"hit.wav":pin}, "score":{
+            "tempo":[[0,120]], "tracks":{"kit":track("instrument","Kit",0)},
+            "takes":{"Hit":"hit.wav"}, "playlist":{
+                "samplers":{"kit":{"take":"Hit","frames":4000}},
+                "patterns":{"p":{"name":"Hits","events":{
+                    "intro":note(0,24,60,127),"tail":note(3800,24,60,127)}}},
+                "placements":{"a":{"track":"kit","pattern":"p","tick":0}},
+                "automation":{"kit":{
+                    "sampler/length":{"points":[[0,0.5]]},
+                    "sampler/swap_stereo":{"mode":"step","points":[[0,1]]},
+                    "sampler/invert_phase":{"mode":"step","points":[[0,1]]}
+                }}
+            }
+        }
+    });
+    let v = create(&db, &song)?;
+    let audio = hear(&db, &v)?;
+    assert_eq!(audio[50], [-0.125, -0.25]);
+    assert_eq!(audio[96500], audio[50]);
+    assert_eq!(audio[97001], [0.; 2]);
+    let batch = render_batch(dir.path(), &v, BAR as usize)?;
+    assert_eq!(audio[..batch.len()], batch);
     Ok(())
 }
 
@@ -2520,6 +2784,208 @@ fn steps_on_instruments_and_effects_reach_every_render_path() -> Result<()> {
             assert_eq!(s.pull(100)?, fresh[frame..frame + 100]);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn held_patch_controls_override_manual_and_automated_values_until_cancel() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("gesture.phlp");
+    let song = json!({"files":{},"score":{
+        "tempo":[[0,120]],
+        "tracks":{"keys":{"kind":"instrument","position":0,"name":"Keys","effects":["amp"]}},
+        "instruments":{"keys":{"op":"patch","graph":{"nodes":{
+            "Synth/Level":{"op":"control","value":0.125}
+        },"outputs":["Synth/Level","Synth/Level"]}}},
+        "effects":{"amp":gain_patch(0.5)},
+        "playlist":{"automation":{"keys":{
+            "instrument/Synth/Level":{"mode":"step","points":[[0,0.5],[8,0.25]]}
+        }}}
+    }});
+    let initial = create(&db, &song)?;
+    let mut session = Session::open_native(&db, "musician", Stop::default())?;
+    session.prepare(128, Output::Manual, Registry::default())?;
+    session.command(json!({"op":"play","epoch":0}))?;
+    assert_eq!(session.pull(128)?, [[0.25; 2]; 128]);
+    let level =
+        json!({"path":["instruments","keys","graph","nodes","Synth/Level","value"],"value":1.});
+    let gain = json!({"path":["effects","amp","graph","nodes","g","value"],"value":0.75});
+    session.ride("hold", &[level, gain])?;
+    assert_eq!(session.pull(128)?, [[0.75; 2]; 128]);
+    let invalid = json!({"path":["effects","amp","graph","nodes","l","value"],"value":0.1});
+    assert!(session.ride("hold", &[invalid]).is_err());
+    assert_eq!(session.pull(128)?, [[0.75; 2]; 128]);
+    session.ride("cancel", &[])?;
+    assert_eq!(session.pull(128)?, [[0.125; 2]; 128]);
+    assert_eq!(session.status()["token"], initial["token"]);
+    Ok(())
+}
+
+#[test]
+fn patch_control_automation_plays_and_exports_without_overwriting_manual_settings() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("sweep.phlp");
+    let song = json!({"files":{},"score":{
+        "tempo":[[0,120]],
+        "tracks":{"keys":{"kind":"instrument","position":0,"name":"Keys","effects":["colour"]}},
+        "instruments":{"keys":{"op":"patch","graph":{"nodes":{
+            "Synth/Level":{"op":"control","value":0.1}
+        },"outputs":["Synth/Level","Synth/Level"]}}},
+        "effects":{"colour":{"op":"patch","graph":{"nodes":{
+            "input":{"op":"input","channel":0},
+            "Brightness":{"op":"control","value":3600},
+            "filter":{"op":"lowpass","input":"input","hz":"Brightness"}
+        },"outputs":["filter","filter"]}}},
+        "playlist":{"automation":{"keys":{
+            "instrument/Synth/Level":{"mode":"step","points":[[0,0.5],[10,-0.25]]},
+            "effect/colour/Brightness":{"points":[[2,0.],[8,8000.]],"bends":{"2":0.5}}
+        }}}
+    }});
+    let v = create(&db, &song)?;
+    for kind in ["instruments", "effects"] {
+        assert_eq!(v["score"][kind], song["score"][kind]);
+    }
+    let mut session = Session::open_native(&db, "musician", Stop::default())?;
+    session.prepare(128, Output::Manual, Registry::default())?;
+    session.command(json!({"op":"play","epoch":0}))?;
+    let live = session.pull(512)?;
+    let batch = render_batch(dir.path(), &v, 512)?;
+    assert_eq!(live, batch);
+    assert!(live[..51].iter().all(|sample| sample == &[0.; 2]));
+    assert!(live[60][0] > 0.2);
+    assert_eq!(live[249], [0.5; 2]);
+    assert_eq!(live[511], [-0.25; 2]);
+    Ok(())
+}
+
+#[test]
+fn playlist_steps_merge_with_existing_pact_automation_in_the_graph() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("lanes.phlp");
+    let gain = "param gain: pct = 0.5 (0.0..1.0)";
+    let (tone, pin) = pact(
+        dir.path(),
+        "tone",
+        &TEMPO_TONE
+            .replace(
+                "voice {",
+                &format!("{gain}\nparam blend: pct = 1.0 (0.0..1.0)\nvoice {{"),
+            )
+            .replace("tempo / 1000.0", "gain * blend"),
+    )?;
+    let (fx, fxpin) = pact(
+        dir.path(),
+        "level",
+        &TEMPO_GAIN
+            .replace("fn process", &format!("{gain}\nfn process"))
+            .replace("tempo / 240.0", "gain"),
+    )?;
+    let song = json!({"files":{tone.clone():pin,fx.clone():fxpin},"score":{
+        "tempo":[[0,120]],
+        "tracks":{"keys":{"kind":"instrument","position":0,"name":"Keys","effects":["amp"]}},
+        "instruments":{"keys":{"op":"pact","files":{"bundle":tone},
+            "automation":{"blend":{"mode":"step","points":[[0,0.5],[251,1.]]}}}},
+        "effects":{"amp":{"op":"pact","files":{"bundle":fx}}},
+        "playlist":{
+            "patterns":{"part":{"name":"Part","events":{"x":note(0,960,69,100)}}},
+            "placements":{"part":{"pattern":"part","tick":0,"track":"keys"}},
+            "automation":{"keys":{
+                "instrument/gain":{"mode":"step","points":[[3,0.25],[7,0.75]]},
+                "effect/amp/gain":{"mode":"step","points":[[1,0.5],[8,0.25],[4000,1.]]}
+            }}
+        }
+    }});
+    let v = create(&db, &song)?;
+    assert_eq!(v["frames"], BAR);
+    let native = render(
+        &db,
+        v["token"].as_str().unwrap(),
+        0,
+        512,
+        Registry::default(),
+    )?;
+    let batch = render_batch(dir.path(), &v, 512)?;
+    for i in 0..512 {
+        let level = if i < 175 { 0.25 } else { 0.75 };
+        let blend = if i < 251 { 0.5 } else { 1. };
+        let amp = if i < 200 { 0.5 } else { 0.25 };
+        assert_eq!(batch[i], [level * blend * amp; 2], "batch frame {i}");
+        assert_eq!(native[i], batch[i], "native frame {i}");
+    }
+    Ok(())
+}
+
+#[test]
+fn continuous_pact_lanes_follow_seeks_loops_and_live_overrides() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("ramps.phlp");
+    let gain = "param gain: pct = 0.5 (0.0..1.0)";
+    let (tone, pin) = pact(
+        dir.path(),
+        "ramp-tone",
+        &TEMPO_TONE
+            .replace("voice {", &format!("{gain}\nvoice {{"))
+            .replace("tempo / 1000.0", "gain"),
+    )?;
+    let (fx, fxpin) = pact(
+        dir.path(),
+        "ramp-amp",
+        &TEMPO_GAIN
+            .replace("fn process", &format!("{gain}\nfn process"))
+            .replace("tempo / 240.0", "gain"),
+    )?;
+    let song = json!({"files":{tone.clone():pin,fx.clone():fxpin},"score":{
+        "tempo":[[0,120]],
+        "tracks":{"keys":{"kind":"instrument","position":0,"name":"Keys","effects":["amp"]}},
+        "instruments":{"keys":{"op":"pact","files":{"bundle":tone}}},
+        "effects":{"amp":{"op":"pact","files":{"bundle":fx}}},
+        "playlist":{
+            "patterns":{"part":{"name":"Part","events":{"x":note(0,960,69,100)}}},
+            "placements":{"part":{"pattern":"part","tick":0,"track":"keys"}},
+            "automation":{"keys":{
+                "instrument/gain":{"points":[[1,0.25],[25,0.75]],"bends":{"1":0.5}},
+                "effect/amp/gain":{"points":[[0,1.],[16,0.25],[4000,1.]]}
+            }}
+        }
+    }});
+    let v = create(&db, &song)?;
+    assert_eq!(v["frames"], BAR);
+    let native = render(
+        &db,
+        v["token"].as_str().unwrap(),
+        0,
+        1024,
+        Registry::default(),
+    )?;
+    let batch = render_batch(dir.path(), &v, 1024)?;
+    for (i, sample) in native.iter().enumerate() {
+        let t = ((i as f64 - 25.) / 600.).clamp(0., 1.);
+        let level = 0.25 + 0.5 * (-3. * t).exp_m1() / (-3.0f64).exp_m1();
+        let effect = if i < 400 {
+            1. - 0.75 * i as f64 / 400.
+        } else {
+            0.25 + 0.75 * (i - 400) as f64 / 99600.
+        };
+        assert!(
+            (sample[0] - (level * effect) as f32).abs() < 1e-6,
+            "frame {i}"
+        );
+        assert_eq!(*sample, batch[i], "Batch frame {i}");
+    }
+    let mut s = Session::open_native(&db, "musician", Stop::default())?;
+    s.prepare(128, Output::Manual, Registry::default())?;
+    s.command(json!({"op":"play","epoch":0,"repeat":true,"visits":[[80,592]]}))?;
+    assert_eq!(s.pull(1024)?, native[80..592].repeat(2));
+    s.command(json!({"op":"seek","frame":111,"epoch":0,"jump":true}))?;
+    assert_eq!(s.pull(128)?, native[111..239]);
+    let instrument = json!({"path":["instruments","keys","params","gain"],"value":0.25});
+    let effect = json!({"path":["effects","amp","params","gain"],"value":0.75});
+    s.ride("hold", &[instrument, effect])?;
+    let missing = json!({"path":["effects","amp","params","unknown"],"value":0.25});
+    assert!(s.ride("hold", &[missing]).is_err());
+    assert_eq!(s.pull(128)?, [[0.1875; 2]; 128]);
+    s.ride("cancel", &[])?;
+    assert_eq!(s.pull(128)?, native[367..495]);
     Ok(())
 }
 

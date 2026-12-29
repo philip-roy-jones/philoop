@@ -175,6 +175,45 @@ impl Studio {
         let x = hints.right();
         let snap_rect = rect(x + 10., two.top() + 3., 92., 26.);
         self.global_snap_selector(ui, snap_rect);
+        if let Some(d) = &s.pages {
+            let lane = rect(snap_rect.right() + 8., snap_rect.top(), 110., 26.);
+            let response = target(ui, lane, "automation");
+            self.pages.probe("automation", lane.center());
+            let on = self.automation_open();
+            let ink = if on { ACCENT } else { WHITE };
+            p.block(
+                lane,
+                3,
+                if on {
+                    rgb(0x49312b)
+                } else if response.hovered() {
+                    LINE
+                } else {
+                    rgb(0x2b2c31)
+                },
+            );
+            p.label(
+                lane.left_center() + vec2(14., 0.),
+                Align2::CENTER_CENTER,
+                ph::CHART_LINE,
+                16.,
+                ink,
+            );
+            p.label(
+                lane.left_center() + vec2(28., 0.),
+                Align2::LEFT_CENTER,
+                "Automation",
+                12.,
+                ink,
+            );
+            if response.hovered() {
+                self.hint("Show or hide automation in the Playlist   A");
+            }
+            if response.clicked() {
+                self.toggle_automation(d);
+            }
+            self.automation_tools(ui, lane.right() + 6., lane.top());
+        }
     }
 
     fn global_snap_selector(&mut self, ui: &mut Ui, r: Rect) {
@@ -336,6 +375,11 @@ impl Studio {
                 ] {
                     if item(ui, &mut self.pages, &format!("view-{name}"), name, key) {
                         self.toggle_pane(pane);
+                    }
+                }
+                if let Some(d) = pages {
+                    if item(ui, &mut self.pages, "view-automation", "Automation", "A") {
+                        self.toggle_automation(d);
                     }
                 }
                 ui.separator();

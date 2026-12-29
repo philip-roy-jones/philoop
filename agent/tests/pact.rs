@@ -71,6 +71,71 @@ fn tok(v: &Value) -> &str {
 }
 
 #[test]
+fn pact_automation_tracks_its_plugin_through_clone_reroute_and_replacement() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut desk = Desk::default();
+    let song = dir.path().join("curves.phlp");
+    let start = desk.request(&json!({"op":"new","path":song}), false)?;
+    let mut token = start["token"].clone();
+    let mut edit = |mut cmd: Value| -> Result<Value> {
+        cmd["token"] = token.clone();
+        let view = desk.request(&cmd, false)?;
+        token = view["token"].clone();
+        Ok(view["score"]["playlist"]["automation"].clone())
+    };
+    let synth = SYNTH_SRC.replace(
+        "param cutoff:",
+        "param discrete: int = 0 (0..2, group: \"Test\")\nparam cutoff:",
+    );
+    edit(json!({"op":"add_track","kind":"instrument","id":"lead","pact_source":synth}))?;
+    edit(json!({"op":"add_effect","track":"lead","pact_source":FX_SRC}))?;
+    let cutoff = "instrument/filter/cutoff";
+    let boost = "effect/gain-drive/drive/boost";
+    let lane =
+        json!({"mode":"linear","points":[[0,500.0],[960,4020.0]],"bends":{"0":0.5},"bypass":false});
+    let fx = json!({"mode":"step","points":[[0,-3.0],[960,6.0]],"bypass":false});
+    let write = |track, parameter, lane: &Value| json!({"op":"automation","track":track,"parameter":parameter,"lane":lane});
+    assert!(edit(write("sampler", cutoff, &lane)).is_err());
+    assert!(edit(write("master", boost, &fx)).is_err());
+    let discrete = "instrument/test/discrete";
+    let mut steps = json!({"points":[[0,0.0],[960,1.0]]});
+    assert!(edit(write("lead", discrete, &steps)).is_err());
+    steps["mode"] = json!("step");
+    edit(write("lead", discrete, &steps))?;
+    edit(json!({"op":"automation","track":"lead","parameter":discrete,"remove":true}))?;
+    edit(write("lead", cutoff, &json!({"points":[[0,500.0]]})))?;
+    assert!(edit(write("lead", "instrument/filter/unknown", &lane)).is_err());
+    assert!(edit(write("lead", cutoff, &fx)).is_err());
+    edit(write("lead", cutoff, &lane))?;
+    assert!(edit(json!({"op":"arrange","edits":[{
+        "path":["instruments","lead","automation"],
+        "value":{"filter/cutoff":{"mode":"step","points":[[0,500.0]]}}
+    }]}))
+    .is_err());
+    edit(write("lead", boost, &fx))?;
+    edit(json!({"op":"route_effect","track":"lead","effect":"gain-drive","connected":false}))?;
+    let cloned = edit(json!({"op":"clone_track","track":"lead","id":"double"}))?;
+    assert_eq!(cloned["double"][cutoff], lane);
+    assert_eq!(cloned["double"]["effect/gain-drive-2/drive/boost"], fx);
+    assert!(cloned["double"].get(boost).is_none());
+    let routed =
+        edit(json!({"op":"route_effect","track":"master","effect":"gain-drive","connected":true}))?;
+    assert_eq!(routed["backing"][boost], fx);
+    assert_eq!(routed["lead"], json!({cutoff:lane}));
+    let replaced = edit(json!({"op":"replace_effect","track":"master","slot":1,"kind":"gain"}))?;
+    assert!(replaced.get("backing").is_none());
+    let removed = edit(json!({"op":"remove_effect","track":"double","slot":1}))?;
+    assert_eq!(removed["double"], json!({cutoff:lane}));
+    let reset = edit(json!({"op":"track","track":"lead","reset":true}))?;
+    assert_eq!(reset["lead"][cutoff], lane);
+    let sampler = edit(json!({"op":"instrument","track":"lead"}))?;
+    assert_eq!(sampler, json!({"double":{cutoff:lane}}));
+    let deleted = edit(json!({"op":"delete_track","track":"double"}))?;
+    assert!(deleted.is_null());
+    Ok(())
+}
+
+#[test]
 fn a_plugin_knob_saves_without_rendering_the_song() -> Result<()> {
     let mut desk = Desk::default();
     let dir = tempfile::tempdir()?;
@@ -102,6 +167,27 @@ fn a_plugin_knob_saves_without_rendering_the_song() -> Result<()> {
         view["score"]["instruments"][&track]["params"]["filter/cutoff"],
         2500.0
     );
+    let request = json!({"op":"parameters","track":track,"token":tok(&view)});
+    let controls = desk.request(&request, false)?;
+    let cutoff = &controls["parameters"]["instrument/filter/cutoff"];
+    assert_eq!(cutoff["base"], 2500.0);
+    assert_eq!(cutoff["default"], 500.0);
+    assert_eq!(cutoff["min"], 40.0);
+    assert_eq!(cutoff["max"], 18000.0);
+    assert_eq!(cutoff["curve"], "log");
+    let master = desk.request(&json!({"op":"parameters","track":"master"}), false)?;
+    assert!(master["parameters"].get("effect/late/x").is_none());
+    desk.request(
+        &json!({"op":"arrange","token":tok(&view),"edits":[{
+            "path":["instruments",track,"automation"],
+            "value":{"filter/cutoff":{"mode":"step","points":[[0,500.0]]}}
+        }]}),
+        false,
+    )?;
+    let updated = desk.request(&json!({"op":"parameters","track":track}), false)?;
+    let available = &updated["parameters"];
+    assert!(available.get("instrument/filter/cutoff").is_none());
+    assert!(available.get("instrument/filter/res").is_some());
     Ok(())
 }
 
@@ -806,6 +892,10 @@ fn save_plugin_bakes_tweaked_state_into_user_library_and_reloads_bit_identically
     assert_eq!(info_b["manifest"]["name"], "Heavy Sub");
     assert!((info_b["params"]["filter/cutoff"]["value"].as_f64().unwrap() - 3400.0).abs() < 1e-3);
     assert!((info_b["params"]["tone/drive"]["value"].as_f64().unwrap() - 14.0).abs() < 1e-3);
+    let controls = desk_b.request(&json!({"op":"parameters","track":ch_b}), false)?;
+    let cutoff = &controls["parameters"]["instrument/filter/cutoff"];
+    assert_eq!(cutoff["base"], info_b["params"]["filter/cutoff"]["value"]);
+    assert_eq!(cutoff["default"], cutoff["base"]);
 
     view_b = play_a_note(&mut desk_b, view_b, &ch_b)?;
     let audio_b = desk_b.preview(tok(&view_b), &json!([0, 24000]))?;

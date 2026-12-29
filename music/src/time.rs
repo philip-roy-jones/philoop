@@ -77,6 +77,76 @@ struct Segment {
     frame: Q,
     step: Q,
 }
+
+pub(crate) fn initial_bpm(score: &Value) -> Result<f64> {
+    if let Some(map) = score.get("tempo") {
+        return rational(&map[0][1])?
+            .to_f64()
+            .context("Invalid starting tempo");
+    }
+    Ok(120.)
+}
+
+/// Lower a beat-domain tempo envelope to the same map used for grid drawing,
+/// MIDI, rendering and plugin transport. Keep the authored map for bypass.
+pub fn automated_tempo(score: &Value) -> Result<Option<Value>> {
+    use crate::automation::{Lane, Mode};
+    use crate::playlist::PPQ;
+    let Some(raw) =
+        score["playlist"]["automation"]["backing"].get(crate::parameter::Performance::Tempo.key())
+    else {
+        return Ok(None);
+    };
+    let lane: Lane = serde_json::from_value(raw.clone())?;
+    lane.validate(score, "backing", "tempo")?;
+    if lane.bypass {
+        return Ok(None);
+    }
+    let mut points = std::collections::BTreeMap::from([(0, json!(lane.points[0].1))]);
+    let max_steps = 1 + 8192 / (lane.points.len() as u64).saturating_sub(1).max(1);
+    for &[(from, a), (to, b)] in lane.points.array_windows::<2>() {
+        if a == b {
+            continue;
+        }
+        if lane.mode == Mode::Linear {
+            let subdivisions = (to - from).div_ceil(PPQ / 24).min(max_steps);
+            let bend = lane.bends.get(&from).copied().unwrap_or_default();
+            let offset = |i: u64| {
+                ((u128::from(to - from) * u128::from(i)) / u128::from(subdivisions)) as u64
+            };
+            for i in 0..subdivisions {
+                let start = offset(i);
+                let mid = (start as f64 + offset(i + 1) as f64) / (2. * (to - from) as f64);
+                let bpm = a + (b - a) * philoop_engine::automation::bend_fraction(mid, bend);
+                let nanos = (60_000_000_000. / bpm).round() as u64;
+                points.insert(from + start, json!(format!("60000000000/{nanos}")));
+            }
+        }
+        points.insert(to, json!(b));
+    }
+    Ok(Some(Value::Array(
+        points
+            .into_iter()
+            .map(|(tick, tempo)| json!([format!("{tick}/{PPQ}"), tempo]))
+            .collect(),
+    )))
+}
+
+#[test]
+fn tempo_curve_uses_the_same_clock_for_drawing_and_playback() -> Result<()> {
+    let mut score = json!({"tempo":[[0,120]],"playlist":{"automation":{"backing":{"tempo":{
+        "points":[[960,120],[1920,60],[2880,120]]
+    }}}}});
+    let clock = Clock::new(48000, u64::MAX, &score)?;
+    let frame = clock.tick_frame(1920)?;
+    assert_eq!(clock.tick_frame(960)?, 24000);
+    assert!(frame.abs_diff(24000 + (48000. * std::f64::consts::LN_2).round() as u64) < 5);
+    let drawn = Clock::new(48000, u64::MAX, &json!({"tempo":automated_tempo(&score)?}))?;
+    assert_eq!(drawn.tick_frame(2880)?, clock.tick_frame(2880)?);
+    score["playlist"]["automation"]["backing"]["tempo"]["bends"] = json!({"960":1});
+    assert!(Clock::new(48000, u64::MAX, &score)?.tick_frame(1920)? > frame);
+    Ok(())
+}
 pub struct Clock {
     segments: Vec<Segment>,
     frames: u64,
@@ -90,8 +160,10 @@ impl Clock {
         ensure!(rate > 0, "invalid rate");
         let mut segments: Vec<Segment> = Vec::new();
         let default = json!([[0, 120]]);
-        for point in score
-            .get("tempo")
+        let automated = automated_tempo(score)?;
+        for point in automated
+            .as_ref()
+            .or_else(|| score.get("tempo"))
             .unwrap_or(&default)
             .as_array()
             .context("tempo")?
@@ -149,6 +221,9 @@ impl Clock {
             "expected frame or beat"
         );
         self.frame_at(&rational(&value["beat"])?)
+    }
+    pub(crate) fn tick_frame(&self, tick: u64) -> Result<u64> {
+        self.frame_at(&Q::new(tick.into(), crate::playlist::PPQ.into()))
     }
     fn frame_at(&self, beat: &Q) -> Result<u64> {
         let i = self.segments.partition_point(|s| &s.beat <= beat);

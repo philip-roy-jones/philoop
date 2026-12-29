@@ -1,4 +1,8 @@
-use crate::{score::Score, time::Clock};
+use crate::{
+    parameter::{Mixer, Strip},
+    score::Score,
+    time::Clock,
+};
 use anyhow::{ensure, Context, Result};
 use philoop_engine::batch::project;
 use serde_json::{json, Map, Value};
@@ -43,7 +47,7 @@ pub(crate) fn validate(graph: &Value) -> Result<()> {
         ensure!(
             matches!(
                 node["op"].as_str(),
-                Some("sample" | "mix" | "patch" | "plugin" | "native" | "pact")
+                Some("sample" | "mix" | "fader" | "patch" | "plugin" | "native" | "pact")
             ),
             "unsupported graph operation {}",
             node["op"]
@@ -163,7 +167,8 @@ pub fn arrange(graph: &Value, raw: &Value) -> Result<Value> {
         nodes[&key] = json!({"op":"sample","files":{"audio":clip.file},
         "params":{"start":a,"offset":clip.offset,"speed":v.get("speed").unwrap_or(&json!(1))},
         "automation":{"gain":{"mode":if left+right>0 {"linear"}else{"step"},"points":points}}});
-        if clip.balance != [1.; 2] {
+        let swap = v["sampler_swap"] == true;
+        if swap || clip.balance != [1.; 2] {
             let sample = format!("score/sample/{id}");
             let stereo = format!("score/stereo/{id}");
             let input = nodes[&key].take();
@@ -171,7 +176,7 @@ pub fn arrange(graph: &Value, raw: &Value) -> Result<Value> {
             nodes[&stereo] =
                 json!({"op":"mix","inputs":{"sample":sample,"silence":"score/silence"}});
             nodes[&key] = json!({"op":"patch","inputs":{"input":stereo},"graph":{"nodes":{
-                "L":{"op":"input","channel":0},"R":{"op":"input","channel":1},
+                "L":{"op":"input","channel":u8::from(swap)},"R":{"op":"input","channel":u8::from(!swap)},
                 "l":{"op":"control","value":clip.balance[0]},"r":{"op":"control","value":clip.balance[1]},
                 "left":{"op":"mul","a":"L","b":"l"},"right":{"op":"mul","a":"R","b":"r"}
             },"outputs":["left","right"]}});
@@ -204,7 +209,7 @@ pub fn arrange(graph: &Value, raw: &Value) -> Result<Value> {
     Ok(graph)
 }
 
-fn gain_stage(input: &str, levels: [Value; 2]) -> Value {
+pub(crate) fn gain_graph(levels: [Value; 2]) -> Value {
     let mut patch = json!({});
     for (i, (side, value)) in ["left", "right"].iter().zip(levels).enumerate() {
         let input = format!("in_{side}");
@@ -213,12 +218,52 @@ fn gain_stage(input: &str, levels: [Value; 2]) -> Value {
         patch[&level] = json!({"op":"control","value":value});
         patch[*side] = json!({"op":"mul","a":input,"b":level});
     }
-    json!({"op":"patch","inputs":{"input":input},"graph":{"nodes":patch,"outputs":["left","right"]}})
+    json!({"nodes":patch,"outputs":["left","right"]})
 }
 
-fn wet_blend(dry: &str, wet: &str, mix: f32) -> Value {
+fn gain_stage(input: &str, levels: [Value; 2]) -> Value {
+    json!({"op":"patch","inputs":{"input":input},"graph":gain_graph(levels)})
+}
+
+pub(crate) fn curve(lane: &crate::automation::Lane) -> Value {
+    let mut curve = json!({"mode":lane.mode,"points":lane.points});
+    if !lane.bends.is_empty() {
+        curve["bends"] = json!(lane.bends);
+    }
+    curve
+}
+
+fn track_fader(score: &Score, id: &str, stem: &str) -> Value {
+    if let Some(lanes) = score.automation.get(id).filter(|_| !score.silent(id)) {
+        let mut automation = Map::new();
+        for field in [Strip::Gain, Strip::Pan] {
+            if let Some(lane) = lanes.get(field.key()) {
+                automation.insert(field.key().into(), curve(lane));
+            }
+        }
+        if !automation.is_empty() {
+            let t = &score.raw["tracks"][id];
+            let base = |f: Strip| t[f.key()].as_f64().unwrap_or(f.scale().default);
+            return json!({
+                "op":"fader","inputs":{"audio":stem},"pan_law":score.pan_law,
+                "params":{"gain":base(Strip::Gain),"pan":base(Strip::Pan)},
+                "automation":automation
+            });
+        }
+    }
+    let levels = score.balance(id).map(|(value, integer)| {
+        if integer {
+            json!(value as i64)
+        } else {
+            json!(value)
+        }
+    });
+    gain_stage(stem, levels)
+}
+
+fn wet_blend(dry: &str, wet: &str, mix: f32, controls: Option<Value>) -> Value {
     let d = 1.0f32 - mix;
-    json!({
+    let mut blend = json!({
         "op": "patch",
         "inputs": {"input": dry, "backing": wet},
         "graph": {
@@ -238,7 +283,13 @@ fn wet_blend(dry: &str, wet: &str, mix: f32) -> Value {
             },
             "outputs": ["l", "r"]
         }
-    })
+    });
+    if let Some(Value::Object(extra)) = controls {
+        let nodes = &mut blend["graph"]["nodes"];
+        nodes.as_object_mut().unwrap().extend(extra);
+        nodes["kd"] = json!({"op":"sub","a":"one","b":"kw"});
+    }
+    blend
 }
 
 fn voice_stage(score: &Score, id: &str, mut inputs: Value, nodes: &mut Value) -> String {
@@ -331,8 +382,13 @@ fn compile_tracks(
         if id == "backing" {
             nodes[&signal]["params"] = gain.clone();
         }
-        let fx_on = t["fx_enabled"] != false;
-        for fx in names(t, "effects")? {
+        let fx_on = score.rack_enabled(id);
+        let effects = if playlist {
+            score.active_effects(id)
+        } else {
+            names(t, "effects")?.collect()
+        };
+        for fx in effects {
             ensure!(
                 raw["effects"].get(fx).is_some() && seen_fx.insert(fx.to_owned()),
                 "unknown or duplicate effect {fx}"
@@ -342,21 +398,22 @@ fn compile_tracks(
             }
             let fx_node = format!("score/effect/{fx}");
             let mix = score.fx_mix(fx);
-            if mix != 1.0 && raw["effects"][fx]["op"] != "mix" {
+            let controls = score.wet_controls(id, fx, Some(mix));
+            if mix != 1.0 || controls.is_some() {
                 let dry = format!("score/dry/{fx}");
                 nodes[&dry] = json!({"op":"mix","inputs":{"audio":signal,"silence":zero}});
                 inserts.insert(fx.to_owned(), dry.clone());
                 let wet_in = format!("score/wet_in/{fx}");
                 nodes[&wet_in] = json!({"op":"mix","inputs":{"audio":fx_node,"silence":zero}});
                 let blended = format!("score/wet/{fx}");
-                nodes[&blended] = wet_blend(&dry, &wet_in, mix);
+                nodes[&blended] = wet_blend(&dry, &wet_in, mix, controls);
                 signal = blended;
             } else {
                 inserts.insert(fx.to_owned(), signal);
                 signal = fx_node;
             }
         }
-        if let Some(mut dsp) = crate::mixer::strip_dsp_patch(t) {
+        if let Some(mut dsp) = score.strip_patch(id) {
             let pre = format!("score/pre_dsp/{id}");
             nodes[&pre] = json!({"op":"mix","inputs":{"audio":signal,"silence":zero}});
             let dsp_node = format!("score/dsp/{id}");
@@ -366,15 +423,8 @@ fn compile_tracks(
         }
         let stem = format!("score/stem/{id}");
         nodes[&stem] = json!({"op":"mix","inputs":{"audio":signal,"silence":zero}});
-        let levels = score.balance(id).map(|(value, integer)| {
-            if integer {
-                json!(value as i64)
-            } else {
-                json!(value)
-            }
-        });
         let output = format!("score/track/{id}");
-        nodes[&output] = gain_stage(&stem, levels);
+        nodes[&output] = track_fader(score, id, &stem);
         Ok((stem, output))
     };
     if playlist && crate::mixer::routed(raw) {
@@ -406,10 +456,21 @@ fn compile_tracks(
                 } else {
                     (score.effective_send_gain(id, &dst, base), &out, "send")
                 };
-                if g == 0.0 {
+                let lane = score
+                    .automation
+                    .get(id)
+                    .and_then(|lanes| lanes.get(&Mixer::Send(&dst).key()))
+                    .filter(|_| !pre || !score.silent(id));
+                let node = if let Some(lane) = lane {
+                    let key = format!("score/{name}/{id}/{dst}");
+                    nodes[&key] = json!({
+                        "op":"fader","inputs":{"audio":from},"pan_law":score.pan_law,
+                        "automation":{"gain":curve(lane)}
+                    });
+                    key
+                } else if g == 0.0 {
                     continue;
-                }
-                let node = if g == 1.0 {
+                } else if g == 1.0 {
                     from.clone()
                 } else {
                     let k = format!("score/{name}/{id}/{dst}");
@@ -495,20 +556,26 @@ fn compile_tracks(
                 spec["tempo"] = json!(score.clock.tempo_changes());
                 spec["meter"] = json!(crate::audio::song_meter(raw));
             }
+            if op == "patch" {
+                score.automate_patch(&mut spec["graph"], kind, id);
+            }
             if op == "pact" {
+                let automation = score.device_automation(kind, id, score.frames);
+                if !automation.is_null() {
+                    spec["automation"] = automation;
+                }
                 let bundle = node["files"]["bundle"]
                     .as_str()
                     .context("pact bundle file")?;
                 ensure!(relative(bundle), "invalid pact bundle path");
                 let tracks = raw["tracks"].as_object();
                 let owner = tracks.and_then(|tracks| {
-                    let list = if kind == "instruments" {
-                        "instruments"
-                    } else {
-                        "effects"
-                    };
-                    let listed = tracks.iter().find(|(_, row)| {
-                        names(row, list).is_ok_and(|mut names| names.any(|n| n == id.as_str()))
+                    let listed = tracks.iter().find(|(track, row)| {
+                        if kind == "effects" {
+                            return score.active_effects(track).contains(&id.as_str());
+                        }
+                        names(row, "instruments")
+                            .is_ok_and(|mut names| names.any(|n| n == id.as_str()))
                     });
                     match listed {
                         Some((owner, _)) => Some(owner.as_str()),
