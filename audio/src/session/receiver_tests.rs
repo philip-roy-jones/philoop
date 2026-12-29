@@ -27,6 +27,9 @@ fn synthetic_receiver() -> Result<()> {
         let request = dir.join(format!("{i}.request"));
         wait(|| request.exists());
         let args = fs::read_to_string(request)?;
+        if args == "exit" {
+            return Ok(());
+        }
         let (frames, fragment) = args.split_once(' ').unwrap();
         let mut pcm = vec![f32::NAN; 2 * frames.parse::<usize>()?];
         for (j, chunk) in pcm.chunks_mut(2 * fragment.parse::<usize>()?).enumerate() {
@@ -49,7 +52,10 @@ struct Device {
 }
 impl Device {
     fn open(block: usize) -> Result<Self> {
-        let mut writer = Session::new(48000, block, Output::Manual)?;
+        Self::with_stop(block, Stop::default())
+    }
+    fn with_stop(block: usize, stop: Stop) -> Result<Self> {
+        let mut writer = Session::with_stop(48000, block, Output::Manual, stop)?;
         writer.media = Bank::new(48000, true);
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("index.wav");
@@ -133,11 +139,14 @@ impl Device {
         Ok(())
     }
     fn request(&mut self, n: usize, fragment: usize) -> Result<std::path::PathBuf> {
+        self.command(&format!("{n} {fragment}"))
+    }
+    fn command(&mut self, args: &str) -> Result<std::path::PathBuf> {
         let i = self.next;
         self.next += 1;
         let dir = self.dir.path();
         let tmp = dir.join("args");
-        fs::write(&tmp, format!("{n} {fragment}"))?;
+        fs::write(&tmp, args)?;
         fs::rename(tmp, dir.join(format!("{i}.request")))?;
         Ok(dir.join(format!("{i}.response")))
     }
@@ -190,7 +199,8 @@ impl Device {
                 speed_clip(50000, offset, speed),
             ],
         )?;
-        self.writer.play(0, vec![[50000, 200000]], false)
+        self.writer
+            .play(self.writer.stop.epoch(), vec![[50000, 200000]], false)
     }
     fn head(&self) -> Arc<media::Head> {
         let media::Sound::Stream(head) = &self.writer.events[&7].sound else {
@@ -618,6 +628,51 @@ fn large_float_and_split_startup_then_dropout_and_recovery() -> Result<()> {
             (None, 1, 8192, 4096 + 3 * 8192)
         );
     }
+    Ok(())
+}
+
+#[test]
+fn lost_receiver_reopens_on_the_same_stop_without_replaying_queued_audio() -> Result<()> {
+    let mut d = Device::open(128)?;
+    let stop = d.writer.stop_handle();
+    let mapping = d.lease().name.clone();
+    let start = d.written();
+    d.play()?;
+    d.callback(480, 480, |_| 0.)?;
+    wait(|| d.link().skip.load(SeqCst) == start && d.written() >= start + 480);
+    d.callback(480, 480, |x| (x - start + 1) as f32)?;
+    assert!(d.writer.status().playing && d.written() > d.read);
+    let clock = d.writer.status().clock;
+    d.command("exit")?;
+    wait(|| d.writer.status().failed);
+    let lost = d.writer.status();
+    assert_eq!(
+        (lost.fault, lost.fault_at),
+        (Some(Fault::WorkerLost), clock)
+    );
+    assert!(!lost.playing && !lost.starting);
+
+    let epoch = stop.stop();
+    drop(d);
+    let mut d = Device::with_stop(128, stop)?;
+    assert_eq!(d.lease().name, mapping);
+    assert_eq!(d.writer.status().epoch, epoch);
+    assert_eq!((d.link().read.load(SeqCst), d.written()), (0, 2048));
+    for _ in 0..3 {
+        d.callback(4096, 4096, |_| 0.)?;
+    }
+    let start = d.written();
+    d.play_at(4096)?;
+    for _ in 0..3 {
+        d.callback(4096, 4096, |x| {
+            if x < start {
+                0.
+            } else {
+                (4097 + x - start) as f32
+            }
+        })?;
+    }
+    assert!(d.writer.status().playing);
     Ok(())
 }
 

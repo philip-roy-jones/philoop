@@ -390,6 +390,30 @@ fn promote(block: usize, rate: u32) -> Option<audio_thread_priority::RtPriorityH
     }
 }
 
+/// A gap in the producer's own polling can mean the machine was asleep.
+/// On wake the device callback may resume after this worker does.
+struct OutputWatchdog {
+    polled: Instant,
+    progress: Instant,
+}
+impl OutputWatchdog {
+    fn new(now: Instant) -> Self {
+        Self {
+            polled: now,
+            progress: now,
+        }
+    }
+
+    fn stalled(&mut self, now: Instant, advanced: bool) -> bool {
+        const TIMEOUT: Duration = Duration::from_secs(3);
+        if advanced || now.duration_since(self.polled) >= TIMEOUT {
+            self.progress = now;
+        }
+        self.polled = now;
+        now.duration_since(self.progress) > TIMEOUT
+    }
+}
+
 pub(super) fn start(
     rate: u32,
     block: usize,
@@ -496,7 +520,7 @@ fn start_with(
             let promoted = promote(block, rate);
             let d = lease.data();
             let mut last = 0;
-            let mut progress = Instant::now();
+            let mut watchdog = OutputWatchdog::new(Instant::now());
             let mut applied = feedback.read();
             let mut tail = block;
             let (mut silent, mut dropouts) = (0, 0);
@@ -511,10 +535,9 @@ fn start_with(
             };
             while !feedback.quit.load(SeqCst) {
                 let read = d.read.load(SeqCst);
-                let mut changed = false;
-                if read != last {
+                let mut advanced = read != last;
+                if advanced {
                     last = read;
-                    progress = Instant::now();
                     let current = d.epoch.load(SeqCst);
                     while replies.front().is_some_and(|(s, _, _)| s.clock <= read) {
                         let (mut state, started, played_epoch) = replies.pop_front().unwrap();
@@ -541,7 +564,6 @@ fn start_with(
                     // SAFETY: Before the status, so a reader that sees this clock
                     //   finds its peaks.
                     heard.consume(read, current, &feedback.peaks);
-                    changed = true;
                 }
                 // SAFETY: Load the shortage total before the request size. The
                 //   receiver stores them in the opposite order.
@@ -561,18 +583,14 @@ fn start_with(
                 if underrun != silent {
                     silent = underrun;
                     dropouts += 1;
-                    progress = Instant::now();
-                    changed = true;
+                    advanced = true;
                 }
-                if realtime != Some(now) {
+                if advanced || realtime != Some(now) {
                     realtime = Some(now);
-                    changed = true;
-                }
-                if changed {
                     publish(&applied, silent, dropouts, now);
                 }
-                if progress.elapsed() > Duration::from_secs(3)
-                    || !matches!(child.try_wait(), Ok(None))
+                if !matches!(child.try_wait(), Ok(None))
+                    || watchdog.stalled(Instant::now(), advanced)
                 {
                     break;
                 }
@@ -641,6 +659,30 @@ fn start_with(
             drop(child);
             drop(lease);
         })?)
+}
+
+#[test]
+fn output_watchdog_allows_a_late_first_callback_after_sleep() {
+    let start = Instant::now();
+    let mut watchdog = OutputWatchdog::new(start);
+    let wake = start + Duration::from_secs(3600);
+    assert!(!watchdog.stalled(start + Duration::from_secs(1), false));
+    assert!(!watchdog.stalled(wake, false));
+    assert!(!watchdog.stalled(wake + Duration::from_secs(2), false));
+    assert!(!watchdog.stalled(wake + Duration::from_millis(2900), true));
+    assert!(!watchdog.stalled(wake + Duration::from_secs(4), false));
+}
+
+#[test]
+fn output_watchdog_still_detects_a_stall_when_polling_continues() {
+    let start = Instant::now();
+    for delay in [0, 3, 3600] {
+        let mut watchdog = OutputWatchdog::new(start);
+        let resumed = start + Duration::from_secs(delay);
+        assert!(!watchdog.stalled(resumed, false));
+        assert!(!watchdog.stalled(resumed + Duration::from_secs(2), false));
+        assert!(watchdog.stalled(resumed + Duration::from_millis(3001), false));
+    }
 }
 
 #[test]

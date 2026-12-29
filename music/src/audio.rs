@@ -308,7 +308,7 @@ pub struct Audio {
     next: u64,
     rate: u32,
     block: usize,
-    output: Output,
+    pub(super) output: Output,
     graph: bool,
     registry: Registry,
     tracks: BTreeMap<String, (u64, u64)>,
