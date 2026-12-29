@@ -186,23 +186,27 @@ impl Studio {
         control.pending = state["pending"].as_u64().unwrap_or_default() as usize;
         let epoch = control.epoch();
         let current = update.playback_epoch == Some(epoch);
-        let interrupted = update.output_lost == Some(epoch) && control.play_epoch != Some(epoch);
+        let interrupted = |at| at == epoch && control.play_epoch != Some(epoch);
+        let disconnected = update.output_lost.is_some_and(interrupted);
+        let failed = update
+            .playback_error
+            .as_ref()
+            .is_some_and(|(at, _)| interrupted(*at));
         let moved = update.serial >= control.moved;
-        if generation_changed {
-            if !following || update.error.is_some() {
-                self.abort();
-            }
-            if !current && self.playing() && !self.play_pending() {
-                self.stop()
-            }
+        if generation_changed && (!following || update.error.is_some()) {
+            self.abort();
         }
-        if interrupted {
+        if (failed || (generation_changed && !current)) && self.playing() && !self.play_pending() {
+            self.stop();
+        }
+        if disconnected {
             self.interrupt_playback();
         } else if current && state["failed"] != true {
             self.update_playback(&state, moved);
         }
         let mut refresh = !following
             && (update.reset
+                || !update.confirmed.is_empty()
                 || (update.external && self.song.as_ref().is_some_and(|s| s.pages.is_some())));
         let mut changes = vec![];
         let Some(song) = self.song.as_mut().and_then(Arc::get_mut) else {
@@ -249,11 +253,17 @@ impl Studio {
             self.agent.change(format!("{who}\n{}", changes.join("\n")));
         }
         if (refresh || (update.external && self.reloading && self.projection_token != song.token))
+            && state["pending"] == 0
             && state["blocked"] != true
         {
             self.refresh_projection();
         }
-        if let Some(error) = update.error {
+        let error = match (update.error, update.playback_error) {
+            (Some(edit), Some((_, playback))) => Some(format!("{edit}\n{playback}")),
+            (None, Some((_, playback))) => Some(playback),
+            (edit, None) => edit,
+        };
+        if let Some(error) = error {
             if !update.drafts.is_null() {
                 self.save_label = "Check changes".into();
             }

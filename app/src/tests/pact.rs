@@ -1027,6 +1027,64 @@ fn plays_as_rendered(d: &mut Desktop, frames: usize) {
     assert!(!d.app.playing());
 }
 
+fn fail_plugin_during_gain_edit(stale: bool) -> (Desktop, u64, String) {
+    let mut d = pact_song(DOWNBEAT, "lead", 4);
+    let file = write_pact(
+        d.dir.path(),
+        "broken.pact",
+        include_bytes!("../../../tests/fixtures/pact/error-effect.pact"),
+    );
+    let t = token(&d);
+    d.app
+        .edit(json!({"op":"add_effect","track":"lead","pact_file":file}));
+    settle(&mut d, &t);
+    d.caught_up();
+    d.space();
+    d.pull(128);
+
+    let resume = d.pause_control();
+    let control = d.app.control.as_mut().unwrap();
+    let generation = control.generation;
+    if stale {
+        control.generation += 1;
+    }
+    control.queue_for_test(
+        |s| assert!(s.pull(128).is_err()),
+        json!({"op":"track","track":"lead","field":"gain","value":0.5,"gesture":"level"}),
+    );
+    resume.send(()).unwrap();
+    let message = d.wait_for_error();
+    assert!(!d.app.playing());
+    (d, generation, message)
+}
+
+#[test]
+fn a_plugin_failure_reports_the_frame_and_preserves_a_queued_edit() {
+    let (mut d, generation, message) = fail_plugin_during_gain_edit(false);
+    assert_eq!(message, "A plugin failed to process audio at frame 128");
+    assert_eq!(d.app.control.as_ref().unwrap().generation, generation);
+    d.app.dialog = Dialog::None;
+    d.saved();
+    let saved = philoop::snapshot(&d.workspace(), None).unwrap();
+    assert_eq!(saved["score"]["tracks"]["lead"]["gain"], 0.5);
+    assert_eq!(saved["token"], token(&d));
+    assert_eq!(score(&d)["tracks"]["lead"]["gain"], 0.5);
+}
+
+#[test]
+fn a_plugin_failure_and_a_conflicting_edit_are_both_reported() {
+    let (d, _, message) = fail_plugin_during_gain_edit(true);
+    assert!(message.contains("Another edit arrived"), "{message}");
+    assert!(
+        message.contains("A plugin failed to process audio at frame 128"),
+        "{message}"
+    );
+    assert_ne!(
+        d.inspect(|s| s.object("tracks", "lead"))["value"]["gain"],
+        0.5
+    );
+}
+
 #[test]
 fn a_pact_instrument_hears_the_meter_project_settings_set() {
     let mut d = pact_song(DOWNBEAT, "downbeat", 12);

@@ -134,6 +134,28 @@ fn idle_output_reconnects_without_cancelling_a_mixer_gesture() {
 }
 
 #[test]
+fn a_delayed_plugin_error_does_not_stop_a_later_play_request() {
+    let mut d = Desktop::open("basic", Output::Manual);
+    let (stand_in, own) = intercept(&mut d);
+    let control = d.app.control.as_ref().unwrap();
+    let failure = session::Update {
+        generation: control.generation,
+        serial: control.sent,
+        playback_error: Some((control.epoch(), "Plugin failed".into())),
+        status: json!({"playing":false,"pending":0}),
+        ..Default::default()
+    };
+    d.space();
+    stand_in.send(failure).unwrap();
+    d.app.receive();
+    assert!(d.app.dialog == Dialog::Error("Plugin failed".into()));
+    d.app.dialog = Dialog::None;
+    assert!(d.app.playing());
+    resume(&mut d, own);
+    assert!(d.pull(128)[0][0] > 0.);
+}
+
+#[test]
 fn delayed_output_loss_cannot_pause_a_later_play_request() {
     let mut d = Desktop::open("basic", Output::Manual);
     let (stand_in, own) = intercept(&mut d);
