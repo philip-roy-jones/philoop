@@ -45,8 +45,30 @@ fn drag_previews_coalesce_before_one_release() {
     assert!(bridge.changes.is_empty());
     assert_eq!(bridge.preview["gain"], 0.75);
     bridge.receive(&manifest, Message::End { key: "gain".into() });
+    bridge.receive(&manifest, Message::Cancel);
+    assert!(!bridge.cancel);
     assert!(bridge.held.is_empty() && bridge.preview.is_empty());
     assert_eq!(bridge.changes, Params::from([("gain".into(), 0.75)]));
+}
+
+#[test]
+fn blur_cancels_the_current_drag_and_ignores_its_late_updates() {
+    let manifest = manifest();
+    let mut bridge = Bridge::default();
+    let change = || Message::Set {
+        key: "gain".into(),
+        value: Value::from(0.4),
+    };
+    bridge.receive(&manifest, Message::Begin { key: "gain".into() });
+    bridge.receive(&manifest, change());
+    bridge.receive(&manifest, Message::Cancel);
+    assert!(bridge.cancel);
+    bridge.discard();
+    bridge.receive(&manifest, change());
+    bridge.receive(&manifest, Message::End { key: "gain".into() });
+    assert!(bridge.held.is_empty() && bridge.preview.is_empty() && bridge.changes.is_empty());
+    bridge.receive(&manifest, change());
+    assert_eq!(bridge.changes["gain"], 0.4);
 }
 
 #[test]
@@ -56,6 +78,7 @@ fn editor_cannot_choose_a_target_or_send_host_commands() {
     for raw in [
         r#"{"type":"set","key":"gain","value":0.5,"effect":"other"}"#,
         r#"{"type":"set","key":"gain","value":0.5,"track":"other"}"#,
+        r#"{"type":"automate","key":"gain","track":"other"}"#,
         r#"{"type":"tool","name":"save","args":{},"op":"save_song"}"#,
         r#"{"type":"command","op":"new"}"#,
     ] {
@@ -71,6 +94,8 @@ fn editor_cannot_choose_a_target_or_send_host_commands() {
         );
     }
     manifest.params[0].readonly = true;
+    bridge.receive(&manifest, Message::Automate { key: "gain".into() });
+    assert!(bridge.automation.is_none());
     bridge.receive(
         &manifest,
         Message::Set {

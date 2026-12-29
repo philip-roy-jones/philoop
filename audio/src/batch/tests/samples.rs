@@ -1,6 +1,39 @@
 use super::*;
 use audio::{Signal, Wave};
 
+#[test]
+fn fader_interpolates_pan_before_applying_balance_to_a_window() -> Result<()> {
+    let mut fader = json!({
+        "op":"fader","pan_law":"circular","inputs":{"audio":"source"},
+        "automation":{
+            "gain":{"mode":"step","points":[[8,1],[10,0.5]]},
+            "pan":{"mode":"linear","points":[[8,-1.0],[12,1.0]]}
+        }
+    });
+    let mut input = Signal::new(2, 7)?;
+    input.row_mut(0).fill(1.);
+    input.row_mut(1).fill(-0.5);
+    for (law, half) in [("circular", 0.5f32.sqrt()), ("triangular", 0.5)] {
+        fader["pan_law"] = json!(law);
+        let out = audio::fader(&fader, [7, 14], &input)?;
+        assert_eq!(out.row(0), [1., 1., 1., 0.5, half * 0.5, 0., 0.]);
+        assert_eq!(
+            out.row(1),
+            [0., 0., -0.5 * half, -0.25, -0.25, -0.25, -0.25]
+        );
+    }
+    assert!(audio::fader(&fader, [7, 14], &Signal::new(1, 7)?).is_err());
+    fader["automation"]["pan"]["bends"] = json!({"8":1.0});
+    let raised = audio::fader(&fader, [7, 14], &input)?;
+    assert!(raised.row(0)[3] < 0.05);
+    assert_eq!(raised.row(1)[3], -0.25);
+    fader["automation"]["pan"]["bends"] = json!({"8":-1.0});
+    let lowered = audio::fader(&fader, [7, 14], &input)?;
+    assert_eq!(lowered.row(0)[3], 0.5);
+    assert!(lowered.row(1)[3].abs() < 0.025);
+    Ok(())
+}
+
 fn sample(path: &Path, params: Value, rate: usize, [start, stop]: Span) -> Result<(Span, Signal)> {
     let work = tempfile::tempdir()?;
     let filename = path.file_name().unwrap().to_str().unwrap();

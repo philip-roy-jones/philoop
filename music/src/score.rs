@@ -1,7 +1,105 @@
+use crate::automation::Lane;
 use crate::time::Clock;
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+pub(crate) type Automation = BTreeMap<String, BTreeMap<String, Arc<Lane>>>;
+
+pub(crate) fn automation_frames(
+    lanes: BTreeMap<String, BTreeMap<String, Lane>>,
+    clock: &Clock,
+) -> Result<Automation> {
+    let mut result = Automation::new();
+    if lanes.is_empty() {
+        return Ok(result);
+    }
+    let tempos = clock.tempo_changes();
+    for (track, params) in lanes {
+        for (param, mut lane) in params {
+            if lane.bypass {
+                continue;
+            }
+            let mut points = Vec::with_capacity(lane.points.len());
+            let mut changes = tempos.iter().skip(1).peekable();
+            let mut bends = BTreeMap::new();
+            let mut push = |frame, value, amount| {
+                if let Some((start, last)) = points.last_mut() {
+                    if *start == frame {
+                        *last = value;
+                        return;
+                    }
+                    if amount != 0. {
+                        bends.insert(*start, amount);
+                    }
+                }
+                points.push((frame, value));
+            };
+            if let Some(&(tick, value)) = lane.points.first() {
+                push(clock.tick_frame(tick)?, value, 0.);
+            }
+            for pair in lane.points.windows(2) {
+                let (start, from) = pair[0];
+                let (tick, value) = pair[1];
+                let bend = lane.bends.get(&start).copied().unwrap_or_default();
+                let mut previous = 0.;
+                if lane.mode == crate::automation::Mode::Linear {
+                    while let Some(&&(frame, _, beat)) = changes.peek() {
+                        let at = beat * crate::playlist::PPQ as f64;
+                        if at >= tick as f64 {
+                            break;
+                        }
+                        if at > start as f64 {
+                            let fraction = (at - start as f64) / (tick - start) as f64;
+                            let progress =
+                                philoop_engine::automation::bend_fraction(fraction, bend);
+                            push(
+                                frame,
+                                from + (value - from) * progress,
+                                (fraction - previous) * bend,
+                            );
+                            previous = fraction;
+                        }
+                        changes.next();
+                    }
+                }
+                push(clock.tick_frame(tick)?, value, (1. - previous) * bend);
+            }
+            lane.points = points;
+            lane.bends = bends;
+            result
+                .entry(track.clone())
+                .or_default()
+                .insert(param, Arc::new(lane));
+        }
+    }
+    Ok(result)
+}
+
+#[test]
+fn automation_preserves_beat_slopes_through_tempo_changes() -> Result<()> {
+    let clock = Clock::new(48000, 96000, &json!({"tempo":[[0,120],[1,60]]}))?;
+    let params = serde_json::from_value(json!({"backing":{
+        "gain":{"points":[[0,0.0],[1920,1.0]]},
+        "send:bus":{"points":[[0,0.0],[1920,1.0]],"bends":{"0":0.75}},
+        "pan":{"mode":"step","points":[[0,0.0],[1920,1.0]]}
+    }}))?;
+    let lanes = automation_frames(params, &clock)?;
+    assert_eq!(
+        lanes["backing"]["gain"].points,
+        [(0, 0.), (24000, 0.5), (72000, 1.)]
+    );
+    assert_eq!(lanes["backing"]["gain"].value(48000), Some(0.75));
+    let curved = &lanes["backing"]["send:bus"];
+    assert_eq!(curved.bends, BTreeMap::from([(0, 0.375), (24000, 0.375)]));
+    for (frame, fraction) in [(12000, 0.25), (24000, 0.5), (48000, 0.75)] {
+        let expected = philoop_engine::automation::bend_fraction(fraction, 0.75);
+        assert!((curved.value(frame).unwrap() - expected).abs() < 1e-12);
+    }
+    assert_eq!(lanes["backing"]["pan"].points, [(0, 0.), (72000, 1.)]);
+    Ok(())
+}
 
 pub type Keys = BTreeSet<(String, String)>;
 
@@ -143,6 +241,8 @@ impl Layout {
 
 pub struct Score {
     pub(crate) rides: crate::rides::Rides,
+    pub(crate) automation: Automation,
+    pub(crate) sampler_notes: crate::playlist::SamplerNotes,
     pub raw: Value,
     omitted_maps: [bool; 2],
     pub rate: u32,
@@ -258,6 +358,40 @@ fn integer(v: Option<&Value>, default: u64) -> Result<u64> {
 }
 
 impl Score {
+    /// Continuous lanes retain future points because they determine the
+    /// current slope. Only steps can stop at the render boundary.
+    pub(crate) fn device_automation(&self, kind: &str, id: &str, end: u64) -> Value {
+        let spec = &self.raw[kind][id];
+        let mut out = if spec["op"] == "pact" {
+            spec["automation"].clone()
+        } else {
+            Value::Null
+        };
+        if !out.is_null() && !out.is_object() {
+            return out;
+        }
+        for (track, lanes) in &self.automation {
+            for (name, lane) in lanes {
+                let Some((group, node, key)) = crate::automation::device_target(track, name) else {
+                    continue;
+                };
+                if group == kind && node == id {
+                    if lane.mode == crate::automation::Mode::Linear {
+                        out[key] = crate::arrange::curve(lane);
+                        continue;
+                    }
+                    let count = lane.points.partition_point(|p| p.0 < end);
+                    out[key] = if count == 0 {
+                        json!({"mode":"step", "points":[[0,lane.points[0].1]]})
+                    } else {
+                        json!({"mode":"step", "points":&lane.points[..count]})
+                    };
+                }
+            }
+        }
+        out
+    }
+
     pub fn authored(&self) -> Value {
         let mut score = self.raw.clone();
         if score.get("playlist").is_some() {
@@ -280,7 +414,9 @@ impl Score {
         let floor = data["floor"].as_u64().unwrap_or(1);
         let clock = Clock::new(rate, frames, &raw)?;
         let omitted_maps = ["notes", "clips"].map(|k| raw.get(k).is_none());
-        let muted_clips = crate::playlist::expand(&mut raw, &clock, frames)?;
+        let mut sampler_notes = Default::default();
+        let (muted_clips, automation) =
+            crate::playlist::expand(&mut raw, &clock, frames, &mut sampler_notes)?;
         let silenced = crate::mixer::silenced(&raw);
         let pan_law = if raw.get("playlist").is_some() {
             raw["playlist"]
@@ -292,6 +428,8 @@ impl Score {
         };
         Ok(Self {
             rides: Default::default(),
+            automation,
+            sampler_notes,
             omitted_maps,
             layout: Layout::new(data["layout"].take(), &raw)?,
             raw,
@@ -424,7 +562,45 @@ impl Score {
     /// Whether a track's fader and pre-fader sends are silent: it is muted
     /// or a solo silences it. Master is never silenced by a solo.
     pub fn silent(&self, id: &str) -> bool {
-        self.raw["tracks"][id]["mute"] == true || self.silenced.contains(id)
+        self.silenced.contains(id)
+            || (self.raw["tracks"][id]["mute"] == true
+                && !self
+                    .automation
+                    .get(id)
+                    .is_some_and(|lanes| lanes.contains_key("mute")))
+    }
+
+    /// A bypass envelope controls the signal, so the device must stay in
+    /// its slot even when its manual state is bypassed.
+    pub(crate) fn active_effects(&self, id: &str) -> Vec<&str> {
+        let mut effects: Vec<_> = self.raw["tracks"][id]["effects"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        if let Some(lanes) = self.automation.get(id) {
+            let mut restore: Vec<_> = lanes
+                .keys()
+                .filter_map(|name| {
+                    let crate::parameter::Mixer::Slot(key, crate::parameter::Slot::Bypass) =
+                        crate::parameter::Mixer::parse(name)?
+                    else {
+                        return None;
+                    };
+                    let at = &self.raw["playlist"]["bypassed"][key];
+                    let slot = self.raw["playlist"]["fx"][key]["slot"]
+                        .as_u64()
+                        .unwrap_or_default();
+                    (at[0] == id).then_some((at[1].as_u64()? as usize, slot, key))
+                })
+                .collect();
+            restore.sort_unstable();
+            for (index, _, key) in restore.into_iter().rev() {
+                effects.insert(index.min(effects.len()), key);
+            }
+        }
+        effects
     }
     /// One balance law for both playback and the exported patch. Keep the
     /// number type for the batch graph because it participates in v1 seals.
@@ -533,6 +709,27 @@ impl Score {
             return None;
         }
         for track in self.track_ids() {
+            if self.automation.get(track) != next.automation.get(track) {
+                let rebuild = |(name, _): &(&String, &Arc<Lane>)| {
+                    !matches!(name.as_str(), "gain" | "pan") && !name.starts_with("send:")
+                };
+                let before = self
+                    .automation
+                    .get(track)
+                    .into_iter()
+                    .flatten()
+                    .filter(rebuild);
+                let after = next
+                    .automation
+                    .get(track)
+                    .into_iter()
+                    .flatten()
+                    .filter(rebuild);
+                if !before.eq(after) {
+                    return None;
+                }
+                keys.insert(("automation".into(), track.into()));
+            }
             if track != "backing" {
                 let old_sends: BTreeSet<&str> = self.raw["tracks"][track]["sends"]
                     .as_object()
@@ -577,24 +774,23 @@ impl Score {
                 keys.insert(("tracks".into(), track.into()));
             }
             let fx_toggle = old["fx_enabled"] != new["fx_enabled"];
+            let active = next.active_effects(track);
             let rack_changed = fx_toggle
                 || old["effects"] != new["effects"]
-                || new["effects"].as_array().into_iter().flatten().any(|key| {
-                    let id = key.as_str().unwrap();
+                || self.active_effects(track) != active
+                || active.iter().any(|&id| {
                     self.raw["effects"][id] != next.raw["effects"][id]
                         && !keys.contains(&("effects".into(), id.into()))
                 });
             if rack_changed {
                 if fx_toggle {
-                    let all_patch = |score: &Value, row: &Value| {
-                        row["effects"]
-                            .as_array()
+                    let all_patch = |score: &Self| {
+                        score
+                            .active_effects(track)
                             .into_iter()
-                            .flatten()
-                            .filter_map(Value::as_str)
-                            .all(|id| score["effects"][id]["op"] == "patch")
+                            .all(|id| score.raw["effects"][id]["op"] == "patch")
                     };
-                    if !all_patch(&self.raw, old) || !all_patch(&next.raw, new) {
+                    if !all_patch(self) || !all_patch(next) {
                         return None;
                     }
                 }
@@ -738,6 +934,7 @@ impl Score {
                 k.as_str(),
                 "take" | "span" | "pan" | "gain" | "speed" | "offset" | "fade_in" | "fade_out"
             ) || (k == "track" && raw["tracks"].is_object())
+                || (v["sampler"] == true && matches!(k.as_str(), "sampler_stop" | "sampler_swap"))
                 || (matches!(
                     k.as_str(),
                     "sampler" | "mute" | "group" | "color" | "reverse"

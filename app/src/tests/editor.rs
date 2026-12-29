@@ -813,7 +813,11 @@ fn stale_rename_and_type_value_popups_close_when_target_disappears() {
     );
 
     use crate::editor::{Parameter, TypeValue};
-    d.app.editor.type_value = Some(TypeValue::new(Parameter::Gain("hat".into()), "Gain", 1.));
+    d.app.editor.type_value = Some(TypeValue::new(
+        Parameter::Track("hat".into(), philoop_music::parameter::Strip::Gain),
+        "Gain",
+        1.,
+    ));
     let t = token(&d);
     d.app.edit(json!({"op":"delete_track","track":"hat"}));
     settle(&mut d, &t);
@@ -843,7 +847,11 @@ fn stale_rename_and_type_value_popups_close_when_target_disappears() {
         "Type in value popup must close when its send is removed"
     );
 
-    d.app.editor.type_value = Some(TypeValue::new(Parameter::Mix("colour".into()), "Mix", 1.));
+    d.app.editor.type_value = Some(TypeValue::new(
+        Parameter::Mix("keys".into(), "colour".into()),
+        "Mix",
+        1.,
+    ));
     let t = token(&d);
     d.app
         .edit(json!({"op":"remove_effect","track":"keys","slot":1}));

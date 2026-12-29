@@ -5,9 +5,11 @@ pub(super) enum Change {
     Bus(Option<Bus>),
     Level(usize, Stereo, u32),
     Mix(usize, f32, u32),
+    MixAutomation(usize, Option<Box<Patch>>),
     Sends(usize, Option<Vec<(usize, f32)>>),
     Insert(usize, Option<Box<dyn Effect>>, Option<usize>),
     Control(usize, usize, f64, u32),
+    ControlOverride(usize, usize, Option<f64>),
     Meter(usize),
     /// The info rides back with the retired command, never freed here.
     Track(usize, Box<crate::pact::spec::TrackInfo>),
@@ -52,6 +54,9 @@ impl Change {
                     b.wet = *mix;
                 }
             }
+            Self::MixAutomation(i, patch) => {
+                std::mem::swap(&mut buses[*i].mix_automation, patch);
+            }
             Self::Sends(i, sends) => {
                 // SAFETY: Swap so any previous send list rides back on the retired
                 //   command ring instead of deallocating on the audio thread.
@@ -63,6 +68,10 @@ impl Change {
             Self::Control(i, index, value, ramp) => {
                 let effect = buses[*i].effect.as_mut().unwrap();
                 effect.controls().unwrap().set(*index, *value, *ramp);
+            }
+            Self::ControlOverride(i, index, value) => {
+                let effect = buses[*i].effect.as_mut().unwrap();
+                effect.controls().unwrap().override_value(*index, *value);
             }
             Self::Meter(i) => buses[*i].meter = true,
             Self::Track(i, info) => buses[*i].track(info),
@@ -85,6 +94,7 @@ pub(super) struct Bus {
     wet_target: f32,
     wet_elapsed: u32,
     wet_length: u32,
+    mix_automation: Option<Box<Patch>>,
     pub(super) effect: Option<Box<dyn Effect>>,
     pub(super) meter: bool,
     pub(super) peak: Stereo,
@@ -106,6 +116,7 @@ impl Bus {
             wet_target: 1.0,
             wet_elapsed: 0,
             wet_length: 0,
+            mix_automation: None,
             effect: None,
             meter: false,
             peak: [0.; 2],
@@ -127,6 +138,9 @@ impl Bus {
         delays.local(&mut self.sum[..len]);
     }
     pub fn reset(&mut self) {
+        if let Some(patch) = &mut self.mix_automation {
+            patch.reset();
+        }
         if let Some(e) = &mut self.effect {
             e.reset();
         }
@@ -138,6 +152,9 @@ impl Bus {
         self.relocate(pos);
     }
     pub fn relocate(&mut self, pos: u64) {
+        if let Some(patch) = &mut self.mix_automation {
+            patch.relocate(pos);
+        }
         if let Some(e) = &mut self.effect {
             e.relocate(pos);
         }
@@ -195,28 +212,54 @@ impl Bus {
                 result = Err((len, cause));
             }
         }
+        let mut mix;
+        let automated = if self.mix_automation.is_some() && self.effect.is_some() && len > 0 {
+            mix = [[0.; 2]; MIX_FRAMES];
+            let values = &mut mix[..len];
+            for value in values.iter_mut() {
+                *value = [self.advance_wet(); 2];
+            }
+            let patch = self.mix_automation.as_deref_mut().unwrap();
+            let lag = delays.as_ref().map_or(0, |d| d.output_lag());
+            if lag != 0 {
+                clock.process(lag, patch, values)?;
+            } else if tail {
+                patch.process_tail(pos, values)?;
+            } else {
+                patch.process_block(pos, values)?;
+            }
+            Some(values)
+        } else {
+            None
+        };
         for (i, frame) in frames[..len].iter_mut().enumerate() {
             if !finite(*frame) {
                 return Err((i, Fault::NonFinite));
             }
             let dry = std::mem::take(&mut self.sum[i]);
             let dry = delays.as_mut().map_or(dry, |d| d.dry(dry));
-            *frame = self.trim(dry, *frame);
+            let wet = match &automated {
+                Some(values) => values[i][0].clamp(0., 1.),
+                None => self.advance_wet(),
+            };
+            *frame = self.trim(dry, *frame, wet);
             if !finite(*frame) {
                 return Err((i, Fault::NonFinite));
             }
         }
         result
     }
-    fn trim(&mut self, dry: [f64; 2], mut x: Stereo) -> Stereo {
+    fn advance_wet(&mut self) -> f32 {
         if self.wet_elapsed < self.wet_length {
             self.wet_elapsed += 1;
             let t = self.wet_elapsed as f64 / self.wet_length as f64;
             self.wet = ((1. - t) * self.wet_from as f64 + t * self.wet_target as f64) as f32;
         }
-        if self.effect.is_some() && self.wet != 1.0 {
-            let w = self.wet;
-            let d = 1.0 - w;
+        self.wet
+    }
+    fn trim(&mut self, dry: [f64; 2], mut x: Stereo, w: f32) -> Stereo {
+        if self.effect.is_some() && w != 1. {
+            let d = 1. - w;
             x = [dry[0] as f32 * d + x[0] * w, dry[1] as f32 * d + x[1] * w];
         }
         if self.elapsed < self.length {
@@ -353,11 +396,14 @@ impl Controls for Patch {
         self.graph
             .names()
             .iter()
-            .filter_map(|name| self.graph.control(name).map(|i| (name.clone(), i)))
+            .filter_map(|name| self.graph.parameter(name).map(|i| (name.clone(), i)))
             .collect()
     }
     fn set(&mut self, index: usize, value: f64, ramp: u32) {
         self.graph.set(index, value as f32, ramp.into());
+    }
+    fn override_value(&mut self, index: usize, value: Option<f64>) {
+        self.graph.override_value(index, value.map(|v| v as f32));
     }
 }
 

@@ -61,6 +61,7 @@ pub(super) fn process(
     }
 
     let mut events = runtime::parse_midi_events(&node["events"])?;
+    let ramps = runtime::Ramps::read(inst.manifest(), &node["automation"])?;
     events.extend(runtime::step_events(inst.manifest(), &node["automation"])?);
     runtime::sort_timeline_events(&mut events);
 
@@ -68,7 +69,7 @@ pub(super) fn process(
     let zero_in = vec![0.0f32; block_size];
     let mut out_l = vec![0.0f32; block_size];
     let mut out_r = vec![0.0f32; block_size];
-    let mut block_events = Vec::new();
+    let mut block_events = Vec::with_capacity(pact_spec::abi::MAX_EVENTS_PER_BLOCK);
     let mut ev_idx = 0usize;
     let time = runtime::Tempo::read(node.get("tempo"), node.get("meter"))?;
 
@@ -85,7 +86,11 @@ pub(super) fn process(
             }
         } else {
             let (_, count) = time.run(position, (frames - start).min(block_size));
-            let count = runtime::event_span(&events[ev_idx..], 0, position, count);
+            let count = ramps.block_len(position, count, 0, &events[ev_idx..]);
+            ensure!(
+                count > 0,
+                "Too many simultaneous PACT events at frame {start}"
+            );
             let end = (start + count) as u64;
             while let Some(te) = events.get(ev_idx) {
                 if te.frame >= end {
@@ -95,6 +100,7 @@ pub(super) fn process(
                 block_events.push(runtime::with_event_frame(te.event, local_frame));
                 ev_idx += 1;
             }
+            ramps.merge(position, count, &mut block_events);
             count
         };
         let transport = time.transport_for(&inst, position, job.rate as f64, true, None);

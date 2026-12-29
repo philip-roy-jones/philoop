@@ -46,7 +46,12 @@ fn clamp(milli: i64) -> u64 {
 
 impl Studio {
     pub(crate) fn tempo_control(&mut self, ui: &mut Ui, s: &Song, r: Rect) {
-        let song = milli(&s.bpm);
+        let field = philoop_music::parameter::Performance::Tempo;
+        let scale = field.scale();
+        let song = self
+            .automation_value("backing", field.key())
+            .map(|bpm| (bpm * 1000.).round() as u64)
+            .or_else(|| milli(&s.bpm));
         if self.tempo.sent.is_some() && !self.pages.saves.active() {
             self.tempo.sent = None;
             self.resume_after_tempo();
@@ -60,7 +65,7 @@ impl Studio {
         if s.pages.is_none() {
             ui.disable();
         }
-        let live = controls::Number::new("Tempo", bpm, 10.0..=522.0)
+        let live = controls::Number::new(field.name(), bpm, scale.min..=scale.max)
             .step(1.)
             .fine(0.001)
             .format(shown_bpm)
@@ -71,6 +76,10 @@ impl Studio {
         self.pages.probe("tempo", r.center());
         if let Some(hint) = &live.hint {
             self.hint(format!("{hint} BPM"));
+        }
+        if self.bind_live(&mut ui, "backing", field.key(), &live, live.value) && !live.cancel {
+            self.tempo.value = None;
+            return;
         }
         let held = live.response.is_pointer_button_down_on() || live.response.dragged();
         let t = &mut self.tempo;

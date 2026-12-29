@@ -312,6 +312,49 @@ pub fn snapshot(path: &Path, expected: Option<&str>) -> Result<Value> {
     Ok(v)
 }
 
+#[derive(serde::Deserialize, serde::Serialize)]
+struct LaneSummary {
+    #[serde(default)]
+    mode: music::automation::Mode,
+    #[serde(default)]
+    bypass: bool,
+}
+
+fn parameters(root: &Path, view: &Value, cmd: &Value) -> Result<Value> {
+    for key in cmd
+        .as_object()
+        .context("Expected parameters request")?
+        .keys()
+    {
+        ensure!(
+            matches!(key.as_str(), "op" | "token" | "track"),
+            "Unknown parameters field {key}"
+        );
+    }
+    let score = &view["score"];
+    ensure!(score["playlist"].is_object(), "Open a Playlist song first");
+    let track = music::playlist::master_key(arrangement::track_arg(cmd, "track")?);
+    let lanes = &score["playlist"]["automation"][track];
+    let controls =
+        music::parameter::parameters(score, track, |node| pact::pinned_manifest(root, view, node))?;
+    let mut entries = json!({});
+    for control in controls {
+        let spec = &control.spec;
+        let lane: Option<LaneSummary> = lanes
+            .get(&spec.key)
+            .map(serde::Deserialize::deserialize)
+            .transpose()?;
+        entries[&spec.key] = json!({
+            "name":control.name, "source":control.source, "group":spec.group,
+            "base":control.base, "min":spec.min, "max":spec.max, "default":spec.default,
+            "kind":spec.kind, "unit":spec.unit, "display":control.display, "curve":spec.curve,
+            "skew":spec.skew, "labels":spec.labels,
+            "default_mode":control.mode(), "lane":lane
+        });
+    }
+    Ok(json!({"track":track,"token":view["token"],"parameters":entries}))
+}
+
 #[derive(Default)]
 enum SaveTarget {
     #[default]
@@ -606,11 +649,14 @@ impl Desk {
                 return Ok(json!({"token":token,"receipts":receipts,"outcomes":outcomes}));
             }
             "inspect" => return snapshot(self.path()?, None),
-            "plugin_inspect" => {
+            "plugin_inspect" | "parameters" => {
                 let path = self.path()?;
                 let expected = cmd.get("token").map(|_| field(cmd, "token")).transpose()?;
                 let view = snapshot(path, expected)?;
                 let root = path.parent().context("Missing folder")?;
+                if op == "parameters" {
+                    return parameters(root, &view, cmd);
+                }
                 return pact::inspect_op(Some(root), Some(&view), cmd);
             }
             "save_plugin" => {

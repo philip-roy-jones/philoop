@@ -465,6 +465,44 @@ impl Agent {
         if before.meter != after.meter {
             changes.push(format!("Time signature {} → {}", before.meter, after.meter));
         }
+        if let (Some(previous), Some(current)) = (&before.pages, &after.pages) {
+            let old = &previous.playlist.automation;
+            let new = &current.playlist.automation;
+            for (id, params) in new {
+                for (key, lane) in params {
+                    let was = old.get(id).and_then(|p| p.get(key));
+                    if was == Some(lane) {
+                        continue;
+                    }
+                    let state = if lane.bypass {
+                        "bypassed"
+                    } else if !lane.bends.is_empty() {
+                        "curved"
+                    } else {
+                        match lane.mode {
+                            philoop_music::automation::Mode::Linear => "linear",
+                            philoop_music::automation::Mode::Step => "step",
+                        }
+                    };
+                    let count = lane.points.len();
+                    let units = if count == 1 { "point" } else { "points" };
+                    changes.push(format!(
+                        "{}   {key} automation · {count} {units} · {state}",
+                        editor::track_name(current, id)
+                    ));
+                }
+            }
+            for (id, params) in old {
+                for key in params.keys() {
+                    if !new.get(id).is_some_and(|lanes| lanes.contains_key(key)) {
+                        changes.push(format!(
+                            "{}   Removed {key} automation",
+                            editor::track_name(previous, id)
+                        ));
+                    }
+                }
+            }
+        }
         if changes.is_empty() {
             changes.push("Song updated".into());
         }

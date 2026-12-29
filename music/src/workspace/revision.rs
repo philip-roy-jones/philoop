@@ -45,13 +45,61 @@ pub(super) fn check_files(p: &Value, root: &Path, pins: &Value) -> Result<Value>
 /// Verify only the current graph. Inactive undo history stays inert.
 /// Run after file verification, outside any database transaction.
 pub(super) fn check_pact(p: &Value, root: &Path, files: &Value) -> Result<()> {
-    let mut seen = BTreeSet::new();
+    let mut manifests = std::collections::BTreeMap::new();
     for (_, node) in rows(p, "nodes")? {
         if node["op"] == "pact" {
             let file = string(&node["files"], "bundle")?;
-            if seen.insert(file) {
-                philoop_engine::pact::load_pinned(&root.join(file), string(files, file)?)
-                    .with_context(|| format!("checking PACT bundle {file}"))?;
+            if !manifests.contains_key(file) {
+                let bundle =
+                    philoop_engine::pact::load_pinned(&root.join(file), string(files, file)?)
+                        .with_context(|| format!("checking PACT bundle {file}"))?;
+                manifests.insert(file, bundle.manifest);
+            }
+            philoop_engine::pact::validate_ramps(&manifests[file], &node["automation"])?;
+        }
+    }
+    check_lanes(&p["metadata"]["arrangement"]["score"], root, files)
+}
+
+pub(super) fn check_lanes(score: &Value, root: &Path, files: &Value) -> Result<()> {
+    use philoop_engine::pact;
+    let mut manifests = std::collections::BTreeMap::new();
+    for (track, lanes) in score["playlist"]["automation"]
+        .as_object()
+        .into_iter()
+        .flatten()
+    {
+        for (name, lane) in object(lanes)? {
+            let Some((kind, id, key)) = crate::automation::device_target(track, name) else {
+                continue;
+            };
+            let spec = &score[kind][id];
+            if spec["op"] != "pact" {
+                continue;
+            }
+            let file = string(&spec["files"], "bundle")?;
+            if !manifests.contains_key(file) {
+                let bundle = pact::pinned_metadata(&root.join(file), string(files, file)?)?;
+                let manifest = crate::parameter::pact::with_defaults(
+                    bundle.manifest,
+                    bundle.default_state.as_ref(),
+                );
+                manifests.insert(file, manifest);
+            }
+            let parameter = crate::parameter::pact::resolve(&manifests[file], spec, key)
+                .with_context(|| format!("Automation for {track} {name}"))?;
+            ensure!(
+                lane["mode"] == "step" || parameter.mode() == crate::automation::Mode::Linear,
+                "Discrete PACT parameter {name} requires step automation"
+            );
+            for point in lane["points"].as_array().context("Missing points")? {
+                let v = point[1].as_f64().context("Expected parameter value")?;
+                ensure!(
+                    parameter.validate_value(v),
+                    "Invalid value {v} for {name} ({} to {})",
+                    parameter.spec.min,
+                    parameter.spec.max
+                );
             }
         }
     }

@@ -1,7 +1,7 @@
 use anyhow::Result;
 use philoop_engine::{
     pact::{HostInfo, PactEffect},
-    session::{Edit, Effect, Hit, Output, Session, Source},
+    session::{Edit, Effect, Hit, Output, Patch, Session, Source},
 };
 
 fn bus(id: u64, parent: Option<u64>) -> Edit {
@@ -90,6 +90,60 @@ impl Effect for Gate {
         }
     }
     fn reset(&mut self) {}
+}
+
+#[test]
+fn automated_mix_follows_the_output_of_a_delayed_chain_across_loop_turns() -> Result<()> {
+    struct Invert([f32; 2]);
+    impl Effect for Invert {
+        fn latency_samples(&self) -> u32 {
+            1
+        }
+        fn tick(&mut self, _: u64, x: [f32; 2]) -> [f32; 2] {
+            std::mem::replace(&mut self.0, x.map(|v| -v))
+        }
+        fn reset(&mut self) {
+            self.0 = [0.; 2];
+        }
+    }
+    let mut s = Session::new(48000, 64, Output::Manual)?;
+    let input = signal(512);
+    s.pcm(1, input.clone())?;
+    let mix = Patch::new(
+        serde_json::json!({
+            "nodes":{"wet":{"op":"control","value":0.0,"curve":{
+                "mode":"step","points":[[0,0.0],[34,1.0],[43,0.0]]
+            }}},
+            "outputs":["wet"]
+        }),
+        48000,
+        512,
+    )?;
+    s.submit(
+        0,
+        1,
+        vec![
+            bus(1, None),
+            Edit::Insert {
+                id: 1,
+                effect: Box::new(Invert([0.; 2])),
+            },
+            Edit::MixAutomation {
+                id: 1,
+                patch: Some(Box::new(mix)),
+            },
+            bus(2, Some(1)),
+            delayed(2, false)?,
+            hit(2, 512),
+        ],
+    )?;
+    let mut expected = input[31..48].to_vec();
+    for x in &mut expected[3..12] {
+        *x = x.map(|v| -v);
+    }
+    s.play(0, vec![[31, 48]], true)?;
+    assert_eq!(s.pull(170)?, expected.repeat(10));
+    Ok(())
 }
 
 #[test]

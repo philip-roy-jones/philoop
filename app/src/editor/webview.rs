@@ -45,6 +45,8 @@ enum Message {
     Ready,
     Invalid,
     CloseView,
+    Automate { key: String },
+    Cancel,
     Begin { key: String },
     Set { key: String, value: Value },
     End { key: String },
@@ -59,24 +61,45 @@ pub(super) struct Bridge {
     pub close_view: bool,
     pub subscriptions: BTreeSet<String>,
     pub held: BTreeSet<String>,
+    pub moved: bool,
+    pub cancel: bool,
+    pub automation: Option<String>,
+    cancelled: BTreeSet<String>,
     pub preview: Params,
     pub changes: Params,
     pub tools: Vec<(String, Value)>,
 }
 
 impl Bridge {
+    pub fn discard(&mut self) {
+        self.cancelled.append(&mut self.held);
+        self.preview.clear();
+        self.changes.clear();
+        self.tools.clear();
+        self.close_view = false;
+        self.moved = false;
+        self.cancel = false;
+        self.automation = None;
+    }
+
     fn receive(&mut self, manifest: &Manifest, msg: Message) {
         let writable = |key: &str| manifest.param_by_key(key).filter(|p| !p.readonly);
         match msg {
             Message::Ready => self.ready = true,
             Message::Invalid => self.invalid = true,
             Message::CloseView => self.close_view = true,
+            Message::Cancel if !self.held.is_empty() => self.cancel = true,
+            Message::Automate { key } if writable(&key).is_some_and(|p| p.automatable) => {
+                self.automation = Some(key);
+            }
             Message::Begin { key } if writable(&key).is_some() => {
+                self.cancelled.remove(&key);
                 self.held.insert(key);
             }
-            Message::Set { key, value } => {
+            Message::Set { key, value } if !self.cancelled.contains(&key) => {
                 if let (Some(p), Some(value)) = (writable(&key), value.as_f64()) {
                     if value.is_finite() && (p.min..=p.max).contains(&value) {
+                        self.moved = true;
                         if self.held.contains(&key) {
                             self.preview.insert(key, value);
                         } else {
@@ -86,6 +109,7 @@ impl Bridge {
                 }
             }
             Message::End { key } => {
+                self.cancelled.remove(&key);
                 self.held.remove(&key);
                 if let Some(value) = self.preview.remove(&key) {
                     self.changes.insert(key, value);

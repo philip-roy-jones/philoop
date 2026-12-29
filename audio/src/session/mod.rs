@@ -121,6 +121,9 @@ pub struct Playhead {
 pub trait Controls {
     fn names(&self) -> BTreeMap<String, usize>;
     fn set(&mut self, index: usize, value: f64, ramp: u32);
+    /// Temporarily take a parameter out of automation, then return it to
+    /// the current point of the curve on release.
+    fn override_value(&mut self, _index: usize, _value: Option<f64>) {}
 }
 
 #[derive(Clone)]
@@ -173,6 +176,12 @@ pub enum Edit {
         mix: f32,
         ramp: u32,
     },
+    /// Optional per-frame wet fraction. The patch receives the manual
+    /// fraction as input, independently of the insert's DSP history.
+    MixAutomation {
+        id: u64,
+        patch: Option<Box<Patch>>,
+    },
     /// Explicit DAG routing `(target_bus, linear_gain)` for a bus; every target
     /// must have been created before `id`. `None` restores `parent` routing.
     Sends {
@@ -195,6 +204,11 @@ pub enum Edit {
         name: String,
         value: f64,
         ramp: u32,
+    },
+    ControlOverride {
+        id: u64,
+        name: String,
+        value: Option<f64>,
     },
     /// Remove the insert and its history. To keep tails use [`Patch::bypass`]
     /// with [`Edit::Patch`] and the previous slot.
@@ -1199,6 +1213,9 @@ impl Session {
                     );
                     changes.push(Change::Mix(index(&id)?, mix, ramp));
                 }
+                Edit::MixAutomation { id, patch } => {
+                    changes.push(Change::MixAutomation(index(&id)?, patch));
+                }
                 Edit::Sends { id, sends } => {
                     let src = index(&id)?;
                     let resolved = sends
@@ -1250,6 +1267,15 @@ impl Session {
                         .and_then(|map| map.get(&name))
                         .context("unknown insert control")?;
                     changes.push(Change::Control(index(&id)?, *slot, value, ramp));
+                }
+                Edit::ControlOverride { id, name, value } => {
+                    ensure!(value.is_none_or(f64::is_finite), "non-finite override");
+                    let slot = controls
+                        .get(&id)
+                        .or_else(|| knobs.get(&id))
+                        .and_then(|map| map.get(&name))
+                        .context("unknown or read-only insert control")?;
+                    changes.push(Change::ControlOverride(index(&id)?, *slot, value));
                 }
                 Edit::Meter { id } => {
                     let bus = index(&id)?;

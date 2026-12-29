@@ -34,6 +34,7 @@
     }
     Object.defineProperty(window, "pact", {value: Object.freeze({
         getParameter: key => values.get(key),
+        openAutomation: key => send({type: "automate", key}),
         beginEdit: key => send({type: "begin", key}),
         setParameter(key, value) {
             if (!values.has(key) || !Number.isFinite(value)) throw new TypeError("Invalid parameter");
@@ -60,6 +61,10 @@
         for (const [key, data] of Object.entries(telemetry)) notify(messages, key, data);
         if (presentation) present(presentation.view).catch(invalid);
     }});
+    window.addEventListener("keydown", event => {
+        if (event.key === "Escape") send({type: "cancel"});
+    }, true);
+    window.addEventListener("blur", () => send({type: "cancel"}));
     window.addEventListener("DOMContentLoaded", () => {
         script.src = "./agent-view.js";
         script.onerror = invalid;

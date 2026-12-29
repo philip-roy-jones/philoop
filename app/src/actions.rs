@@ -457,14 +457,19 @@ impl Studio {
             self.tempo.cancel();
             self.suppressed = true;
         }
-        if (lost || escape || self.dialog != Dialog::None || self.opening())
-            && self.gesture.is_some()
-        {
+        if self.gesture.as_ref().is_some_and(|g| {
+            (lost && g.webview().is_none())
+                || escape
+                || self.dialog != Dialog::None
+                || self.opening()
+        }) {
             self.abort();
         }
     }
     pub fn end_input(&mut self, ctx: &Context) {
-        if self.gesture.is_some() && !ctx.input(|i| i.pointer.primary_down()) {
+        if self.gesture.as_ref().is_some_and(|g| g.webview().is_none())
+            && !ctx.input(|i| i.pointer.primary_down())
+        {
             self.abort();
         }
         if !ctx.input(|i| i.pointer.any_down()) {

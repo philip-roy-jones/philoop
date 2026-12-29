@@ -47,6 +47,10 @@ enum Node {
         value: f32,
         #[serde(default)]
         events: Vec<Event>,
+        #[serde(default, deserialize_with = "control_data")]
+        curve: Option<Curve>,
+        #[serde(default, deserialize_with = "control_data")]
+        range: Option<crate::automation::ControlRange>,
     },
     Sine {
         hz: String,
@@ -76,6 +80,10 @@ enum Node {
         input: String,
         hz: String,
     },
+    EqWidth {
+        input: String,
+        shelf: bool,
+    },
     Biquad {
         input: String,
         kind: EqKind,
@@ -89,6 +97,30 @@ enum Node {
         #[serde(default, deserialize_with = "sample")]
         feedback: f32,
     },
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum CurveMode {
+    Linear,
+    Step,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Curve {
+    mode: CurveMode,
+    points: Vec<(u64, f64)>,
+    #[serde(default)]
+    bends: BTreeMap<u64, f64>,
+}
+
+fn control_data<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    serde_json::from_value(Value::deserialize(d)?)
+        .map(Some)
+        .map_err(serde::de::Error::custom)
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -145,7 +177,8 @@ impl Control {
 enum Op {
     Input(usize),
     Backing(usize),
-    Control(Control),
+    Control(Control, Option<f32>),
+    Curve(std::sync::Arc<Curve>, Option<f32>),
     Sine {
         hz: usize,
         phase: f64,
@@ -160,6 +193,10 @@ enum Op {
         input: usize,
         hz: usize,
         state: f64,
+    },
+    EqWidth {
+        input: usize,
+        shelf: bool,
     },
     Biquad {
         input: usize,
@@ -253,6 +290,10 @@ impl Graph {
                 );
                 events_left -= events.len();
             }
+            if let Some(points) = raw["curve"]["points"].as_array() {
+                ensure!(points.len() <= events_left, "too many control points");
+                events_left -= points.len();
+            }
             let node = serde_json::from_value(raw)
                 .with_context(|| format!("invalid graph node {name:?}"))?;
             let mut edge = |id: &str| -> Result<usize> {
@@ -270,8 +311,43 @@ impl Graph {
                     ensure!(channel < backing, "invalid graph backing channel");
                     Op::Backing(channel)
                 }
-                Node::Control { value, events } => {
-                    Op::Control(Control::new(value, events, frames)?)
+                Node::Control {
+                    value,
+                    events,
+                    curve,
+                    range,
+                } => {
+                    if let Some(range) = range {
+                        ensure!(
+                            range.valid()
+                                && range.contains(value)
+                                && events.iter().all(
+                                    |e| range.contains(e.value) && (!range.step || e.ramp <= 1)
+                                )
+                                && curve
+                                    .as_ref()
+                                    .is_none_or(|c| (!range.step || c.mode == CurveMode::Step)
+                                        && c.points.iter().all(|p| range.contains(p.1 as f32))),
+                            "invalid range or values for control {name}"
+                        );
+                    }
+                    if let Some(curve) = curve {
+                        ensure!(events.is_empty(), "control has both events and a curve");
+                        ensure!(
+                            !curve.points.is_empty()
+                                && curve.points.windows(2).all(|p| p[0].0 < p[1].0)
+                                && curve.points.iter().all(|p| (p.1 as f32).is_finite()),
+                            "expected ordered finite control points"
+                        );
+                        crate::automation::validate_bends(
+                            &curve.points,
+                            curve.mode == CurveMode::Linear,
+                            &curve.bends,
+                        )?;
+                        Op::Curve(curve.into(), None)
+                    } else {
+                        Op::Control(Control::new(value, events, frames)?, None)
+                    }
                 }
                 Node::Sine { hz } => Op::Sine {
                     hz: edge(&hz)?,
@@ -287,6 +363,10 @@ impl Graph {
                     input: edge(&input)?,
                     hz: edge(&hz)?,
                     state: 0.0,
+                },
+                Node::EqWidth { input, shelf } => Op::EqWidth {
+                    input: edge(&input)?,
+                    shelf,
                 },
                 Node::Biquad {
                     input,
@@ -357,13 +437,26 @@ impl Graph {
 
     pub fn control(&self, name: &str) -> Option<usize> {
         self.index(name)
-            .filter(|&i| matches!(self.ops[i], Op::Control(_)))
+            .filter(|&i| matches!(self.ops[i], Op::Control(..)))
+    }
+
+    /// An insert can temporarily override either a manual value or a curve.
+    /// Keep the authored control and its timeline intact through the gesture.
+    pub(crate) fn parameter(&self, name: &str) -> Option<usize> {
+        self.index(name)
+            .filter(|&i| matches!(self.ops[i], Op::Control(..) | Op::Curve(..)))
+    }
+
+    pub(crate) fn override_value(&mut self, index: usize, value: Option<f32>) {
+        if let Some(Op::Control(_, held) | Op::Curve(_, held)) = self.ops.get_mut(index) {
+            *held = value;
+        }
     }
 
     /// Prepare a newly compiled graph. Oscillator and effect history stays cold.
     pub fn seek_controls(&mut self, frame: u64) {
         for op in &mut self.ops {
-            if let Op::Control(control) = op {
+            if let Op::Control(control, _) = op {
                 control.seek(frame);
             }
         }
@@ -421,7 +514,7 @@ impl Graph {
     /// echoes and filters ring on across a loop point.
     pub(crate) fn relocate(&mut self, frame: u64) {
         for op in &mut self.ops {
-            if let Op::Control(control) = op {
+            if let Op::Control(control, _) = op {
                 let pending = control.pending.take();
                 control.seek(frame);
                 control.pending = pending;
@@ -665,6 +758,35 @@ mod tests {
     }
 
     #[test]
+    fn control_curves_follow_absolute_frames_and_timeline_jumps() {
+        let mut graph = Graph::compile(
+            json!({
+                "nodes":{
+                    "tone":{"op":"control","value":0.1,"range":{"min":0,"max":1},"curve":{
+                        "mode":"linear","points":[[2,0.0],[12,1.0]],"bends":{"2":0.4}}},
+                    "switch":{"op":"control","value":1,"range":{"min":0,"max":1,"step":true},"curve":{
+                        "mode":"step","points":[[1,1],[7,0]]}}
+                },
+                "outputs":["tone","switch"]
+            }),
+            48000,
+            0,
+            0,
+            2,
+            10,
+        )
+        .unwrap();
+        let mut out = [0.; 2];
+        for frame in [0, 2, 6, 7, 9, 3] {
+            assert!(graph.tick(frame, &[], &[], &mut out));
+            let t = frame.saturating_sub(2) as f64 / 10.;
+            let expected = crate::automation::bend_fraction(t, 0.4) as f32;
+            assert_eq!(out, [expected, f32::from(frame < 7)]);
+        }
+        assert_eq!(graph.control("tone"), None);
+    }
+
+    #[test]
     fn reject_malformed_nodes_cycles_and_excess_resources() {
         let compile = |spec| Graph::compile(spec, 48000, 1, 0, 2, 10);
         let input = json!({"op":"input","channel":0});
@@ -680,6 +802,15 @@ mod tests {
             json!({"op":"delay","input":"x","frames":1,"feedback":-1.0}),
             json!({"op":"delay","input":"x","frames":u64::MAX}),
             json!({"op":"control","value":1e100}),
+            json!({"op":"control","value":0,"curve":null}),
+            json!({"op":"control","value":0,"range":{"min":1,"max":1}}),
+            json!({"op":"control","value":0,"range":{"min":0,"max":1,"step":true},"curve":{"mode":"linear","points":[[0,0],[1,1]]}}),
+            json!({"op":"control","value":0,"range":{"min":0,"max":1},"curve":{"mode":"step","points":[[0,2]]}}),
+            json!({"op":"control","value":0,"curve":{"mode":"linear","points":[]}}),
+            json!({"op":"control","value":0,"curve":{"mode":"linear","points":[[1,0],[1,1]]}}),
+            json!({"op":"control","value":0,"curve":{"mode":"linear","points":[[0,1e100]]}}),
+            json!({"op":"control","value":0,"curve":{"mode":"step","points":[[0,0],[1,1]],"bends":{"0":0.5}}}),
+            json!({"op":"control","value":0,"events":[{"frame":1,"value":1}],"curve":{"mode":"step","points":[[0,1]]}}),
             json!({"op":"control","value":0,"events":[{"frame":10,"value":1}]}),
             json!({"op":"control","value":0,"events":[{"frame":1,"value":1,"ramp":-1}]}),
             json!({"op":"control","value":0,"events":[{"frame":1,"value":1,"from":0}]}),

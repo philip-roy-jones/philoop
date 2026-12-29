@@ -269,7 +269,7 @@ fn resolve_target<'a>(score: &'a Value, cmd: &Value) -> Result<(&'static str, St
     }
 }
 
-fn load_verified_bundle(root: &Path, view: &Value, spec: &Value) -> Result<PluginBundle> {
+fn pinned_bundle<'a>(root: &Path, view: &'a Value, spec: &Value) -> Result<(PathBuf, &'a str)> {
     ensure!(
         spec["op"] == "pact",
         "Target is not a PACT instrument or effect"
@@ -282,6 +282,24 @@ fn load_verified_bundle(root: &Path, view: &Value, spec: &Value) -> Result<Plugi
         .with_context(|| format!("Missing workspace pin for {rel}"))?;
     let full = root.join(rel).canonicalize()?;
     ensure!(full.starts_with(root), "PACT bundle escapes workspace");
+    Ok((full, expected))
+}
+
+pub(crate) fn pinned_manifest(
+    root: &Path,
+    view: &Value,
+    spec: &Value,
+) -> Result<pact::spec::Manifest> {
+    let (full, expected) = pinned_bundle(root, view, spec)?;
+    let bundle = pact::pinned_metadata(&full, expected)?;
+    Ok(philoop_music::parameter::pact::with_defaults(
+        bundle.manifest,
+        bundle.default_state.as_ref(),
+    ))
+}
+
+fn load_verified_bundle(root: &Path, view: &Value, spec: &Value) -> Result<PluginBundle> {
+    let (full, expected) = pinned_bundle(root, view, spec)?;
     pact::load_pinned(&full, expected)
 }
 

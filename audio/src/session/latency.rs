@@ -124,6 +124,9 @@ impl Delays {
     pub fn lag(&self) -> usize {
         self.direct.samples.len()
     }
+    pub fn output_lag(&self) -> usize {
+        self.lag() + self.dry.samples.len()
+    }
 }
 
 #[derive(Default)]
@@ -181,7 +184,11 @@ impl Alignment {
                 outputs: edges.into_iter().map(Line::new).collect(),
             });
         }
-        let history = input.into_iter().max().unwrap_or_default().max(lead);
+        let history = buses
+            .iter()
+            .map(Delays::output_lag)
+            .max()
+            .unwrap_or_default();
         Ok(Self {
             buses,
             clock: Clock::new(history, lead),

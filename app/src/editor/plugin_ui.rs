@@ -3,7 +3,10 @@ use super::*;
 use crate::controls::{Knob, Light, ORANGE};
 use philoop_engine::pact::{
     self,
-    spec::{AgentView, Manifest, PluginBundle, WebEditor},
+    spec::{AgentView, Manifest, ParamSpec, PluginBundle, WebEditor},
+};
+use philoop_music::parameter::pact::{
+    can_automate, current_params, resolve as resolve_pact, with_defaults,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
@@ -33,28 +36,70 @@ fn effect_slot<'a>(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Target<'a> {
     Track(&'a str),
-    Effect(&'a str),
+    Effect { id: &'a str, owner: Option<&'a str> },
 }
 
 impl<'a> Target<'a> {
+    fn for_window(d: &'a Pages, win: &'a Win) -> Self {
+        match win {
+            Win::Instrument(id) => Self::Track(id),
+            Win::Effect(id) => Self::Effect {
+                id,
+                owner: effect_slot(d, id).map(|(track, _, _)| track),
+            },
+        }
+    }
+
+    fn window(self) -> Win {
+        match self {
+            Self::Track(id) => Win::Instrument(id.into()),
+            Self::Effect { id, .. } => Win::Effect(id.into()),
+        }
+    }
+
+    fn automation(self) -> Option<(&'a str, String)> {
+        match self {
+            Self::Track(id) => Some((id, "instrument/".into())),
+            Self::Effect { id, owner } => Some((owner?, format!("effect/{id}/"))),
+        }
+    }
+
     fn id(self) -> &'a str {
         match self {
-            Target::Track(id) | Target::Effect(id) => id,
+            Target::Track(id) | Target::Effect { id, .. } => id,
         }
     }
 
     fn cmd_field(self) -> &'static str {
         match self {
             Target::Track(_) => "track",
-            Target::Effect(_) => "effect",
+            Target::Effect { .. } => "effect",
         }
     }
 
     fn spec(self, d: &'a Pages) -> &'a Value {
         match self {
             Target::Track(id) => &d.score["instruments"][id],
-            Target::Effect(id) => &d.score["effects"][id],
+            Target::Effect { id, .. } => &d.score["effects"][id],
         }
+    }
+
+    fn editor_params(self, d: &'a Pages, manifest: &Manifest, tick: u64) -> webview::Params {
+        let mut params = current_params(manifest, self.spec(d));
+        if let Some((track, prefix)) = self.automation() {
+            if let Some(lanes) = d.playlist.automation.get(track) {
+                for (name, lane) in lanes {
+                    if lane.bypass {
+                        continue;
+                    }
+                    if let (Some(key), Some(value)) = (name.strip_prefix(&prefix), lane.value(tick))
+                    {
+                        params.insert(key.to_owned(), value);
+                    }
+                }
+            }
+        }
+        params
     }
 }
 
@@ -91,6 +136,84 @@ impl Released {
     }
 }
 
+struct AutomationSearch {
+    window: Win,
+    query: String,
+    focus: bool,
+}
+
+impl AutomationSearch {
+    fn show(
+        &mut self,
+        ctx: &Context,
+        name: &str,
+        controls: &BTreeMap<u32, &ParamSpec>,
+        saved: impl Fn(&str) -> bool,
+    ) -> crate::modal::ModalResponse<Option<String>> {
+        crate::modal::Modal::new(
+            Id::new(("automation-search", &self.window)),
+            format!("Automate · {name}"),
+        )
+        .width(340.)
+        .show(ctx, |ui| {
+            let edit = ui.add(
+                TextEdit::singleline(&mut self.query)
+                    .hint_text("Search controls")
+                    .desired_width(f32::INFINITY),
+            );
+            if self.focus {
+                edit.request_focus();
+                self.focus = false;
+            }
+            let query = self.query.to_lowercase();
+            let matches: Vec<_> = controls
+                .values()
+                .filter(|p| {
+                    if query.is_empty() {
+                        return true;
+                    }
+                    let label = format!("{} {} {}", p.group, p.name, p.key).to_lowercase();
+                    query.split_whitespace().all(|word| label.contains(word))
+                })
+                .collect();
+            if matches.is_empty() {
+                ui.weak(if controls.is_empty() {
+                    "This plug-in has no controls available for automation"
+                } else {
+                    "No matching controls"
+                });
+                return None;
+            }
+            if ui.input(|i| i.key_pressed(Key::Enter)) {
+                return Some(matches[0].key.clone());
+            }
+            let mut selected = None;
+            ScrollArea::vertical()
+                .id_salt(query)
+                .max_height(280.)
+                .show_rows(ui, 26., matches.len(), |ui, rows| {
+                    for i in rows {
+                        let p = matches[i];
+                        let label = if p.group.is_empty() || p.name == p.group {
+                            p.name.clone()
+                        } else {
+                            format!("{} · {}", p.group, p.name)
+                        };
+                        let button = Button::new(&label).selected(saved(&p.key)).truncate();
+                        if ui
+                            .add_sized([ui.available_width(), 26.], button)
+                            .on_hover_text(label)
+                            .clicked()
+                        {
+                            selected = Some(p.key.clone());
+                        }
+                    }
+                });
+            selected
+        })
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     pub(crate) feedback: philoop_music::PluginFeedback,
@@ -100,6 +223,7 @@ pub(crate) struct State {
     next_editor: Option<webview::Connection>,
     bundles: HashMap<(PathBuf, String, String), Arc<CachedBundle>>,
     graph_search: HashMap<String, String>,
+    automation_search: Option<AutomationSearch>,
     settings_open: HashSet<Win>,
 }
 
@@ -117,6 +241,7 @@ impl State {
         self.feedback = Default::default();
         self.bundles.clear();
         self.graph_search.clear();
+        self.automation_search = None;
         self.settings_open.clear();
     }
 
@@ -124,19 +249,12 @@ impl State {
         let key = (root.to_path_buf(), rel.to_owned(), pin.to_owned());
         if !self.bundles.contains_key(&key) {
             let full = root.join(rel);
-            let mut bundle: PluginBundle = pact::pinned_metadata(&full, pin)
+            let bundle: PluginBundle = pact::pinned_metadata(&full, pin)
                 .map_err(|e| format!("Could not load {rel}: {e:#}"))?;
-            if let Some(defaults) = bundle.default_state.as_ref() {
-                for param in bundle.manifest.params.iter_mut().filter(|p| !p.readonly) {
-                    if let Some(value) = defaults["params"][&param.key].as_f64() {
-                        param.default = value.clamp(param.min, param.max);
-                    }
-                }
-            }
             self.bundles.insert(
                 key.clone(),
                 Arc::new(CachedBundle {
-                    manifest: bundle.manifest,
+                    manifest: with_defaults(bundle.manifest, bundle.default_state.as_ref()),
                     editor: bundle.editor,
                 }),
             );
@@ -151,35 +269,44 @@ impl State {
     }
 }
 
-fn current_params(manifest: &Manifest, spec: &Value) -> BTreeMap<String, f64> {
-    let mut out = BTreeMap::new();
-    for p in &manifest.params {
-        if p.readonly {
-            out.insert(p.key.clone(), p.default);
-            continue;
-        }
-        let mut val = spec["state"]["params"][&p.key]
-            .as_f64()
-            .unwrap_or(p.default);
-        for (key, value) in spec["params"].as_object().into_iter().flatten() {
-            if key == &p.key
-                || (manifest.param_by_key(key).is_none() && key.parse::<u32>() == Ok(p.id))
-            {
-                if let Some(n) = value
-                    .as_f64()
-                    .or_else(|| value.as_bool().map(|v| if v { 1. } else { 0. }))
-                {
-                    val = n;
-                }
-            }
-        }
-        let val = val.clamp(p.min, p.max);
-        out.insert(p.key.clone(), val);
-    }
-    out
-}
-
 impl Studio {
+    pub(super) fn pact_automation(
+        &mut self,
+        s: &Song,
+        d: &Pages,
+        owner: Option<&philoop::TrackView>,
+        parameter: &str,
+    ) -> Option<philoop_music::parameter::Parameter> {
+        let track = owner.map_or("backing", |t| t.id.as_str());
+        let (kind, id, key) = philoop_music::automation::device_target(track, parameter)?;
+        let spec = &d.score[kind][id];
+        let label = if kind == "effects" {
+            let strip = owner.map_or(&d.view.master, |t| &t.strip);
+            let slot = strip
+                .slots
+                .iter()
+                .position(|fx| fx.as_ref().is_some_and(|fx| fx.id == id))?;
+            format!("FX {}", slot + 1)
+        } else {
+            "Instrument".to_string()
+        };
+        let bundle = self
+            .editor
+            .plugins
+            .load(
+                s.workspace.parent()?,
+                spec["files"]["bundle"].as_str()?,
+                spec["bundle_pin"].as_str().unwrap_or_default(),
+            )
+            .ok()?;
+        let manifest = &bundle.manifest;
+        let mut control = resolve_pact(manifest, spec, key)
+            .ok()?
+            .bind(parameter.into());
+        control.source = Some(format!("{label} · {}", manifest.name));
+        Some(control)
+    }
+
     fn wrapper_gear_tool(
         &mut self,
         bar: &mut TitleBar,
@@ -271,15 +398,14 @@ impl Studio {
         name: &str,
     ) -> Option<Rect> {
         let id = target.id();
-        let (window, kind, glyph, tip) = match target {
+        let window = target.window();
+        let (kind, glyph, tip) = match target {
             Target::Track(_) => (
-                Win::Instrument(id.into()),
                 "instrument",
                 ph::SLIDERS_HORIZONTAL,
                 "Wrapper settings (Cut, Swing, Save to Library)",
             ),
-            Target::Effect(_) => (
-                Win::Effect(id.into()),
+            Target::Effect { .. } => (
                 "effect",
                 ph::WAVEFORM,
                 "Wrapper settings (effect bypass, wet/dry mix, Save to Library)",
@@ -301,6 +427,19 @@ impl Studio {
             }
             if ui.checkbox(&mut open, "Wrapper settings").changed() {
                 ui.close_menu();
+            }
+            if target.automation().is_some() {
+                let find = ui.button("Find control to automate…");
+                self.pages
+                    .probe(&format!("{kind}-menu-automate-{id}"), find.rect.center());
+                if find.clicked() {
+                    self.editor.plugins.automation_search = Some(AutomationSearch {
+                        window: window.clone(),
+                        query: String::new(),
+                        focus: true,
+                    });
+                    ui.close_menu();
+                }
             }
         });
         if open != was_open {
@@ -339,7 +478,7 @@ impl Studio {
         if save {
             let save_target = match target {
                 Target::Track(_) => SavePluginTarget::Track(id.into()),
-                Target::Effect(_) => SavePluginTarget::Effect(id.into()),
+                Target::Effect { .. } => SavePluginTarget::Effect(id.into()),
             };
             self.open_save_plugin_prompt(save_target, name.to_owned());
         }
@@ -354,15 +493,14 @@ impl Studio {
         }
     }
 
-    fn open_pact_editor(&mut self, win: Win, spec: &Value, bundle: Arc<CachedBundle>) {
+    fn open_pact_editor(&mut self, win: Win, d: &Pages, bundle: Arc<CachedBundle>) {
         let Some(editor) = &bundle.editor else { return };
+        let target = Target::for_window(d, &win);
+        let spec = target.spec(d);
         let pin = spec["bundle_pin"].as_str().unwrap_or_default();
         let view = bundle.view(spec);
+        let params = target.editor_params(d, &bundle.manifest, self.position_tick(d));
         let plugins = &mut self.editor.plugins;
-        let id = match &win {
-            Win::Effect(id) | Win::Instrument(id) => id,
-        };
-        let params = current_params(&bundle.manifest, spec);
         #[cfg(test)]
         if let Some(mut connection) = plugins.next_editor.take() {
             assert_eq!(pin, connection.pin);
@@ -371,7 +509,7 @@ impl Studio {
             plugins.editors.insert(win, (bundle, connection));
             return;
         }
-        let title = format!("{} ({id})", bundle.manifest.name);
+        let title = format!("{} ({})", bundle.manifest.name, target.id());
         match webview::Connection::open(pin, title, editor, params, view, self.ctx.clone()) {
             Ok(connection) => {
                 plugins.editors.insert(win, (bundle, connection));
@@ -418,7 +556,7 @@ impl Studio {
                 {
                     connection.present(view);
                 } else if focused {
-                    self.open_pact_editor(win, spec, bundle);
+                    self.open_pact_editor(win, curr, bundle);
                 }
             }
         }
@@ -459,6 +597,34 @@ impl Studio {
         );
         body.label(RichText::new(&bundle.manifest.vendor).color(CAPTION));
         body.add_space(12.);
+        let win = target.window();
+        if let Some(search) = self
+            .editor
+            .plugins
+            .automation_search
+            .as_mut()
+            .filter(|s| s.window == win)
+        {
+            if let Some((track, prefix)) = target.automation() {
+                let manifest = &bundle.manifest;
+                let controls = manifest
+                    .params
+                    .iter()
+                    .filter(|p| can_automate(manifest, spec, p))
+                    .map(|p| (p.id, p))
+                    .collect();
+                let lanes = d.playlist.automation.get(track);
+                let result = search.show(ui.ctx(), &manifest.name, &controls, |key| {
+                    lanes.is_some_and(|m| m.contains_key(&format!("{prefix}{key}")))
+                });
+                if result.dismissed || result.inner.is_some() {
+                    self.editor.plugins.automation_search = None;
+                }
+                if let Some(key) = result.inner {
+                    self.open_automation(track.to_owned(), format!("{prefix}{key}"));
+                }
+            }
+        }
         if bundle.editor.is_none() {
             body.label(RichText::new("This plugin has no editor.").color(CAPTION));
             return;
@@ -475,10 +641,6 @@ impl Studio {
                 self.edit(json!({"op":"plugin_view",field:target.id(),"clear":true}));
             }
         }
-        let win = match target {
-            Target::Track(id) => Win::Instrument(id.to_owned()),
-            Target::Effect(id) => Win::Effect(id.to_owned()),
-        };
         let editors = &mut self.editor.plugins.editors;
         if let Some((_, connection)) = editors.get(&win) {
             if body.button("Show editor").clicked() {
@@ -489,8 +651,74 @@ impl Studio {
             self.pages
                 .probe(&format!("pact-editor-{}", target.id()), open.rect.center());
             if open.clicked() {
-                self.open_pact_editor(win, spec, bundle);
+                self.open_pact_editor(win, d, bundle);
             }
+        }
+    }
+
+    fn webview_automation(
+        &mut self,
+        d: &Pages,
+        target: Target<'_>,
+        manifest: &Manifest,
+        connection: &mut webview::Connection,
+    ) {
+        let Some((track, prefix)) = target.automation() else {
+            return;
+        };
+        let spec = target.spec(d);
+        let bridge = &mut connection.bridge;
+        if let Some(key) = bridge.automation.take() {
+            if resolve_pact(manifest, spec, &key).is_ok() {
+                self.open_automation(track.to_owned(), format!("{prefix}{key}"));
+            }
+        }
+        let commit = bridge.held.is_empty();
+        if !std::mem::take(&mut bridge.moved) && (!commit || bridge.changes.is_empty()) {
+            return;
+        }
+        let win = target.window();
+        let holding = self.gesture.as_ref().and_then(|g| g.webview()) == Some(&win);
+        let recording = self.automation_armed() && (self.playing() || holding);
+        let mut writes = Vec::new();
+        for (key, &value) in bridge.changes.iter().chain(&bridge.preview) {
+            let name = format!("{prefix}{key}");
+            let active = d
+                .playlist
+                .automation
+                .get(track)
+                .and_then(|m| m.get(&name))
+                .is_some_and(|l| !l.bypass);
+            if !active && !recording {
+                continue;
+            }
+            if let Ok(control) = resolve_pact(manifest, spec, key) {
+                writes.push(parameter::ControlChange {
+                    control: control.bind(name),
+                    value,
+                });
+            }
+        }
+        if writes.is_empty() {
+            if holding {
+                self.cancel_preview();
+            }
+            return;
+        }
+        if commit {
+            for write in &writes {
+                let key = &write.control.spec.key[prefix.len()..];
+                connection.last.remove(key);
+                bridge.changes.remove(key);
+            }
+        }
+        if commit && !recording {
+            if holding {
+                self.cancel_preview();
+            }
+            self.status = "Bypass automation to change the base value, or arm automation and move the control during playback.".into();
+        } else if recording || self.playing() {
+            self.write_controls(d, track, &writes, commit, Some(&win));
         }
     }
 
@@ -511,24 +739,26 @@ impl Studio {
         let mut editors = std::mem::take(&mut self.editor.plugins.editors);
         let feedback = self.editor.plugins.feedback.clone();
         editors.retain(|win, (bundle, connection)| {
-            let target = match win {
-                Win::Instrument(id) => Target::Track(id),
-                Win::Effect(id) => Target::Effect(id),
-            };
+            let target = Target::for_window(d, win);
             let id = target.id();
             let field = target.cmd_field();
-            let effect = matches!(target, Target::Effect(_));
+            let effect = matches!(target, Target::Effect { .. });
             let spec = target.spec(d);
-            if spec["op"] != "pact" || spec["bundle_pin"] != connection.pin {
-                return false;
-            }
-            let visible = self.editor.windows.is_visible(win);
+            let current = spec["op"] == "pact" && spec["bundle_pin"] == connection.pin;
+            let visible = current && self.editor.windows.is_visible(win);
             let open = visible && connection.drain(&bundle.manifest) && !connection.bridge.invalid;
+            let cancel = self.suppressed || self.editing_paused() || !open || connection.bridge.cancel;
+            let holding = self.gesture.as_ref().and_then(|g| g.webview()) == Some(win);
+            if cancel && holding {
+                self.cancel_preview();
+            }
+            if !cancel && connection.bridge.ready && !self.pending() && (self.gesture.is_none() || holding) {
+                self.webview_automation(d, target, &bundle.manifest, connection);
+            }
             let bridge = &mut connection.bridge;
             let pin = &connection.pin;
-            let mut params = current_params(&bundle.manifest, spec);
-            let cancel = self.editing_paused() || !visible || bridge.invalid;
-            if !cancel && bridge.ready && !self.pending() {
+            let mut params = target.editor_params(d, &bundle.manifest, self.position_tick(d));
+            if !cancel && bridge.ready && bridge.held.is_empty() && self.gesture.is_none() && !self.pending() {
                 let mut changes = std::mem::take(&mut bridge.changes);
                 changes.retain(|key, value| {
                     connection.last.remove(key);
@@ -560,16 +790,12 @@ impl Studio {
                     self.edit(json!({"op":"plugin_tool",field:id,"tool":name,"arguments":args}));
                 }
             }
-            if cancel || !open {
+            if cancel {
                 for key in bridge.preview.keys().chain(bridge.changes.keys()) {
                     feedback.cancel_preview(effect, id, pin, key);
                     connection.last.remove(key);
                 }
-                bridge.preview.clear();
-                bridge.held.clear();
-                bridge.changes.clear();
-                bridge.tools.clear();
-                bridge.close_view = false;
+                bridge.discard();
             }
             if !open {
                 if bridge.invalid && visible {
@@ -586,8 +812,10 @@ impl Studio {
                 return true;
             }
             if self.playing() {
-                for (key, &preview) in &bridge.preview {
-                    feedback.preview(effect, id, pin, key, preview);
+                if self.gesture.is_none() && !self.pending() {
+                    for (key, &preview) in &bridge.preview {
+                        feedback.preview(effect, id, pin, key, preview);
+                    }
                 }
                 for key in spec["automated_params"].as_array().into_iter().flatten()
                     .filter_map(|key| pact::parameter(&bundle.manifest, key.as_str()?))
@@ -602,7 +830,9 @@ impl Studio {
                     params.insert(key.clone(), *last);
                 }
             }
-            if !bridge.tools.is_empty() || !bridge.changes.is_empty() || bridge.close_view {
+            if bridge.held.is_empty()
+                && (!bridge.tools.is_empty() || !bridge.changes.is_empty() || bridge.close_view)
+            {
                 ctx.request_repaint();
             }
             if !self.pending() {
@@ -618,6 +848,94 @@ impl Studio {
             true
         });
         self.editor.plugins.editors = editors;
+    }
+
+    /// The control node ID is shared by the editor, graph and Playlist.
+    /// Device-generated controls need no widget-specific automation code.
+    pub(super) fn patch_controls(&mut self, ui: &mut Ui, d: &Pages, target: Target<'_>) {
+        let id = target.id();
+        let kind = match target {
+            Target::Track(_) => "instruments",
+            Target::Effect { .. } => "effects",
+        };
+        let (owner, prefix) = target.automation().unzip();
+        let lanes = owner.map_or(&Value::Null, |track| {
+            &d.score["playlist"]["automation"][track]
+        });
+        let source = if kind == "effects" { id } else { "Instrument" };
+        let controls = philoop_music::parameter::patch::parameters(
+            target.spec(d),
+            lanes,
+            &prefix.unwrap_or_default(),
+            source,
+        );
+        if controls.is_empty() {
+            ui.weak("This patch has no available controls");
+            return;
+        }
+        let mut query = String::new();
+        if controls.len() > 8 {
+            let search = self
+                .editor
+                .plugins
+                .graph_search
+                .entry(id.into())
+                .or_default();
+            ui.add(
+                TextEdit::singleline(search)
+                    .hint_text("Find a control…")
+                    .desired_width(180.),
+            );
+            query = search.trim().to_lowercase();
+        }
+        for parameter in controls {
+            let control = &parameter.spec;
+            let key = &control.name;
+            if !query.is_empty() && !key.to_lowercase().contains(&query) {
+                continue;
+            }
+            let current = owner
+                .and_then(|track| self.automation_value(track, &control.key))
+                .unwrap_or(parameter.base);
+            ui.horizontal(|ui| {
+                let (rect, _) = ui.allocate_exact_size(vec2(34., 34.), Sense::hover());
+                let format = |v: f64| {
+                    let mut text = format!("{v:.3}");
+                    text.truncate(text.trim_end_matches('0').trim_end_matches('.').len());
+                    if !control.unit.is_empty() {
+                        text.push(' ');
+                        text.push_str(&control.unit);
+                    }
+                    text
+                };
+                let live = Knob::level(key, current, control.min..=control.max, control.default)
+                    .format(format)
+                    .probe(&format!("node-{id}-{key}"))
+                    .show(ui, Id::new(("patch", kind, id, key)), rect);
+                let value = if parameter.mode() == philoop_music::automation::Mode::Step {
+                    live.value.round()
+                } else {
+                    live.value
+                };
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(&control.name).color(INK));
+                    ui.label(RichText::new(format(value)).color(CAPTION));
+                });
+                if live.cancel {
+                    self.cancel_preview();
+                    return;
+                }
+                if owner.is_some_and(|track| self.bind_live(ui, track, &control.key, &live, value))
+                {
+                    return;
+                }
+                if live.commit && value != parameter.base {
+                    self.edit(json!({"op":"arrange","edits":[
+                        {"path":[kind,id,"graph","nodes",key,"value"],"value":value}
+                    ]}));
+                }
+            });
+        }
     }
 
     pub(super) fn effect_window(
@@ -648,7 +966,7 @@ impl Studio {
                     })
                 })
                 .unwrap_or_else(|| id.to_owned());
-            let target = Target::Effect(id);
+            let target = Target::Effect { id, owner };
             let canvas = if let Some(head) = self.wrapper_header(ui, bar, target, &default_name) {
                 let p = ui.painter().clone();
                 if let Some((track_key, slot_num, fx)) = slot_info {
@@ -677,20 +995,25 @@ impl Studio {
                             CAPTION,
                         );
                     }
-                    let lit = Light::new(fx.enabled)
+                    let bypass = philoop_music::parameter::Mixer::Slot(
+                        id,
+                        philoop_music::parameter::Slot::Bypass,
+                    );
+                    let bypassed = self.switch_value(track_key, bypass, !fx.enabled);
+                    let lit = Light::new(!bypassed)
                         .probe(&format!("effect-light-{id}"))
                         .show(ui, Id::new(("effect-light", id)), light_r);
-                    if lit.toggle {
+                    if self.manual_switch(ui, &lit.response, track_key, bypass, bypassed) {
                         self.edit(json!({
                             "op": "route_effect",
                             "track": track_key,
                             "slot": slot_num,
-                            "connected": !fx.enabled
+                            "connected": bypassed
                         }));
                     }
                     self.effect_mix_control(
                         ui,
-                        fx,
+                        (track_key, fx),
                         &format!("{id} mix"),
                         Id::new(("effect-mix", id)),
                         &format!("effect-mix-{id}"),
@@ -726,6 +1049,7 @@ impl Studio {
             .id_salt(("effect-scroll", id))
             .auto_shrink([false, false])
             .show(&mut inner, |ui| match spec["op"].as_str() {
+                Some("patch") => self.patch_controls(ui, d, Target::Effect { id, owner }),
                 Some("gain") => {
                     let g = spec["gain"].as_f64().unwrap_or(1.0);
                     ui.horizontal(|ui| {

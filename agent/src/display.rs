@@ -180,6 +180,8 @@ pub fn song(path: &Path, view: &Value) -> Result<Value> {
         tracks[i]["clips"].as_array_mut().unwrap().push(json!({"id":id,"name":name,"start":start,"end":end,
             "source_rate":source_rate,"wave":wave,"offset":v["offset"].as_u64().unwrap_or(0),"speed":v["speed"].as_f64().unwrap_or(1.)}));
     }
+    let automated = philoop_music::automated_tempo(score)?;
+    let grid_tempo = automated.as_ref().unwrap_or(&score["tempo"]);
     let bpm = score["tempo"][0][1]
         .as_str()
         .map(str::to_owned)
@@ -192,7 +194,7 @@ pub fn song(path: &Path, view: &Value) -> Result<Value> {
         });
     let pages = if playlist {
         let mut data = json!({"score":{"playlist":score["playlist"],"tracks":score["tracks"],"regions":score["regions"],"clips":score["clips"]},
-            "clock":[rate, u64::MAX, score["tempo"]]});
+            "clock":[rate, u64::MAX, grid_tempo]});
         for key in ["meter", "tempo"] {
             if let Some(v) = score.get(key) {
                 data["score"][key] = v.clone();
@@ -216,6 +218,9 @@ pub fn song(path: &Path, view: &Value) -> Result<Value> {
                     }
                 }
                 if node["op"] == "pact" {
+                    if let Some(lanes) = node.get("automation") {
+                        data["score"][kind][id]["automation"] = lanes.clone();
+                    }
                     if let Some(s) = node.get("state") {
                         data["score"][kind][id]["state"] = s.clone();
                     }
@@ -308,7 +313,7 @@ pub fn song(path: &Path, view: &Value) -> Result<Value> {
     };
     Ok(
         json!({"pages":pages,"token":view["token"],"digest":view["digest"],"workspace":path,"title":path.file_stem().unwrap().to_string_lossy(),
-        "undo":false,"redo":false,"frames":frames,"room":room,"horizon":horizon,"rate":rate,"bpm":bpm,"meter":meter,"grid":[rate, horizon, score["tempo"]],"tracks":tracks,"regions":regions}),
+        "undo":false,"redo":false,"frames":frames,"room":room,"horizon":horizon,"rate":rate,"bpm":bpm,"meter":meter,"grid":[rate, horizon, grid_tempo],"tracks":tracks,"regions":regions}),
     )
 }
 
@@ -982,6 +987,7 @@ fn song_projection_keeps_pact_controls_and_pins_without_executable_content() -> 
         "op": "pact", "params": {"gain": 0.5}, "state": {"gain": 0.75},
         "files": {"bundle": "gain.pact"}, "editor": "web-sentinel",
         "view": {"title":"Level","controls":[{"param":"gain"}]},
+        "automation": {"gain":{"mode":"step","points":[[0,0.25]]}},
         "wasm_b64": "executable-sentinel", "artifact": "compiler-sentinel"
     });
     let view = json!({
@@ -1000,6 +1006,8 @@ fn song_projection_keeps_pact_controls_and_pins_without_executable_content() -> 
         assert_eq!(node["state"], plugin["state"]);
         assert!(node.get("editor").is_none());
         assert_eq!(node["view"], plugin["view"]);
+        assert_eq!(node["automation"], plugin["automation"]);
+        assert_eq!(node["automated_params"], json!(["gain"]));
         assert_eq!(node["bundle_pin"], "bundle-pin");
     }
     let serialized = serde_json::to_string(&projected)?;

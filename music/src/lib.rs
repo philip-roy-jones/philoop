@@ -4,10 +4,12 @@ mod arrange;
 mod tools;
 use tools::batch;
 pub mod alignment;
+pub mod automation;
 pub mod length;
 pub mod listening;
 pub mod midi;
 pub mod mixer;
+pub mod parameter;
 pub mod playlist;
 pub mod takes;
 pub use alignment::calibrate;
@@ -17,7 +19,7 @@ pub use takes::{capture, passes, punch};
 mod workspace;
 pub use arrange::{arrange, beat_frame, span};
 pub use meter::Meter;
-pub use time::Clock;
+pub use time::{automated_tempo, Clock};
 pub use workspace::{
     advance_history, apply_edits, copy_workspace, difference, edit_history, inspect_history,
     mix_graph, project, project_edits, project_with_registry, render, reserve_import,
