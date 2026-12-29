@@ -2612,6 +2612,10 @@ fn pact_failure_stops_playback_and_prevents_publishing_an_export() -> Result<()>
     )
     .unwrap_err();
     assert!(format!("{error:#}").contains(message), "{error:#}");
+    assert!(
+        format!("{error:#}").contains("org.philoop.test.error-effect: pact_process failed"),
+        "{error:#}"
+    );
     assert!(!wav.exists());
     Ok(())
 }

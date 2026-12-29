@@ -44,6 +44,7 @@ pub(super) fn process(
         Some(in_ch),
         Some(out_ch),
     )?;
+    inst.use_background_deadline();
     runtime::apply_bundle_and_spec_state(
         &mut inst,
         &bundle,

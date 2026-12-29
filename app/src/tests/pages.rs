@@ -83,14 +83,22 @@ pub(super) fn queue_edits<T>(
 }
 #[track_caller]
 pub(super) fn settle(d: &mut Desktop, old: &str) {
+    try_settle(d, old).unwrap();
+}
+#[track_caller]
+pub(super) fn try_settle(d: &mut Desktop, old: &str) -> Result<(), String> {
     d.wait(|s| {
         !s.bridge.unsettled()
             && !s.reloading
             && !s.pending()
-            && s.song.as_ref().unwrap().token != old
+            && (s.song.as_ref().unwrap().token != old || !s.pages.failed.is_empty())
     });
+    if token(d) == old {
+        return Err(d.app.pages.failed.clone());
+    }
     d.frame(vec![]);
     d.check();
+    Ok(())
 }
 fn follow(d: &mut Desktop, token: &Value) {
     d.wait(|s| {

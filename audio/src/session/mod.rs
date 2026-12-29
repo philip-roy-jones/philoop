@@ -56,6 +56,12 @@ pub trait Voice: Send + Sync {
 /// Trusted stream processor. Same real-time restrictions as Voice, including
 /// reset. Clear history logically, never by traversing a delay line.
 pub trait Effect: Send + std::any::Any {
+    /// Called once before installation on a manually pulled, unpaced output.
+    fn prepare_manual(&mut self) {}
+    /// Detail for a failed manual render, read after processing has stopped.
+    fn fault_detail(&self) -> Option<&str> {
+        None
+    }
     /// Fixed processing delay in frames, declared when the insert is installed.
     fn latency_samples(&self) -> u32 {
         0
@@ -1244,6 +1250,9 @@ impl Session {
                     changes.push(Change::Insert(index(&id)?, Some(patch), prior));
                 }
                 Edit::Insert { id, mut effect } => {
+                    if self.manual.is_some() {
+                        effect.prepare_manual();
+                    }
                     controls.insert(id, effect.controls().map(|c| c.names()).unwrap_or_default());
                     changes.push(Change::Insert(index(&id)?, Some(effect), None))
                 }
@@ -1630,11 +1639,21 @@ impl Session {
                     .state
                     .fault
                     .context("manual render failed without a reported cause")?;
-                anyhow::bail!(
+                let error = anyhow::anyhow!(
                     "{fault:?} at project frame {} (output frame {})",
                     e.state.position,
                     e.state.fault_at
                 );
+                if fault == Fault::Plugin {
+                    if let Some(detail) = e
+                        .buses
+                        .iter()
+                        .find_map(|bus| bus.effect.as_ref()?.fault_detail())
+                    {
+                        return Err(anyhow::anyhow!("{detail}").context(error));
+                    }
+                }
+                return Err(error);
             }
         }
         Ok(out)

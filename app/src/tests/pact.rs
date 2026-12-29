@@ -1027,7 +1027,7 @@ fn plays_as_rendered(d: &mut Desktop, frames: usize) {
     assert!(!d.app.playing());
 }
 
-fn fail_plugin_during_gain_edit(stale: bool) -> (Desktop, u64, String) {
+fn song_with_failing_effect() -> Desktop {
     let mut d = pact_song(DOWNBEAT, "lead", 4);
     let file = write_pact(
         d.dir.path(),
@@ -1038,6 +1038,36 @@ fn fail_plugin_during_gain_edit(stale: bool) -> (Desktop, u64, String) {
     d.app
         .edit(json!({"op":"add_effect","track":"lead","pact_file":file}));
     settle(&mut d, &t);
+    d
+}
+
+#[test]
+fn a_failed_undo_reports_the_plugin_frame_and_keeps_the_saved_revision() {
+    let mut d = song_with_failing_effect();
+    let file = write_pact(d.dir.path(), "gain-drive.pact", FX);
+    let t = token(&d);
+    assert!(d
+        .app
+        .edit(json!({"op":"add_effect","track":"lead","pact_file":file})));
+    settle(&mut d, &t);
+    let saved = token(&d);
+    d.key(Key::Z, Modifiers::COMMAND);
+    let failure = super::pages::try_settle(&mut d, &saved).unwrap_err();
+    assert!(
+        failure.contains("A plugin failed to process audio at frame 128"),
+        "{failure}"
+    );
+    assert_eq!(d.app.display_status(), failure);
+    assert_eq!(token(&d), saved);
+    assert_eq!(
+        philoop::snapshot(&d.workspace(), None).unwrap()["token"],
+        saved
+    );
+    assert_eq!(d.app.pages.history(true).as_deref(), Some(saved.as_str()));
+}
+
+fn fail_plugin_during_gain_edit(stale: bool) -> (Desktop, u64, String) {
+    let mut d = song_with_failing_effect();
     d.caught_up();
     d.space();
     d.pull(128);

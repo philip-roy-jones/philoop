@@ -25,9 +25,10 @@ pub struct HostConfig {
     pub max_table_elements: usize,
     /// Epoch ticker resolution in milliseconds.
     pub epoch_tick_ms: u64,
-    /// Maximum wall time for a single `pact_process` block before epoch-trapping.
+    /// Default wall time limit for a single `pact_process` block, including live playback.
     pub process_timeout_ms: u64,
-    /// Maximum wall time for control-plane calls (`describe`, `init`, `state`, `tool`).
+    /// Wall time limit for control calls. Unpaced renders can opt into this
+    /// budget with [`PactInstance::use_background_deadline`].
     pub control_timeout_ms: u64,
 }
 

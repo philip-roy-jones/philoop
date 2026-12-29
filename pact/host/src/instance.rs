@@ -388,6 +388,13 @@ impl PactInstance {
         self.render_mode
     }
 
+    /// A background renderer can be descheduled while the epoch clock keeps
+    /// ticking. Give it the bounded control-call budget without changing the
+    /// render mode observed by the guest.
+    pub fn use_background_deadline(&mut self) {
+        self.process_ticks = self.process_ticks.max(self.control_ticks);
+    }
+
     /// Tell the core about the track it is on: when it opens and whenever
     /// anything about the track changes, between blocks. The record is
     /// only valid during the call. A core without `pact_set_track_info` is
@@ -714,7 +721,11 @@ impl PactInstance {
             )
             .map_err(|e| self.record_trap("pact_process", e))?;
         if status < 0 {
-            let err = status_message("pact_process", status);
+            let err = format!(
+                "PACT {}: {}",
+                self.manifest.id,
+                status_message("pact_process", status)
+            );
             self.fault = Some(err.clone());
             bail!("{err}");
         }
@@ -1288,13 +1299,49 @@ fn status_message(op: &str, code: i32) -> String {
         ERR_UNSUPPORTED => "unsupported operation",
         _ => "plugin error",
     };
-    format!("OpenPlug {op} failed ({code}: {label})")
+    format!("{op} failed ({code}: {label})")
 }
 
 fn check_status(op: &str, code: i32) -> Result<()> {
     if code < 0 {
-        bail!("{}", status_message(op, code));
+        bail!("PACT {}", status_message(op, code));
     }
+    Ok(())
+}
+
+#[test]
+fn background_render_survives_a_scheduling_gap_but_still_has_a_deadline() -> Result<()> {
+    let bundle =
+        serde_json::from_slice(include_bytes!("../../../tests/fixtures/pact/acid-sub.pact"))?;
+    let config = crate::HostConfig::default();
+    let engine = crate::PactEngine::new(config)?;
+    let core = engine.compile_bundle(&bundle)?;
+    let mut plugin = core.instantiate(48_000., 128, None, None)?;
+    let process_after_gap = |plugin: &mut PactInstance, ticks: u64| -> Result<()> {
+        let clock = core.engine.clone();
+        let advance = wasmtime::Func::wrap(&mut plugin.store, move |_: u32, _: u32| {
+            for _ in 0..ticks {
+                clock.increment_epoch();
+            }
+        });
+        plugin.fn_set_transport = Some(advance.typed(&plugin.store).unwrap());
+        plugin.process(
+            &[],
+            &mut [&mut [0.; 128], &mut [0.; 128]],
+            128,
+            &[],
+            &Transport::default(),
+        )
+    };
+    let gap = config.process_ticks() + 1;
+    let live = process_after_gap(&mut plugin, gap).unwrap_err();
+    assert!(live.to_string().contains("timed out"), "{live:#}");
+    plugin.reset()?;
+    plugin.use_background_deadline();
+    process_after_gap(&mut plugin, gap)?;
+    assert_eq!(plugin.render_mode(), pact_spec::abi::RENDER_REALTIME);
+    let runaway = process_after_gap(&mut plugin, config.control_ticks() + 1).unwrap_err();
+    assert!(runaway.to_string().contains("timed out"), "{runaway:#}");
     Ok(())
 }
 

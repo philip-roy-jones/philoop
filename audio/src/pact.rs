@@ -1068,6 +1068,14 @@ impl Controls for PactEffect {
 }
 
 impl Effect for PactEffect {
+    fn prepare_manual(&mut self) {
+        self.inst.use_background_deadline();
+    }
+
+    fn fault_detail(&self) -> Option<&str> {
+        self.inst.fault()
+    }
+
     fn latency_samples(&self) -> u32 {
         if self.bypassed {
             0
@@ -1381,6 +1389,14 @@ impl Controls for PactInstrument {
 }
 
 impl Effect for PactInstrument {
+    fn prepare_manual(&mut self) {
+        self.inst.use_background_deadline();
+    }
+
+    fn fault_detail(&self) -> Option<&str> {
+        self.inst.fault()
+    }
+
     fn latency_samples(&self) -> u32 {
         self.inst.manifest().latency_samples
     }
