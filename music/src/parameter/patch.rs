@@ -1,5 +1,6 @@
 use super::{Parameter, Target};
 use crate::score::Score;
+use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -111,14 +112,12 @@ pub(super) fn bind(
     mut target: Target,
 ) -> Parameter {
     if spec["graph"]["nodes"][&target.name].get("range").is_none() {
-        include_values(
-            &mut target,
-            lanes[key]["points"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|p| p[1].as_f64()),
-        );
+        if let Some(lane) = lanes
+            .get(key)
+            .and_then(|v| crate::automation::Lane::deserialize(v).ok())
+        {
+            include_values(&mut target, lane.all_points().map(|p| p.1));
+        }
     }
     Parameter::native(key, Some(source), target, None)
 }
@@ -162,6 +161,11 @@ mod tests {
         assert!(control(&score).spec.max > 10.);
         score["instruments"]["keys"]["graph"]["nodes"]["Space"]["value"] = json!(2);
         assert!(control(&score).spec.max >= 8.);
+        score["playlist"]["automation"]["keys"]["instrument/Space"] = json!({"clips":[
+            {"id":"1","tick":100,"length":50,"mute":true,
+                "source":{"points":[[0,0.0],[100,12.0]]}}
+        ]});
+        assert!(control(&score).spec.max >= 12.);
     }
 
     #[test]

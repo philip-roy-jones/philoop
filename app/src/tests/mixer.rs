@@ -213,6 +213,8 @@ fn group(d: &mut Desktop, first: &str, second: &str) {
 fn nested_strips_fold_selection_and_inspector_follow_and_undo_after_reopen() {
     let mut d = open();
     let dry = hear(&mut d);
+    let playlist = data(&d).view.playlist_order.clone();
+    let kick = at(&d, "track-kick");
     group(&mut d, "kick", "hat");
     group(&mut d, "bus-1", "snare");
     let all = [
@@ -243,8 +245,9 @@ fn nested_strips_fold_selection_and_inspector_follow_and_undo_after_reopen() {
     clicks(&mut d, "mixer-fold-bus-2");
     let folded = ["bus-2", "keys", "pad", "bass", "pluck"];
     strip_order(&mut d, &folded);
-    assert!(d.app.pages.probes.contains_key("track-keys"));
-    assert!(!d.app.pages.probes.contains_key("track-kick"));
+    assert_eq!(data(&d).view.playlist_order, playlist);
+    assert_eq!(at(&d, "track-kick"), kick);
+    assert!(!d.app.pages.probes.contains_key("track-bus-2"));
     assert_eq!(d.app.editor.track, "bus-2");
     assert!(shows(&mut d, "Bus 1, Snare"));
     assert!(shows(&mut d, "+2"));
@@ -275,7 +278,11 @@ fn nested_strips_fold_selection_and_inspector_follow_and_undo_after_reopen() {
     strip_order(&mut d, &inner_folded);
     undo(&mut d);
     strip_order(&mut d, &all);
-    clicks(&mut d, "track-fold-bus-2");
+    clicks(&mut d, "mixer-fold-bus-2");
+    strip_order(&mut d, &folded);
+    assert!(!d.app.pages.probes.contains_key("track-fold-bus-2"));
+    click(&mut d, "track-kick");
+    assert_eq!(d.app.editor.track, "kick");
     strip_order(&mut d, &folded);
     clicks(&mut d, "mixer-fold-bus-2");
     strip_order(&mut d, &all);
@@ -287,6 +294,7 @@ fn nested_strips_fold_selection_and_inspector_follow_and_undo_after_reopen() {
 fn nested_outputs_from_strip_header_drop_and_menu_move_with_the_audio() {
     let mut d = open();
     let before = score(&d).clone();
+    let playlist = data(&d).view.playlist_order.clone();
     let dry = hear(&mut d);
     right_click(&mut d, "mixer-kick");
     choose(&mut d, "mixer-item-add", "mixer-add-bus");
@@ -320,6 +328,7 @@ fn nested_outputs_from_strip_header_drop_and_menu_move_with_the_audio() {
         ],
     );
     assert!(at(&d, "mixer-keys").y > at(&d, "mixer-bus-1").y);
+    assert_eq!(data(&d).view.playlist_order, playlist);
     let no_keys = hear(&mut d);
     assert_ne!(no_keys, no_kick);
     right_click(&mut d, "mixer-kick");
@@ -1317,6 +1326,40 @@ pub(super) fn envelopes(d: &mut Desktop, expected: &[&str]) {
 }
 
 #[test]
+fn bus_and_master_faders_open_timeline_lanes_without_adding_clip_rows() {
+    let mut d = open();
+    let rows = data(&d).view.playlist_order.clone();
+    group(&mut d, "kick", "snare");
+    clicks(&mut d, "mixer-fold-bus-1");
+    let before = token(&d);
+    for target in ["backing", "bus-1"] {
+        right_click(&mut d, &format!("mixer-fader-{target}"));
+        click(&mut d, "automate");
+    }
+    envelopes(&mut d, &["bus-1-gain", "backing-gain"]);
+    let bus = at(&d, "automation-grid-bus-1-gain");
+    assert!(!d.app.pages.probes.contains_key("automation-section"));
+    assert!(bus.y < at(&d, "automation-grid-backing-gain").y);
+    assert_eq!(data(&d).view.playlist_order, rows);
+    assert_eq!(token(&d), before);
+    d.motion(bus);
+    d.button(bus, true);
+    d.button(bus, false);
+    settle(&mut d, &before);
+    assert_eq!(
+        data(&d).playlist.automation["bus-1"]["gain"].points.len(),
+        1
+    );
+    assert!(!data(&d).playlist.automation.contains_key("backing"));
+    d.key(Key::A, Modifiers::NONE);
+    envelopes(&mut d, &[]);
+    right_click(&mut d, "mixer-fader-bus-1");
+    click(&mut d, "edit-automation");
+    envelopes(&mut d, &["bus-1-gain", "backing-gain"]);
+    assert_eq!(at(&d, "automation-grid"), bus);
+}
+
+#[test]
 fn automation_menu_shows_several_controls_on_one_track_and_on_master_without_writing() {
     let (mut d, _) = signal(false);
     d.app.editor.bottom.height = Some(320.);
@@ -1388,8 +1431,7 @@ fn recording_a_patch_knob_previews_the_drag_and_retains_the_original_setting() {
     let (mut d, _) = signal(false);
     rack(&mut d);
     let original = d.reference();
-    click(&mut d, "automation");
-    click(&mut d, "automation-write");
+    pages::menu(&mut d, "OPTIONS", "record-automation");
     click(&mut d, "mixer-slot-2");
     pause(&mut d);
     let before = token(&d);
@@ -1425,7 +1467,7 @@ fn track_menu_reveals_mute_and_recording_the_light_writes_a_step() {
     click(&mut d, "automate-probe-mute");
     only_envelope(&mut d, "probe-mute");
     assert_eq!(before, token(&d));
-    click(&mut d, "automation-write");
+    pages::menu(&mut d, "OPTIONS", "record-automation");
     let _epoch = play_probe(&mut d);
     d.pull(1200);
     d.wait(|s| s.position >= 1200);
@@ -1441,7 +1483,6 @@ fn track_menu_reveals_mute_and_recording_the_light_writes_a_step() {
 #[test]
 fn ordinary_mixer_adjustments_leave_automation_lanes_alone() {
     let (mut d, _) = signal(false);
-    click(&mut d, "automation");
     let old = token(&d);
     drag(&mut d, "mixer-pan-probe", vec2(0., -30.));
     settle(&mut d, &old);
@@ -1478,12 +1519,68 @@ fn edit_automation_reopens_live_and_bypassed_mixer_curves_without_changing_them(
 }
 
 #[test]
+fn linked_controls_record_and_reopen_one_curve_without_creating_target_lanes() {
+    let (mut d, _) = signal(false);
+    d.app.editor.bottom.height = Some(320.);
+    let before = token(&d);
+    assert!(d.app.edit(json!({"op":"add_automation"})));
+    settle(&mut d, &before);
+    let original = score(&d)["tracks"]["probe"].clone();
+    for (control, key) in [("mixer-pan-probe", "pan"), ("mixer-fader-probe", "gain")] {
+        right_click(&mut d, control);
+        d.motion(at(&d, &format!("link-automation-probe-{key}")));
+        pause(&mut d);
+        clicks(&mut d, &format!("link-automation-probe-{key}-1"));
+        assert_eq!(data(&d).playlist.linked_curve("probe", key), Some("1"));
+        assert_eq!(d.app.automation_value("probe", key), None);
+        right_click(&mut d, control);
+        click(&mut d, "edit-automation");
+        only_envelope(&mut d, "curve-1");
+        assert_eq!(at(&d, "automation-grid"), at(&d, "automation-grid-curve-1"));
+    }
+    pages::menu(&mut d, "OPTIONS", "record-automation");
+    let old = token(&d);
+    let epoch = play_probe(&mut d);
+    let start = at(&d, "mixer-fader-probe");
+    d.motion(start);
+    d.button(start, true);
+    d.motion(start + vec2(0., 16.));
+    d.pull(1200);
+    d.wait(|s| s.position >= 1200);
+    d.motion(start + vec2(0., 34.));
+    d.button(start + vec2(0., 34.), false);
+    settle(&mut d, &old);
+    lab_clock(&d, &epoch, 1200);
+    let curve = data(&d).playlist.curves["1"].lane.clone();
+    assert!(curve.points.len() >= 2);
+    assert!(data(&d).playlist.automation.is_empty());
+    assert_eq!(score(&d)["tracks"]["probe"], original);
+    for key in ["pan", "gain"] {
+        let target = philoop_music::parameter::resolve(score(&d), "probe", key)
+            .unwrap()
+            .unwrap();
+        let lane = data(&d).lane("probe", key).unwrap();
+        for &(tick, value) in &curve.points {
+            assert!((lane.value(tick).unwrap() - target.spec.denormalize(value)).abs() < 1e-9);
+        }
+    }
+    d.space();
+    d.wait(|s| !s.playing());
+    right_click(&mut d, "mixer-pan-probe");
+    clicks(&mut d, "unlink-automation-probe-pan");
+    assert!(data(&d).lane("probe", "pan").is_none());
+    assert!(data(&d).lane("probe", "gain").is_some());
+    assert_eq!(data(&d).playlist.curves["1"].lane, curve);
+    undo(&mut d);
+    assert!(data(&d).lane("probe", "pan").is_some());
+}
+
+#[test]
 fn automation_write_records_one_fader_gesture_and_escape_discards_it() {
     let (mut d, x) = signal(false);
     d.app.editor.bottom.height = Some(320.);
     d.frame(vec![]);
-    click(&mut d, "automation");
-    click(&mut d, "automation-write");
+    pages::menu(&mut d, "OPTIONS", "record-automation");
     assert!(d.app.automation_armed());
     let epoch = play_probe(&mut d);
     let old = token(&d);

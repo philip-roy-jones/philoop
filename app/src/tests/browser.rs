@@ -626,16 +626,22 @@ fn pact_and_sampler_drops_replace_only_the_instrument_and_respect_track_kind() {
     undo(&mut d);
     assert_eq!(original, d.reference());
 
-    for kind in ["bus", "audio"] {
-        d.app.edit(json!({"op":"add_track","kind":kind}));
-        saved(&mut d);
-        let t = super::pages::token(&d);
-        let lane = d.app.playlist_spot(8, 1200.);
-        load(&mut d, "Sampler", lane);
-        assert_eq!(d.app.status, "Instruments go on instrument tracks");
-        assert_eq!(super::pages::token(&d), t);
-        undo(&mut d);
-    }
+    d.app.edit(json!({"op":"add_track","kind":"bus"}));
+    saved(&mut d);
+    assert_eq!(data(&d).view.playlist_order.len(), 7);
+    let lane = d.app.playlist_spot(8, 1200.);
+    load(&mut d, "Sampler", lane);
+    let added = &data(&d).view.tracks[8];
+    assert!(added.instrument.as_ref().unwrap().sampler);
+    assert_eq!(data(&d).view.playlist_order[7], added.id);
+    undo(&mut d);
+    d.app.edit(json!({"op":"add_track","kind":"audio"}));
+    saved(&mut d);
+    let t = super::pages::token(&d);
+    let lane = d.app.playlist_spot(8, 1200.);
+    load(&mut d, "Sampler", lane);
+    assert_eq!(d.app.status, "Instruments go on instrument tracks");
+    assert_eq!(super::pages::token(&d), t);
 }
 
 fn interrupt_start(

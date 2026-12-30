@@ -63,37 +63,64 @@ pub(super) fn check_pact(p: &Value, root: &Path, files: &Value) -> Result<()> {
 
 pub(super) fn check_lanes(score: &Value, root: &Path, files: &Value) -> Result<()> {
     use philoop_engine::pact;
+    use serde::Deserialize;
     let mut manifests = std::collections::BTreeMap::new();
+    let mut resolve = |track: &str, name: &str| -> Result<Option<crate::parameter::Parameter>> {
+        let Some((kind, id, key)) = crate::automation::device_target(track, name) else {
+            return Ok(None);
+        };
+        let spec = &score[kind][id];
+        if spec["op"] != "pact" {
+            return Ok(None);
+        }
+        let file = string(&spec["files"], "bundle")?;
+        if !manifests.contains_key(file) {
+            let bundle = pact::pinned_metadata(&root.join(file), string(files, file)?)?;
+            let manifest = crate::parameter::pact::with_defaults(
+                bundle.manifest,
+                bundle.default_state.as_ref(),
+            );
+            manifests.insert(file, manifest);
+        }
+        crate::parameter::pact::resolve(&manifests[file], spec, key)
+            .map(Some)
+            .with_context(|| format!("Automation for {track} {name}"))
+    };
+    if score["playlist"].get("curves").is_some() {
+        for curve in crate::playlist::Playlist::read(score)?.curves.values() {
+            for (key, link) in &curve.targets {
+                let Some(saved) = &link.pact else { continue };
+                let (owner, parameter) = key.split_once('/').context("Expected owner/parameter")?;
+                let live = resolve(owner, parameter)?
+                    .context("Expected a PACT control")?
+                    .spec;
+                ensure!(
+                    saved.kind == live.kind
+                        && saved.min == live.min
+                        && saved.max == live.max
+                        && saved.curve == live.curve
+                        && saved.skew == live.skew,
+                    "Automation link {key} must match the current PACT parameter range"
+                );
+            }
+        }
+    }
     for (track, lanes) in score["playlist"]["automation"]
         .as_object()
         .into_iter()
         .flatten()
     {
         for (name, lane) in object(lanes)? {
-            let Some((kind, id, key)) = crate::automation::device_target(track, name) else {
+            let Some(parameter) = resolve(track, name)? else {
                 continue;
             };
-            let spec = &score[kind][id];
-            if spec["op"] != "pact" {
-                continue;
-            }
-            let file = string(&spec["files"], "bundle")?;
-            if !manifests.contains_key(file) {
-                let bundle = pact::pinned_metadata(&root.join(file), string(files, file)?)?;
-                let manifest = crate::parameter::pact::with_defaults(
-                    bundle.manifest,
-                    bundle.default_state.as_ref(),
-                );
-                manifests.insert(file, manifest);
-            }
-            let parameter = crate::parameter::pact::resolve(&manifests[file], spec, key)
-                .with_context(|| format!("Automation for {track} {name}"))?;
+            let lane = crate::automation::Lane::deserialize(lane)?;
             ensure!(
-                lane["mode"] == "step" || parameter.mode() == crate::automation::Mode::Linear,
+                lane.mode == crate::automation::Mode::Step
+                    || parameter.mode() == crate::automation::Mode::Linear,
                 "Discrete PACT parameter {name} requires step automation"
             );
-            for point in lane["points"].as_array().context("Missing points")? {
-                let v = point[1].as_f64().context("Expected parameter value")?;
+            for &(_, v) in lane.all_points() {
                 ensure!(
                     parameter.validate_value(v),
                     "Invalid value {v} for {name} ({} to {})",

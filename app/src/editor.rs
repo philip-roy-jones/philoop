@@ -296,6 +296,7 @@ impl Studio {
 
     pub(crate) fn context_rename(&mut self, d: &Pages) {
         match self.active_pane() {
+            Some(Pane::Playlist) if !d.view.playlist_order.contains(&self.editor.track) => {}
             Some(Pane::Playlist | Pane::Mixer) => {
                 if let Some(t) = d.view.tracks.iter().find(|t| t.id == self.editor.track) {
                     self.open_rename_color(
@@ -680,7 +681,12 @@ impl Studio {
                 .tracks
                 .first()
                 .cloned()
-                .or_else(|| view.tracks.first().map(|t| t.id.clone()))
+                .or_else(|| {
+                    view.playlist_order
+                        .iter()
+                        .find(|id| !id.contains('/'))
+                        .cloned()
+                })
                 .unwrap_or_else(|| "backing".into());
         }
         if !self.editor.tracks.contains(&self.editor.track) {
@@ -758,8 +764,8 @@ impl Studio {
         let track = s
             .pages
             .as_ref()
-            .and_then(|d| d.view.tracks.first())
-            .map_or("backing", |t| t.id.as_str());
+            .and_then(|d| d.view.playlist_order.iter().find(|id| !id.contains('/')))
+            .map_or("backing", String::as_str);
         self.select_track(track);
         self.editor.focus = Focus::None;
         self.editor.clip = None;
@@ -864,6 +870,7 @@ impl Studio {
     fn panes(&mut self, ui: &mut Ui, s: &Song, d: &Pages, space: Rect) {
         use windows::BAR;
         const DIVIDER: f32 = 6.;
+        self.mixer_song(s, d);
         let available = (space.height() - DIVIDER).max(0.);
         let min = 145_f32.min(available / 2.);
         let bottom = self.editor.bottom;

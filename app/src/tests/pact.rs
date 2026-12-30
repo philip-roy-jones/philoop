@@ -460,11 +460,13 @@ fn automation_uses_the_pact_parameter_curve_and_allows_float_ramps() {
         .open_automation("acid".into(), "instrument/filter/cutoff".into());
     d.frame(vec![]);
     let t = token(&d);
-    click(&mut d, "automation-grid-acid-instrument/filter/cutoff");
+    let center = (at(&d, "automation-plot-top").y + at(&d, "automation-plot-bottom").y) * 0.5;
+    let x = at(&d, "automation-grid-acid-instrument/filter/cutoff").x;
+    d.click(pos2(x, center));
     settle(&mut d, &t);
     let lane = &score(&d)["playlist"]["automation"]["acid"]["instrument/filter/cutoff"];
     assert_eq!(lane["mode"], "linear");
-    let value = lane["points"][0][1].as_f64().unwrap();
+    let value = lane["clips"][0]["source"]["points"][0][1].as_f64().unwrap();
     assert!((value - (40_f64 * 18000.).sqrt()).abs() < 0.01);
     let t = token(&d);
     click(&mut d, "automation-more-acid-instrument/filter/cutoff");
@@ -527,7 +529,6 @@ fn automation_search_finds_controls_even_without_a_web_editor() {
         .app
         .edit(json!({"op":"add_track","kind":"instrument","id":"acid","pact_file":file})));
     settle(&mut d, &old);
-    click(&mut d, "automation");
     let window = Win::Instrument("acid".into());
     d.app.open_window(window.clone());
     for _ in 0..5 {
@@ -597,6 +598,31 @@ fn open_synth_editor(d: &mut Desktop) -> (impl Fn(&str), impl Fn() -> Value) {
 }
 
 #[test]
+fn web_editor_restores_linked_automation_after_a_manual_change() {
+    let mut d = super::untitled::launch();
+    let file = web_synth(&d);
+    for command in [
+        json!({"op":"add_track","kind":"instrument","id":"acid","pact_file":file}),
+        json!({"op":"add_automation","id":"1"}),
+        json!({"op":"automation_curve","id":"1","lane":{"points":[[0,0.5]]}}),
+        json!({"op":"link_automation","id":"1","track":"acid","parameter":"instrument/filter/cutoff"}),
+    ] {
+        let old = token(&d);
+        assert!(d.app.edit(command));
+        settle(&mut d, &old);
+    }
+    let before = token(&d);
+    let (send, receive) = open_synth_editor(&mut d);
+    let _ = receive();
+    send(r#"{"type":"set","key":"filter/cutoff","value":1200.0}"#);
+    d.frame(vec![]);
+    pages::saved(&mut d);
+    assert_eq!(token(&d), before);
+    let cutoff = receive()["params"]["filter/cutoff"].as_f64().unwrap();
+    assert!((cutoff - (40_f64 * 18000.).sqrt()).abs() < 0.01);
+}
+
+#[test]
 fn automation_records_a_plugin_drag_as_one_undoable_edit_and_escape_cancels() {
     let mut d = super::untitled::launch();
     let file = web_synth(&d);
@@ -611,8 +637,7 @@ fn automation_records_a_plugin_drag_as_one_undoable_edit_and_escape_cancels() {
     }
     let original = score(&d)["instruments"]["acid"]["params"].clone();
     let before = token(&d);
-    click(&mut d, "automation");
-    click(&mut d, "automation-write");
+    pages::menu(&mut d, "OPTIONS", "record-automation");
     assert!(d.app.automation_armed());
     let (send, _receive) = open_synth_editor(&mut d);
     send(r#"{"type":"automate","key":"unknown"}"#);
@@ -662,7 +687,7 @@ fn automation_records_a_plugin_drag_as_one_undoable_edit_and_escape_cancels() {
     let t = token(&d);
     send(r#"{"type":"automate","key":"tone/drive"}"#);
     d.frame(vec![]);
-    click(&mut d, "automation-write");
+    pages::menu(&mut d, "OPTIONS", "record-automation");
     assert!(!d.app.automation_armed());
     send(r#"{"type":"begin","key":"tone/drive"}"#);
     send(r#"{"type":"set","key":"tone/drive","value":4.0}"#);
@@ -690,8 +715,7 @@ fn automation_records_both_axes_of_a_pad_as_one_edit() {
     settle(&mut d, &old);
     let original = score(&d)["instruments"]["acid"]["params"].clone();
     let before = token(&d);
-    click(&mut d, "automation");
-    click(&mut d, "automation-write");
+    pages::menu(&mut d, "OPTIONS", "record-automation");
     let (send, _receive) = open_synth_editor(&mut d);
     send(r#"{"type":"automate","key":"filter/cutoff"}"#);
     d.frame(vec![]);

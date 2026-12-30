@@ -63,6 +63,17 @@ impl Target {
 }
 
 impl Parameter {
+    /// A free automation curve is edited as a percentage of each linked control's range.
+    pub fn automation_curve() -> Self {
+        Self::scaled(
+            "curve",
+            None,
+            "Automation",
+            Scale::new(0., 1., 0.5, Unit::Percent),
+            0.5,
+        )
+    }
+
     pub fn plugin(p: &ParamSpec, value: f64, device: &str) -> Self {
         let name = if p.group.is_empty() || p.group == p.name {
             p.name.clone()

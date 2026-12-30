@@ -200,12 +200,8 @@ mod tests {
             }
         });
         let clock = philoop_music::Clock::new(48000, u64::MAX, &score).unwrap();
-        Pages {
-            playlist: philoop_music::playlist::Playlist::read(&score).unwrap(),
-            view: philoop::PlaylistView::new(&clock, &score).unwrap(),
-            clock,
-            score,
-        }
+        let view = philoop::PlaylistView::new(&clock, &score).unwrap();
+        Pages::new(score, clock, view).unwrap()
     }
 
     fn request(focus: &Focus, d: &Pages, range: Option<[u64; 2]>) -> Value {

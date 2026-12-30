@@ -1,4 +1,5 @@
 use super::*;
+use music::automation::ClipEdit;
 use music::playlist::{
     self, EqChange, Instrument, Kind, NewTrack, Note, Playlist, Sampler, Track, TrackChange,
 };
@@ -25,7 +26,7 @@ pub struct ArrangementEdit {
     pub edits: Vec<Value>,
     pub playable: bool,
     /// The ID of what the action made: a track, bus, clip, its notes or an
-    /// effect.
+    /// effect or an automation curve.
     pub id: Option<String>,
 }
 
@@ -85,6 +86,31 @@ fn sampler_peak(root: &Path, score: &Value, sampler: &Sampler) -> Result<f64> {
     wav_peak(&path)
 }
 
+fn link_automation(root: &Path, view: &Value, cmd: &Value) -> Result<ArrangementEdit> {
+    let score = &view["score"];
+    let track = playlist::master_key(track_arg(cmd, "track")?);
+    let parameter = field(cmd, "parameter")?;
+    let control = if opt::<bool>(cmd, "remove")?.unwrap_or(false) {
+        None
+    } else if let Some(control) = music::parameter::resolve(score, track, parameter)? {
+        Some(control)
+    } else {
+        let (kind, id, key) = music::automation::device_target(track, parameter)
+            .context("Choose a plug-in parameter")?;
+        let spec = &score[kind][id];
+        let manifest = pact::pinned_manifest(root, view, spec)?;
+        Some(music::parameter::pact::resolve(&manifest, spec, key)?.bind(parameter.into()))
+    };
+    let edits = Playlist::read(score)?.link_curve_edits(
+        score,
+        field(cmd, "id")?,
+        track,
+        parameter,
+        control.as_ref(),
+    )?;
+    Ok(ArrangementEdit::edit(edits, false))
+}
+
 pub(crate) fn track_arg<'a>(cmd: &'a Value, key: &str) -> Result<&'a str> {
     match cmd.get(key) {
         None | Some(Value::Null) => bail!("Missing {key}"),
@@ -93,6 +119,14 @@ pub(crate) fn track_arg<'a>(cmd: &'a Value, key: &str) -> Result<&'a str> {
             .filter(|s| !s.is_empty())
             .with_context(|| format!("Name the {key} by its track ID, like \"kick\"")),
     }
+}
+
+fn playlist_row_arg(cmd: &Value) -> Result<String> {
+    let row = track_arg(cmd, "track")?;
+    Ok(match row.strip_prefix("master/") {
+        Some(parameter) => format!("backing/{parameter}"),
+        None => row.to_owned(),
+    })
 }
 
 /// A fixed FX slot, 1 to 25 in a request and 0-based in the score.
@@ -349,15 +383,21 @@ impl ArrangementEdit {
                 list()?.clone_track_edits(score, track_arg(cmd, "track")?, id, name)?,
                 sound,
             )),
-            "move_track" => {
+            op @ ("move_track" | "move_playlist_track") => {
                 let to = cmd["to"]
                     .as_u64()
                     .context("Choose the 0-based row to move it to")?;
                 let to = usize::try_from(to).unwrap_or(usize::MAX);
-                Ok(Self::edit(
-                    playlist::move_track_edits(score, track_arg(cmd, "track")?, to)?,
-                    sound,
-                ))
+                if op == "move_playlist_track" {
+                    let edits =
+                        list()?.move_playlist_track_edits(score, &playlist_row_arg(cmd)?, to)?;
+                    Ok(Self::edit(edits, false))
+                } else {
+                    Ok(Self::edit(
+                        playlist::move_track_edits(score, track_arg(cmd, "track")?, to)?,
+                        sound,
+                    ))
+                }
             }
             "group_tracks" => {
                 let tracks: Vec<String> =
@@ -379,7 +419,47 @@ impl ArrangementEdit {
                 )?;
                 Ok(Self::edit(edits, sound))
             }
-            "automation" => {
+            "add_automation" => {
+                let list = list()?;
+                let id = id
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| list.next_curve_id());
+                let edits = list.add_curve_edits(score, &id)?;
+                Ok(Self::made((id, edits), false))
+            }
+            "automation_clip" => {
+                let list = list()?;
+                let row = playlist_row_arg(cmd)?;
+                let (owner, key) = row
+                    .split_once('/')
+                    .context("Choose an automation row such as /1 or master/gain")?;
+                let lane = if owner.is_empty() {
+                    list.curves.get(key).map(|curve| &curve.lane)
+                } else {
+                    list.automation.get(owner).and_then(|lanes| lanes.get(key))
+                }
+                .with_context(|| format!("Unknown automation row {row}"))?;
+                let edit: ClipEdit = opt(cmd, "edit")?.context("Supply an automation clip edit")?;
+                let made = match &edit {
+                    ClipEdit::Add { id, .. } => Some(id.clone()),
+                    ClipEdit::Duplicate { new_id, .. } | ClipEdit::Slice { new_id, .. } => {
+                        Some(new_id.clone())
+                    }
+                    _ => None,
+                };
+                let next = lane.edit_clip(bar()?, edit)?;
+                let edits = if owner.is_empty() {
+                    list.curve_edits(score, key, Some(&next))?
+                } else {
+                    list.automation_edits(score, owner, key, Some(&next))?
+                };
+                Ok(Self {
+                    edits,
+                    playable: false,
+                    id: made,
+                })
+            }
+            op @ ("automation" | "automation_curve") => {
                 let remove = opt::<bool>(cmd, "remove")?.unwrap_or(false);
                 ensure!(
                     remove != cmd.get("lane").is_some(),
@@ -390,15 +470,18 @@ impl ArrangementEdit {
                 } else {
                     Some(serde_json::from_value(cmd["lane"].clone()).context("Invalid lane")?)
                 };
-                Ok(Self::edit(
-                    list()?.automation_edits(
+                let list = list()?;
+                let edits = if op == "automation_curve" {
+                    list.curve_edits(score, field(cmd, "id")?, lane.as_ref())?
+                } else {
+                    list.automation_edits(
                         score,
                         track_arg(cmd, "track")?,
                         field(cmd, "parameter")?,
                         lane.as_ref(),
-                    )?,
-                    false,
-                ))
+                    )?
+                };
+                Ok(Self::edit(edits, false))
             }
             "track_eq" => {
                 let change = EqChange {
@@ -617,9 +700,13 @@ pub const PLANNED: &[&str] = &[
     "delete_track",
     "clone_track",
     "move_track",
+    "move_playlist_track",
     "group_tracks",
     "send",
     "automation",
+    "add_automation",
+    "automation_curve",
+    "automation_clip",
     "track_eq",
     "add_clip",
     "notes",
@@ -646,6 +733,7 @@ pub const PLANNED: &[&str] = &[
 /// `PLANNED` they are every Playlist edit. A new track is among them, since
 /// its sample or PACT bundle comes into the song's folder.
 pub const FILED: &[&str] = &[
+    "link_automation",
     "add_track",
     "instrument",
     "load_sample",
@@ -697,10 +785,14 @@ pub(crate) fn fields(op: &str) -> Option<&'static [&'static str]> {
         "solo" => &["tracks"],
         "delete_track" => &["track"],
         "clone_track" => &["track", "id", "name"],
-        "move_track" => &["track", "to"],
+        "move_track" | "move_playlist_track" => &["track", "to"],
         "group_tracks" => &["tracks", "name", "id"],
         "send" => &["track", "to", "gain", "pre", "remove"],
         "automation" => &["track", "parameter", "lane", "remove"],
+        "add_automation" => &["id"],
+        "automation_curve" => &["id", "lane", "remove"],
+        "automation_clip" => &["track", "edit"],
+        "link_automation" => &["id", "track", "parameter", "remove"],
         "track_eq" => &["track", "band", "db", "hz", "width", "eq", "reset"],
         "instrument" => &[
             "track",
@@ -1343,15 +1435,19 @@ impl Desk {
         ensure!(score.get("playlist").is_some(), "Expected a Playlist");
         let list = || Playlist::read(score);
         let root = path.parent().context("Missing song folder")?;
-        if PLANNED.contains(&op) {
-            let clock = music::Clock::new(rate.try_into()?, u64::MAX, score)?;
-            let mut plan = ArrangementEdit::plan(score, &clock, cmd)?;
+        if PLANNED.contains(&op) || op == "link_automation" {
+            let mut plan = if op == "link_automation" {
+                link_automation(root, view, cmd)?
+            } else {
+                let clock = music::Clock::new(rate.try_into()?, u64::MAX, score)?;
+                ArrangementEdit::plan(score, &clock, cmd)?
+            };
             if plan.edits.is_empty() {
                 return unchanged();
             }
-            if op == "automation"
+            if matches!(op, "automation" | "link_automation")
                 && cmd["parameter"] == "sampler/normalize"
-                && cmd.get("lane").is_some()
+                && cmd["remove"] != true
             {
                 let track = track_arg(cmd, "track")?;
                 let list = list()?;
@@ -1448,6 +1544,7 @@ impl Desk {
                 let sample_rate = (import.rate as u64 != rate).then_some(import.rate);
                 edits.extend(list.sample_edits(track, &take, import.frames, sample_rate)?);
                 if list.samplers[track].normalize
+                    || list.linked_curve(track, "sampler/normalize").is_some()
                     || list
                         .automation
                         .get(track)
@@ -1623,6 +1720,26 @@ pub(crate) fn audio_clip(
     edits.extend(added);
     edits.extend(list.audio_clip_edits(&next, &id, &track, &take, json!(span))?);
     Ok((id, track, edits))
+}
+
+#[test]
+fn imported_audio_appends_to_the_arrangement_or_reuses_an_existing_row() -> Result<()> {
+    let score = json!({
+        "tracks":{
+            "lead":{"kind":"instrument","name":"Lead","position":0},
+            "vox":{"kind":"audio","name":"Vox","position":1}
+        },
+        "takes":{},
+        "clips":{},
+        "playlist":{"samplers":{"lead":{}},"order":["vox","lead"]}
+    });
+    let (_, id, edits) = audio_clip(&score, None, "Intro", "Intro.wav", [0, 200])?;
+    let added = music::project_edits(&score, &edits)?;
+    assert_eq!(added["playlist"]["order"], json!(["vox", "lead", id]));
+    let (_, _, edits) = audio_clip(&added, Some("vox"), "Outro", "Outro.wav", [200, 400])?;
+    let reused = music::project_edits(&added, &edits)?;
+    assert_eq!(reused["playlist"]["order"], added["playlist"]["order"]);
+    Ok(())
 }
 
 #[test]

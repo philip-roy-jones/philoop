@@ -10,6 +10,9 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub use crate::mixer::*;
+mod curves;
+pub use curves::{Curve, CurveLink};
+mod rows;
 
 pub const PPQ: u64 = 960;
 pub const STEP: u64 = PPQ / 4;
@@ -103,6 +106,17 @@ where
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Playlist {
+    /// Source IDs and automation row IDs (`owner/parameter`) from top to
+    /// bottom. Omitted curves get their default positions in playlist_order.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_some"
+    )]
+    pub order: Option<Vec<String>>,
+    #[serde(rename = "grouped", skip_serializing)]
+    _legacy_grouped: serde::de::IgnoredAny,
+    #[serde(rename = "collapsed", skip_serializing)]
+    _legacy_collapsed: serde::de::IgnoredAny,
     /// Pinned controls of an instrument track's instrument, by the track.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub panels: BTreeMap<String, Panel>,
@@ -119,6 +133,9 @@ pub struct Playlist {
     /// `gain`, `pan`, `send:<bus>`, `instrument/<key>` or `effect/<id>/<key>`.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub automation: BTreeMap<String, BTreeMap<String, Lane>>,
+    /// Independent automation rows, each with zero or more target links.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub curves: BTreeMap<String, Curve>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub bypassed: BTreeMap<String, (String, usize)>,
     /// Project panning law (Circular default in FL Studio 2026).
@@ -139,7 +156,7 @@ pub struct Panel {
     pub pins: BTreeSet<String>,
 }
 
-/// What a Playlist track holds.
+/// What a Mixer strip receives.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
@@ -161,8 +178,8 @@ impl Kind {
     }
 }
 
-/// A Playlist track's row in score `tracks`: its lane, its mixer strip and,
-/// on an instrument track, the cut groups and swing mix of its instrument.
+/// A song's row in score `tracks`: its Mixer strip and, on an instrument
+/// track, the cut groups and swing mix of its instrument.
 /// Absent fields hold their defaults.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -170,7 +187,7 @@ pub struct Track {
     pub kind: Kind,
     pub name: String,
     /// Its place among the tracks with the same output, its siblings, from
-    /// 0. The Playlist and Mixer show the tree the outputs make: see
+    /// 0. The Mixer shows the tree the outputs make: see
     /// [`track_tree`]. Ops keep each bus's members, and the tracks on
     /// Master, at `0..n-1`.
     pub position: u64,
@@ -214,7 +231,7 @@ pub struct Track {
     pub eq: Option<[EqBand; 3]>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub separator: bool,
-    /// Buses: the Playlist and Mixer hide its members. It only shows.
+    /// A folded bus hides its members in the Mixer only.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub folded: bool,
     /// Instrument tracks: the cut group this track's notes trigger (`1..=255`).
@@ -553,7 +570,7 @@ pub struct TrackChange {
     pub delay_samples: Option<u32>,
     pub fx_enabled: Option<bool>,
     pub separator: Option<bool>,
-    /// A bus's fold: the Playlist and Mixer hide its members.
+    /// A bus's fold hides its members in the Mixer only.
     pub folded: Option<bool>,
     #[serde(deserialize_with = "deserialize_some")]
     pub cut_self: Option<Option<u8>>,
@@ -787,7 +804,7 @@ pub fn track_rows(score: &Value) -> Result<BTreeMap<String, Track>> {
     Ok(rows)
 }
 
-/// A track's row in the Playlist and Mixer.
+/// A strip in the expanded Mixer tree.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TreeRow {
     pub id: String,
@@ -800,7 +817,28 @@ pub struct TreeRow {
     pub members: usize,
 }
 
-/// The tracks top to bottom, the tree their outputs make: the tracks on
+type Groups = BTreeMap<Option<String>, Vec<String>>;
+
+/// Walk the Mixer from Master. Each strip has one parent, so a cycle
+/// cannot be reached here.
+fn expanded(groups: &Groups) -> impl Iterator<Item = (&String, usize)> {
+    let mut stack: Vec<_> = groups
+        .get(&None)
+        .into_iter()
+        .flatten()
+        .rev()
+        .map(|id| (id, 0))
+        .collect();
+    std::iter::from_fn(move || {
+        let (id, depth) = stack.pop()?;
+        if let Some(members) = groups.get(&Some(id.clone())) {
+            stack.extend(members.iter().rev().map(|m| (m, depth + 1)));
+        }
+        Some((id, depth))
+    })
+}
+
+/// The Mixer strips in the tree their outputs make: the tracks on
 /// Master by position, each bus followed by its members, and theirs, by
 /// position (ties by ID). Sends make no members. A track whose output isn't
 /// a bus shows on the top level, and a loop's tracks, which a song refuses,
@@ -812,12 +850,12 @@ pub fn track_tree(score: &Value) -> Result<Vec<TreeRow>> {
             .clone()
             .filter(|bus| rows.get(bus).is_some_and(|b| b.kind == Kind::Bus))
     };
-    let mut members: BTreeMap<Option<String>, Vec<(u64, &String)>> = BTreeMap::new();
+    let mut members = Groups::new();
     for (id, t) in &rows {
-        members.entry(parent(t)).or_default().push((t.position, id));
+        members.entry(parent(t)).or_default().push(id.clone());
     }
     for group in members.values_mut() {
-        group.sort();
+        group.sort_by_key(|id| rows[id].position);
     }
     let mut tree = Vec::with_capacity(rows.len());
     let mut seen = BTreeSet::new();
@@ -831,21 +869,9 @@ pub fn track_tree(score: &Value) -> Result<Vec<TreeRow>> {
             track,
         });
     };
-    let mut stack: Vec<(&String, usize)> = members
-        .get(&None)
-        .into_iter()
-        .flatten()
-        .rev()
-        .map(|(_, id)| (*id, 0))
-        .collect();
-    while let Some((id, depth)) = stack.pop() {
-        if !seen.insert(id) {
-            continue;
-        }
+    for (id, depth) in expanded(&members) {
+        seen.insert(id);
         row(id, depth, &mut tree);
-        for (_, member) in members.get(&Some(id.clone())).into_iter().flatten().rev() {
-            stack.push((*member, depth + 1));
-        }
     }
     let mut lost: Vec<(u64, &String)> = rows
         .iter()
@@ -859,16 +885,13 @@ pub fn track_tree(score: &Value) -> Result<Vec<TreeRow>> {
     Ok(tree)
 }
 
-/// The tracks top to bottom on the Playlist, left to right after Master in
-/// the Mixer: [`track_tree`]'s order.
+/// The strips left to right after Master in the expanded Mixer.
 pub fn track_order(score: &Value) -> Result<Vec<(String, Track)>> {
     Ok(track_tree(score)?
         .into_iter()
         .map(|row| (row.id, row.track))
         .collect())
 }
-
-type Groups = BTreeMap<Option<String>, Vec<String>>;
 
 fn groups(score: &Value) -> Result<Groups> {
     let mut groups = Groups::new();
@@ -878,7 +901,7 @@ fn groups(score: &Value) -> Result<Groups> {
     Ok(groups)
 }
 
-fn regroup(score: &Value, before: &Groups, after: &Groups) -> Vec<Value> {
+fn mixer_edits(score: &Value, before: &Groups, after: &Groups) -> Vec<Value> {
     let mut edits = vec![];
     for (parent, members) in after {
         if before.get(parent) == Some(members) {
@@ -901,6 +924,49 @@ fn regroup(score: &Value, before: &Groups, after: &Groups) -> Vec<Value> {
         }
     }
     edits
+}
+
+/// A new source appends to the Playlist. A copy follows its original there.
+struct NewSource<'a> {
+    id: &'a str,
+    original: Option<&'a str>,
+}
+
+impl Playlist {
+    /// Preserve the arrangement when Mixer edits change the fallback order.
+    /// The order and the new routing are part of the same undoable edit.
+    fn regroup(
+        &self,
+        score: &Value,
+        before: &Groups,
+        after: &Groups,
+        new: Option<NewSource<'_>>,
+    ) -> Vec<Value> {
+        let mut edits = mixer_edits(score, before, after);
+        let sources = |groups: &Groups| {
+            expanded(groups)
+                .filter(|(id, _)| {
+                    matches!(
+                        score["tracks"][*id]["kind"].as_str(),
+                        Some("instrument" | "audio")
+                    ) || new.as_ref().is_some_and(|source| source.id == *id)
+                })
+                .map(|(id, _)| id.clone())
+                .collect::<Vec<_>>()
+        };
+        let mut order = self.order.clone().unwrap_or_else(|| sources(before));
+        let fallback = sources(after);
+        if let Some(source) = new {
+            order = self.place_curves(order, &BTreeSet::new());
+            let at = source
+                .original
+                .and_then(|original| order.iter().position(|id| id == original))
+                .map_or(order.len(), |index| index + 1);
+            order.insert(at, source.id.into());
+        }
+        edits.extend(self.order_edit(order, Some(fallback)));
+        edits
+    }
 }
 
 fn top_track(score: &Value, id: &str) -> String {
@@ -976,35 +1042,44 @@ fn put_map(path: Value, value: Value) -> Value {
     put(path, (!empty).then_some(value))
 }
 
-/// Drop dependent lanes in the same edit as their track or route.
-fn remove_automation(score: &Value, remove: impl Fn(&str, &str) -> bool) -> Vec<Value> {
-    let Some(tracks) = score["playlist"]["automation"].as_object() else {
-        return vec![];
-    };
-    let mut edits = vec![];
-    let mut cleared = 0;
-    for (track, targets) in tracks {
-        let Some(lanes) = targets.as_object() else {
-            continue;
-        };
-        let gone: Vec<_> = lanes.keys().filter(|p| remove(track, p)).collect();
-        if gone.len() == lanes.len() {
-            edits.push(json!({"path":["playlist","automation",track]}));
-            cleared += 1;
-        } else {
-            for parameter in gone {
-                edits.push(json!({"path":["playlist","automation",track,parameter]}));
+impl Playlist {
+    /// Drop dependent lanes and row placements in the same edit as their track or route.
+    fn remove_rows(
+        &self,
+        deleted: Option<(&str, &[(String, Track)])>,
+        remove: impl Fn(&str, &str) -> bool,
+    ) -> Vec<Value> {
+        let mut edits = vec![];
+        let mut cleared = 0;
+        for (track, lanes) in &self.automation {
+            let gone: Vec<_> = lanes.keys().filter(|p| remove(track, p)).collect();
+            if gone.len() == lanes.len() {
+                edits.push(json!({"path":["playlist","automation",track]}));
+                cleared += 1;
+            } else {
+                for parameter in gone {
+                    edits.push(json!({"path":["playlist","automation",track,parameter]}));
+                }
             }
         }
+        if cleared > 0 && cleared == self.automation.len() {
+            edits = vec![json!({"path":["playlist","automation"]})];
+        }
+        edits.extend(self.remap_links(|t, p| (!remove(t, p)).then(|| format!("{t}/{p}"))));
+        let fallback = deleted.map(|(source, tracks)| {
+            tracks
+                .iter()
+                .filter(|(id, t)| id != source && t.kind != Kind::Bus)
+                .map(|(id, _)| id.clone())
+                .collect()
+        });
+        edits.extend(self.remap_rows(fallback, |id| {
+            let gone = deleted.is_some_and(|(source, _)| source == id)
+                || id.split_once('/').is_some_and(|(t, p)| remove(t, p));
+            (!gone).then(|| id.to_owned())
+        }));
+        edits
     }
-    if cleared > 0 && cleared == tracks.len() {
-        return vec![json!({"path":["playlist","automation"]})];
-    }
-    edits
-}
-
-fn forget_effect_lanes(score: &Value, id: &str) -> Vec<Value> {
-    remove_automation(score, |_, parameter| effect_lane(parameter, id))
 }
 
 fn effect_lane(parameter: &str, id: &str) -> bool {
@@ -1079,7 +1154,7 @@ impl Playlist {
             .automation
             .get(&place.track)
             .and_then(|lanes| lanes.get(crate::parameter::Performance::Swing.key()))
-            .filter(|lane| !lane.bypass)
+            .filter(|lane| lane.active())
             .and_then(|lane| {
                 lane.value(place.tick.saturating_add(tick).saturating_sub(place.offset))
             })
@@ -1106,11 +1181,12 @@ impl Playlist {
         lane: Option<&Lane>,
     ) -> Result<Vec<Value>> {
         let track = master_key(track);
+        if let Some(id) = self.linked_curve(track, parameter) {
+            bail!("Unlink {track}/{parameter} from Automation {id} before editing it directly");
+        }
         let Some(lane) = lane else {
             crate::parameter::resolve(score, track, parameter)?;
-            return Ok(remove_automation(score, |t, p| {
-                t == track && p == parameter
-            }));
+            return Ok(self.remove_rows(None, |t, p| t == track && p == parameter));
         };
         lane.validate(score, track, parameter)?;
         let edit = if let Some(lanes) = self.automation.get(track) {
@@ -1130,9 +1206,21 @@ impl Playlist {
     /// edits with the matching clip and marker edits in one transaction.
     pub fn automation_time_edits(&self, start: u64, stop: u64, insert: bool) -> Result<Vec<Value>> {
         let mut edits = vec![];
+        for (id, curve) in &self.curves {
+            if let Some(next) = curve.lane.edit_time(start, stop, insert)? {
+                edits.push(json!({"path":["playlist","curves",id,"lane"],"value":next}));
+            }
+        }
         for (track, lanes) in &self.automation {
             for (parameter, lane) in lanes {
                 if let Some(next) = lane.edit_time(start, stop, insert)? {
+                    if !lane.clips.is_empty() {
+                        edits.push(json!({
+                            "path":["playlist","automation",track,parameter],
+                            "value":next
+                        }));
+                        continue;
+                    }
                     edits.push(json!({
                         "path":["playlist","automation",track,parameter,"points"],
                         "value":next.points
@@ -1276,7 +1364,11 @@ impl Playlist {
         let siblings = after.entry(output.clone()).or_default();
         let at = at.unwrap_or(siblings.len()).min(siblings.len());
         siblings.insert(at, id.clone());
-        edits.extend(regroup(score, &before, &after));
+        let source = (kind != Kind::Bus).then_some(NewSource {
+            id: &id,
+            original: None,
+        });
+        edits.extend(self.regroup(score, &before, &after, source));
         let mut row = Track::new(kind, name, at as u64);
         row.output = output;
         edits.push(json!({"path":["tracks",id],"value":row}));
@@ -1434,7 +1526,7 @@ impl Playlist {
                     }
                     None => leave(&mut after, score, key),
                 }
-                edits.extend(regroup(score, &before, &after));
+                edits.extend(self.regroup(score, &before, &after, None));
             }
         }
         if edits.len() == 1 && edits[0]["path"] == json!(["tracks", "backing"]) {
@@ -1453,7 +1545,7 @@ impl Playlist {
         if key != "backing" {
             track_row(score, key)?;
         }
-        let mut edits = remove_automation(score, |track, parameter| {
+        let mut edits = self.remove_rows(None, |track, parameter| {
             track == key
                 && !parameter.starts_with("instrument/")
                 && !parameter.starts_with("sampler/")
@@ -1503,9 +1595,9 @@ impl Playlist {
                 next.insert("position".into(), json!(at as u64));
             }
             edits.extend(
-                regroup(score, &before, &after)
+                self.regroup(score, &before, &after, None)
                     .into_iter()
-                    .filter(|e| e["path"][1] != key),
+                    .filter(|e| e["path"][0] != "tracks" || e["path"][1] != key),
             );
         }
         if next != *row {
@@ -1572,7 +1664,7 @@ impl Playlist {
             edits.push(json!({"path":["playlist","panels",id]}));
         }
         let send = format!("send:{id}");
-        edits.extend(remove_automation(score, |track, parameter| {
+        edits.extend(self.remove_rows(Some((id, &order)), |track, parameter| {
             track == id || parameter == send
         }));
         let track = &order.iter().find(|(k, _)| k == id).unwrap().1;
@@ -1606,7 +1698,7 @@ impl Playlist {
                 group.splice(at..=at, members);
             }
         }
-        edits.extend(regroup(score, &before, &after));
+        edits.extend(mixer_edits(score, &before, &after));
         edits.push(json!({"path":["tracks",id]}));
         Ok(edits)
     }
@@ -1671,9 +1763,13 @@ impl Playlist {
             edits.push(json!({"path":["effects",copy],"value":score["effects"][fx]}));
             renamed.insert(fx.clone(), copy);
         }
-        if let Some(lanes) = self.automation.get(id) {
+        let mut lanes = self.automation.get(id).cloned().unwrap_or_default();
+        if let Some(linked) = self.linked_lanes(score)?.remove(id) {
+            lanes.extend(linked);
+        }
+        if !lanes.is_empty() {
             let mut copies = BTreeMap::new();
-            for (parameter, lane) in lanes {
+            for (parameter, lane) in &lanes {
                 let target = match (device_target(id, parameter), slot_target(parameter)) {
                     (Some(("effects", fx, key)), _) => {
                         let copy = renamed.get(fx).context("Missing effect for automation")?;
@@ -1689,7 +1785,11 @@ impl Playlist {
                 };
                 copies.insert(target, lane);
             }
-            edits.push(json!({"path":["playlist","automation",new_id],"value":copies}));
+            edits.push(if self.automation.is_empty() {
+                json!({"path":["playlist","automation"],"value":{new_id.clone():copies}})
+            } else {
+                json!({"path":["playlist","automation",new_id],"value":copies})
+            });
         }
         let mut meta = self.fx.clone();
         let mut bypassed = self.bypassed.clone();
@@ -1769,14 +1869,18 @@ impl Playlist {
                 .map(|fx| &renamed[fx])
                 .collect::<Vec<_>>());
         }
-        edits.extend(regroup(score, &before, &after));
+        let source = (original.kind != Kind::Bus).then_some(NewSource {
+            id: &new_id,
+            original: Some(id),
+        });
+        edits.extend(self.regroup(score, &before, &after, source));
         edits.push(json!({"path":["tracks",new_id],"value":row}));
         Ok((new_id, edits))
     }
 
-    /// Group (Ctrl+G): a new bus where the topmost selected track was, among
+    /// Mixer group (Ctrl+G): a new bus where the leftmost selected strip was, among
     /// that track's siblings, holding the selected tracks as its members in
-    /// their order top to bottom. The bus outputs where that first track
+    /// their order left to right. The bus outputs where that first track
     /// did, or to Master if that would loop, then right after the block of
     /// the top-level track the first track was under. `name` defaults to
     /// "Bus N". Returns the bus's ID and the edits.
@@ -1841,7 +1945,7 @@ impl Playlist {
             group.insert(i, bus.clone());
         }
         after.insert(Some(bus.clone()), members);
-        let mut edits = regroup(score, &before, &after);
+        let mut edits = self.regroup(score, &before, &after, None);
         let (_, position) = locate(&after, &bus).unwrap();
         let mut row = Track::new(Kind::Bus, &name, position as u64);
         row.output = output;
@@ -1881,7 +1985,7 @@ impl Playlist {
         if self.panels.contains_key(track) {
             edits.push(json!({"path":["playlist","panels",track]}));
         }
-        edits.extend(remove_automation(score, |t, p| {
+        edits.extend(self.remove_rows(None, |t, p| {
             t == track && (p.starts_with("instrument/") || p.starts_with("sampler/"))
         }));
         edits.extend(new);
@@ -2435,6 +2539,14 @@ impl Playlist {
             .get(id)
             .filter(|(t, _)| connected && t != track)
         {
+            edits.extend(self.remap_links(|from, parameter| {
+                let target = if from == owner && effect_lane(parameter, id) {
+                    track
+                } else {
+                    from
+                };
+                Some(format!("{target}/{parameter}"))
+            }));
             let (mut dest, source): (BTreeMap<_, _>, BTreeMap<_, _>) = self
                 .automation
                 .get(owner)
@@ -2442,6 +2554,14 @@ impl Playlist {
                 .flatten()
                 .partition(|(parameter, _)| effect_lane(parameter, id));
             if !dest.is_empty() {
+                edits.extend(self.remap_rows(None, |row| {
+                    if let Some((from, parameter)) = row.split_once('/') {
+                        if from == owner && effect_lane(parameter, id) {
+                            return Some(format!("{track}/{parameter}"));
+                        }
+                    }
+                    Some(row.to_owned())
+                }));
                 dest.extend(self.automation.get(track).into_iter().flatten());
                 edits.push(put_map(
                     json!(["playlist", "automation", owner]),
@@ -2530,7 +2650,7 @@ impl Playlist {
         if let Some((old_id, _, _)) = old {
             old_fx.remove(&old_id);
             edits.push(json!({"path":["effects",old_id]}));
-            edits.extend(forget_effect_lanes(score, &old_id));
+            edits.extend(self.remove_rows(None, |_, parameter| effect_lane(parameter, &old_id)));
         }
         edits.extend(commit_slots_edits(track, &slots, &self.bypassed, &old_fx));
         if old_fx != self.fx && !edits.iter().any(|e| e["path"] == json!(["playlist", "fx"])) {
@@ -2601,7 +2721,7 @@ impl Playlist {
             edits.push(put_map(json!(["playlist", "fx"]), json!(cleaned)));
         }
         edits.push(json!({"path":["effects",old_id]}));
-        edits.extend(forget_effect_lanes(score, &old_id));
+        edits.extend(self.remove_rows(None, |_, parameter| effect_lane(parameter, &old_id)));
         Ok(edits)
     }
 
@@ -2709,6 +2829,7 @@ impl Playlist {
             tracks.len() <= TRACKS,
             "A song holds at most {TRACKS} tracks"
         );
+        self.validate_rows(&tracks)?;
         let bus = |id: &str| tracks.get(id).is_some_and(|t| t.kind == Kind::Bus);
         let mut positions = BTreeMap::new();
         for (id, t) in &tracks {
@@ -2964,8 +3085,8 @@ pub fn solo_edits(score: &Value, tracks: &BTreeSet<String>) -> Result<Vec<Value>
         .collect())
 }
 
-/// Move a track, a bus with all its members, so that it lands on row `to`
-/// (0-based, the end past the last) of the other rows top to bottom. It
+/// Move a strip in the Mixer, a bus with all its members, to position `to`
+/// (0-based, the end past the last) among the other strips left to right. It
 /// joins the bus of the track it lands before, a place inside that bus's
 /// block, and outputs to Master on the top level and at the end. Refuses
 /// feedback loops. The siblings it leaves and joins close up or make room.
@@ -2999,7 +3120,7 @@ pub fn move_track_edits(score: &Value, id: &str, to: usize) -> Result<Vec<Value>
         .and_then(|row| group.iter().position(|k| *k == row.id))
         .unwrap_or(group.len());
     group.insert(at, id.to_owned());
-    Ok(regroup(score, &before, &after))
+    Ok(Playlist::read(score)?.regroup(score, &before, &after, None))
 }
 
 /// Add a send from a track or bus to bus `to` (at 0 dB unless `gain` says),
@@ -3067,9 +3188,14 @@ pub fn send_edits(
     }
     if remove {
         let send = format!("send:{to}");
-        edits.extend(remove_automation(score, |track, parameter| {
-            track == key && parameter == send
-        }));
+        if score["playlist"]["automation"][key].get(&send).is_some()
+            || score["playlist"].get("curves").is_some()
+        {
+            edits.extend(
+                Playlist::read(score)?
+                    .remove_rows(None, |track, parameter| track == key && parameter == send),
+            );
+        }
     }
     Ok(edits)
 }
@@ -3137,8 +3263,9 @@ pub(crate) fn expand(
             "Reserved clip event ID in {kind}"
         );
     }
-    let list = Playlist::read(raw)?;
+    let mut list = Playlist::read(raw)?;
     list.validate(raw)?;
+    list.resolve_curves(raw)?;
     let bar = Meter::read(raw)?.bar();
     let tracks = track_rows(raw)?;
     let muted = crate::arrange::rows(raw, "clips")?
@@ -3179,7 +3306,7 @@ pub(crate) fn expand(
             let lanes = list.automation.get(&place.track)?;
             lanes
                 .iter()
-                .any(|(key, lane)| key.starts_with("sampler/") && !lane.bypass)
+                .any(|(key, lane)| key.starts_with("sampler/") && lane.active())
                 .then(|| (s.clone(), lanes))
         });
         let track = &tracks[&place.track];
@@ -3205,7 +3332,7 @@ pub(crate) fn expand(
                     crate::parameter::sampler::apply(settings, |key| {
                         lanes
                             .get(key)
-                            .filter(|lane| !lane.bypass)?
+                            .filter(|lane| lane.active())?
                             .value(place.tick + rel_start)
                     });
                     &*settings

@@ -1907,15 +1907,6 @@ enum Use {
     DeleteLibrary,
 }
 
-fn elide(p: &Painter, at: Pos2, text: &str, size: f32, width: f32, color: Color32) {
-    let mut job =
-        text::LayoutJob::simple_singleline(text.to_owned(), FontId::proportional(size), color);
-    job.wrap = text::TextWrapping::truncate_at_width(width.max(0.));
-    let galley = p.layout_job(job);
-    let top = at.y - galley.size().y / 2.;
-    p.galley(pos2(at.x, top), galley, color);
-}
-
 fn heading(ui: &mut Ui, w: f32, text: &str) {
     let (r, _) = ui.allocate_exact_size(vec2(w, HEADING), Sense::hover());
     ui.painter().bold(

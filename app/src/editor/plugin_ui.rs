@@ -88,16 +88,17 @@ impl<'a> Target<'a> {
 
     fn editor_params(self, d: &'a Pages, manifest: &Manifest, tick: u64) -> webview::Params {
         let mut params = current_params(manifest, self.spec(d));
-        if let Some((track, prefix)) = self.automation() {
-            if let Some(lanes) = d.playlist.automation.get(track) {
-                for (name, lane) in lanes {
-                    if lane.bypass {
-                        continue;
-                    }
-                    if let (Some(key), Some(value)) = (name.strip_prefix(&prefix), lane.value(tick))
-                    {
-                        params.insert(key.to_owned(), value);
-                    }
+        if let Some((track, prefix)) = self
+            .automation()
+            .filter(|(track, _)| d.has_automation(track))
+        {
+            for (key, value) in &mut params {
+                if let Some(current) = d
+                    .lane(track, &format!("{prefix}{key}"))
+                    .filter(|lane| lane.active())
+                    .and_then(|lane| lane.value(tick))
+                {
+                    *value = current;
                 }
             }
         }
@@ -265,7 +266,7 @@ impl State {
         self.settings_open.clear();
     }
 
-    fn load(&mut self, root: &Path, rel: &str, pin: &str) -> Result<Arc<CachedBundle>, String> {
+    fn load(&mut self, root: &Path, rel: &str, pin: &str) -> Result<&Arc<CachedBundle>, String> {
         let key = (root.to_path_buf(), rel.to_owned(), pin.to_owned());
         if !self.bundles.contains_key(&key) {
             let full = root.join(rel);
@@ -279,13 +280,27 @@ impl State {
                 }),
             );
         }
-        Ok(Arc::clone(&self.bundles[&key]))
+        Ok(&self.bundles[&key])
     }
 
     pub(super) fn display_name(&mut self, root: &Path, rel: &str, pin: &str) -> Option<String> {
         self.load(root, rel, pin)
             .ok()
             .map(|b| b.manifest.name.clone())
+    }
+
+    pub(super) fn automation_manifest(
+        &mut self,
+        root: &Path,
+        spec: &Value,
+    ) -> anyhow::Result<&Manifest> {
+        let rel = spec["files"]["bundle"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("Missing plug-in bundle"))?;
+        let pin = spec["bundle_pin"].as_str().unwrap_or_default();
+        self.load(root, rel, pin)
+            .map(|bundle| &bundle.manifest)
+            .map_err(anyhow::Error::msg)
     }
 }
 
@@ -310,16 +325,11 @@ impl Studio {
         } else {
             "Instrument".to_string()
         };
-        let bundle = self
+        let manifest = self
             .editor
             .plugins
-            .load(
-                s.workspace.parent()?,
-                spec["files"]["bundle"].as_str()?,
-                spec["bundle_pin"].as_str().unwrap_or_default(),
-            )
+            .automation_manifest(s.workspace.parent()?, spec)
             .ok()?;
-        let manifest = &bundle.manifest;
         let mut control = resolve_pact(manifest, spec, key)
             .ok()?
             .bind(parameter.into());
@@ -508,7 +518,7 @@ impl Studio {
     fn pact_bundle(&mut self, song: &Song, spec: &Value) -> Result<Arc<CachedBundle>, String> {
         let pin = spec["bundle_pin"].as_str().unwrap_or_default();
         match (song.workspace.parent(), spec["files"]["bundle"].as_str()) {
-            (Some(root), Some(rel)) => self.editor.plugins.load(root, rel, pin),
+            (Some(root), Some(rel)) => self.editor.plugins.load(root, rel, pin).cloned(),
             _ => Err("Missing PACT bundle path.".to_owned()),
         }
     }
@@ -641,10 +651,9 @@ impl Studio {
         };
         let eligible = automatable_controls(&bundle.manifest, spec);
         let result = search.show(ctx, &bundle.manifest.name, &eligible, |key| {
-            d.playlist
-                .automation
-                .get(track)
-                .is_some_and(|lanes| lanes.contains_key(&format!("{prefix}{key}")))
+            let parameter = format!("{prefix}{key}");
+            d.lane(track, &parameter).is_some()
+                || d.playlist.linked_curve(track, &parameter).is_some()
         });
         if let Some(key) = result.inner {
             self.open_automation(track.into(), format!("{prefix}{key}"));
@@ -751,12 +760,7 @@ impl Studio {
         let mut writes = Vec::new();
         for (key, &value) in bridge.changes.iter().chain(&bridge.preview) {
             let name = format!("{prefix}{key}");
-            let active = d
-                .playlist
-                .automation
-                .get(track)
-                .and_then(|m| m.get(&name))
-                .is_some_and(|l| !l.bypass);
+            let active = d.lane(track, &name).is_some_and(|lane| lane.active());
             if !active && !recording {
                 continue;
             }
@@ -784,7 +788,7 @@ impl Studio {
             if holding {
                 self.cancel_preview();
             }
-            self.status = "Bypass automation to change the base value, or arm automation and move the control during playback.".into();
+            self.status = parameter::AUTOMATED_CONTROL_HINT.into();
         } else if recording || self.playing() {
             self.write_controls(d, track, &writes, commit, Some(&win));
         }

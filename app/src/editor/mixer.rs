@@ -36,6 +36,7 @@ pub(crate) struct State {
     slot_drag: Option<(String, usize)>,
     delay_dialog: Option<(String, String, bool)>,
     selected_offset: Option<f32>,
+    hidden: BTreeSet<String>,
     pub(super) drops: Vec<(Rect, String, Option<usize>)>,
     pub(super) empty: Option<Rect>,
 }
@@ -419,16 +420,19 @@ fn eq_slider(
 }
 
 impl Studio {
-    pub(super) fn mixer(&mut self, ui: &mut Ui, bar: &mut TitleBar, s: &Song, d: &Pages) {
+    pub(super) fn mixer_song(&mut self, s: &Song, d: &Pages) {
         if self.editor.mixer.song != s.workspace {
             self.editor.mixer = State {
                 song: s.workspace.clone(),
                 ..Default::default()
             };
         }
+        self.mixer_follow_folds(d);
+    }
+
+    pub(super) fn mixer(&mut self, ui: &mut Ui, bar: &mut TitleBar, s: &Song, d: &Pages) {
         self.editor.mixer.drops.clear();
         self.editor.mixer.empty = None;
-        self.mixer_follow_folds(d);
         bar.title(format!("Mixer - {}", track_name(d, &self.editor.track)));
         let insp_tool = bar.tool(
             ph::SLIDERS_HORIZONTAL,
@@ -656,11 +660,17 @@ impl Studio {
     }
 
     fn mixer_follow_folds(&mut self, d: &Pages) {
+        let mut now = BTreeSet::new();
+        let focused = self.active_pane() == Some(Pane::Mixer);
         for bus in visible_tracks(d).filter(|t| t.folded && t.members > 0) {
             for hidden in d.view.tracks[bus.index + 1..]
                 .iter()
                 .take_while(|t| t.depth > bus.depth)
             {
+                now.insert(hidden.id.clone());
+                if !focused || self.editor.mixer.hidden.contains(&hidden.id) {
+                    continue;
+                }
                 self.editor.tracks.remove(&hidden.id);
                 if self.editor.track == hidden.id {
                     self.editor.track.clone_from(&bus.id);
@@ -671,6 +681,7 @@ impl Studio {
                 }
             }
         }
+        self.editor.mixer.hidden = now;
     }
 
     fn mixer_select(&mut self, d: &Pages, key: &str, mods: Modifiers) {

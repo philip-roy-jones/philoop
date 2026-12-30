@@ -1,9 +1,11 @@
 use crate::windows::Win;
 use eframe::egui::Context;
 pub use philoop::harness::{effort_label, valid_model_id};
+use philoop_music::{automation::Lane, playlist::Playlist};
 use serde::Deserialize;
 use serde_json::Value;
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 #[cfg(test)]
 use std::process::Command;
@@ -98,7 +100,8 @@ fn grid<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Grid, D::Error> {
 #[derive(Deserialize)]
 #[serde(try_from = "PageProjection")]
 pub struct Pages {
-    pub playlist: philoop_music::playlist::Playlist,
+    pub playlist: Playlist,
+    linked_lanes: BTreeMap<String, BTreeMap<String, Lane>>,
     pub clock: philoop_music::Clock,
     pub score: Value,
     pub view: philoop::PlaylistView,
@@ -115,12 +118,36 @@ struct PageProjection {
 impl TryFrom<PageProjection> for Pages {
     type Error = anyhow::Error;
     fn try_from(data: PageProjection) -> anyhow::Result<Self> {
+        Self::new(data.score, data.clock, data.view)
+    }
+}
+
+impl Pages {
+    pub(crate) fn new(
+        score: Value,
+        clock: philoop_music::Clock,
+        view: philoop::PlaylistView,
+    ) -> anyhow::Result<Self> {
+        let playlist = Playlist::read(&score)?;
         Ok(Self {
-            playlist: philoop_music::playlist::Playlist::read(&data.score)?,
-            score: data.score,
-            clock: data.clock,
-            view: data.view,
+            linked_lanes: playlist.linked_lanes(&score)?,
+            playlist,
+            score,
+            clock,
+            view,
         })
+    }
+
+    pub(crate) fn has_automation(&self, track: &str) -> bool {
+        self.playlist.automation.contains_key(track) || self.linked_lanes.contains_key(track)
+    }
+
+    pub(crate) fn lane(&self, track: &str, key: &str) -> Option<&Lane> {
+        self.playlist
+            .automation
+            .get(track)
+            .and_then(|m| m.get(key))
+            .or_else(|| self.linked_lanes.get(track)?.get(key))
     }
 }
 
