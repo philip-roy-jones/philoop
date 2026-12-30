@@ -50,11 +50,12 @@ pub struct Control {
     pub blocked: bool,
     pub ready: bool,
     pub moved: u64,
+    pub play_epoch: Option<u64>,
     standby_sent: bool,
     save_serial: u64,
 }
 
-type Inspect = Box<dyn FnOnce(&mut Worker) + Send>;
+type Inspect = Box<dyn FnOnce(&mut Worker, &mut Update) + Send>;
 
 struct Request {
     input: Value,
@@ -81,13 +82,16 @@ pub struct Update {
     pub external: bool,
     pub reset: bool,
     pub error: Option<String>,
+    pub playback_error: Option<(u64, String)>,
     pub notice: Option<(u64, String)>,
     pub playback_epoch: Option<u64>,
+    pub output_lost: Option<u64>,
     pub queued: Duration,
     pub recovered: Vec<String>,
     pub confirmed: Vec<String>,
     pub drafts: Value,
     pub levels: Option<philoop_music::Levels>,
+    pub feedback: philoop_music::PluginFeedback,
 }
 
 impl Control {
@@ -132,6 +136,7 @@ impl Control {
             blocked: false,
             ready: false,
             moved: 0,
+            play_epoch: None,
             standby_sent: false,
             save_serial: 0,
         }
@@ -144,10 +149,12 @@ impl Control {
             Some("track" | "notes" | "note" | "clip" | "erase" | "nudge" | "undo" | "redo")
         ) && input["preview"] != true;
         let moves = matches!(input["op"].as_str(), Some("play" | "seek"));
+        let starts = moves || input["op"] == "play_file";
+        let epoch = self.stop.epoch();
         self.tx
             .send(Request {
                 input,
-                epoch: self.stop.epoch(),
+                epoch,
                 generation: self.generation,
                 serial,
                 sent: Instant::now(),
@@ -159,6 +166,9 @@ impl Control {
         }
         if moves {
             self.moved = serial;
+        }
+        if starts {
+            self.play_epoch = Some(epoch);
         }
         self.sent = serial;
         Ok(())
@@ -179,11 +189,35 @@ impl Control {
     }
     #[cfg(test)]
     pub fn block_for_test(&self, block: impl FnOnce() + Send + 'static) {
-        self.on_worker(Box::new(move |_| block()));
+        self.on_worker(Box::new(move |_, _| block()));
+    }
+    #[cfg(test)]
+    pub fn queue_for_test(
+        &mut self,
+        before: impl FnOnce(&mut Session) + Send + 'static,
+        input: Value,
+    ) {
+        self.on_worker(Box::new(move |worker, _| before(&mut worker.session)));
+        self.send(input).unwrap();
     }
     #[cfg(test)]
     pub fn before_start_for_test(&self, block: impl FnOnce() + Send + 'static) {
-        self.on_worker(Box::new(move |w| w.before_start = Some(Box::new(block))));
+        self.on_worker(Box::new(move |w, _| w.before_start = Some(Box::new(block))));
+    }
+    #[cfg(test)]
+    pub fn lose_output_for_test(&self) {
+        self.on_worker(Box::new(|w, update| {
+            let epoch = w.stop.stop();
+            w.session.release();
+            w.receipt(
+                json!({"kind":"error","output_lost":epoch,"error":"Audio output disconnected."}),
+                update,
+            );
+        }));
+    }
+    #[cfg(test)]
+    pub fn output_available_for_test(&self, available: bool) {
+        self.on_worker(Box::new(move |w, _| w.output_unavailable = !available));
     }
     fn on_worker(&self, inspect: Inspect) {
         self.tx
@@ -209,7 +243,7 @@ impl Control {
         inspect: impl FnOnce(&mut Session) -> R + Send + 'static,
     ) -> R {
         let (tx, rx) = mpsc::channel();
-        self.on_worker(Box::new(move |w| {
+        self.on_worker(Box::new(move |w, _| {
             let _ = tx.send(inspect(&mut w.session));
         }));
         rx.recv_timeout(Duration::from_secs(30))
@@ -236,6 +270,73 @@ impl Control {
     }
 }
 
+const OUTPUT_UNAVAILABLE: &str =
+    "Audio output unavailable. Check your audio device, then press Play to retry.";
+
+/// A helper that opens and immediately exits is still part of the same
+/// outage. Only a stable connection gets a fresh retry budget.
+#[derive(Default)]
+struct Reconnect {
+    attempts: usize,
+    retry_at: Option<Instant>,
+    opened: Option<Instant>,
+}
+
+impl Reconnect {
+    fn schedule(&mut self, now: Instant) -> bool {
+        if self
+            .opened
+            .take()
+            .is_some_and(|at| now.duration_since(at) >= Duration::from_secs(10))
+        {
+            self.attempts = 0;
+        }
+        let Some(delay) = [250, 1000, 3000].get(self.attempts) else {
+            self.retry_at = None;
+            return false;
+        };
+        self.retry_at = Some(now + Duration::from_millis(*delay));
+        self.attempts += 1;
+        true
+    }
+
+    fn due(&self, now: Instant) -> bool {
+        self.retry_at.is_some_and(|at| now >= at)
+    }
+
+    fn disconnected(&self) -> bool {
+        self.attempts > 0 && self.opened.is_none()
+    }
+
+    fn connected(&mut self, now: Instant) {
+        self.retry_at = None;
+        self.opened = Some(now);
+    }
+}
+
+#[test]
+fn reconnect_retries_are_bounded_even_when_the_device_keeps_disappearing() {
+    let mut retry = Reconnect::default();
+    let mut now = Instant::now();
+    for delay in [250, 1000, 3000] {
+        assert!(retry.schedule(now));
+        now += Duration::from_millis(delay);
+        assert!(!retry.due(now - Duration::from_millis(1)));
+        assert!(retry.due(now));
+        retry.connected(now);
+        now += Duration::from_secs(4);
+        assert!(!retry.due(now));
+    }
+    assert!(!retry.schedule(now));
+    assert!(!retry.due(now + Duration::from_secs(60)));
+    assert!(retry.disconnected());
+    retry.connected(now + Duration::from_secs(2));
+    assert!(!retry.disconnected());
+    now += Duration::from_secs(15);
+    assert!(retry.schedule(now));
+    assert!(retry.due(now + Duration::from_millis(250)));
+}
+
 struct Worker {
     session: Session,
     journal: Journal,
@@ -245,6 +346,9 @@ struct Worker {
     serial: u64,
     route: Option<u64>,
     standby: bool,
+    reconnect: Reconnect,
+    #[cfg(test)]
+    output_unavailable: bool,
     #[cfg(test)]
     before_start: Option<Box<dyn FnOnce() + Send>>,
     touched: BTreeSet<(String, String)>,
@@ -262,6 +366,9 @@ impl Worker {
             serial: 0,
             route: None,
             standby: false,
+            reconnect: Reconnect::default(),
+            #[cfg(test)]
+            output_unavailable: false,
             #[cfg(test)]
             before_start: None,
             touched: BTreeSet::new(),
@@ -279,10 +386,78 @@ impl Worker {
     }
 
     fn settle_standby(&mut self) {
-        if self.route.is_none() && std::mem::take(&mut self.standby) && !self.session.prepared() {
+        if self.route.is_none()
+            && std::mem::take(&mut self.standby)
+            && !self.session.prepared()
+            && !self.reconnect.disconnected()
+        {
             let _ = self
                 .session
                 .prepare(128, self.output, philoop_music::Registry::default());
+        }
+    }
+
+    fn retry_later(&mut self, update: &mut Update) {
+        if !self.reconnect.schedule(Instant::now()) {
+            update.notice = Some((self.stop.epoch(), OUTPUT_UNAVAILABLE.into()));
+        }
+    }
+
+    fn reconnect_output(&mut self) -> bool {
+        #[cfg(test)]
+        if self.output_unavailable {
+            return false;
+        }
+        if self.session.prepare_audition(128, self.output).is_err() {
+            return false;
+        }
+        self.reconnect.connected(Instant::now());
+        true
+    }
+
+    fn receipt(&mut self, receipt: Value, update: &mut Update) {
+        if let Some(epoch) = receipt["output_lost"].as_u64() {
+            self.route = None;
+            self.standby = false;
+            update.output_lost = Some(epoch);
+            self.retry_later(update);
+            return;
+        }
+        if receipt["engine"]["failed"] == true {
+            self.route = None;
+            update.playback_error = Some((
+                self.stop.epoch(),
+                receipt["error"]
+                    .as_str()
+                    .unwrap_or("Playback failed.")
+                    .into(),
+            ));
+            return;
+        }
+        match receipt["kind"].as_str() {
+            Some("saved") => {
+                if let Some(id) = receipt["operation"].as_str() {
+                    update.confirmed.push(id.to_owned());
+                }
+            }
+            Some("external" | "reset" | "error") => {
+                self.generation += 1;
+                self.cancel();
+                update.external = true;
+                update.reset |= receipt["kind"] == "reset";
+                if receipt["kind"] == "error" {
+                    update.drafts = receipt["drafts"].clone();
+                    update.error = Some(
+                        receipt["error"]
+                            .as_str()
+                            .unwrap_or("Could not save the change.")
+                            .to_string(),
+                    );
+                }
+                self.collect(&receipt);
+                self.resolve(update);
+            }
+            _ => {}
         }
     }
 
@@ -307,6 +482,7 @@ impl Worker {
             let active = self.route.is_some();
             if active {
                 update.levels = Some(self.session.levels());
+                update.feedback = self.session.plugin_feedback();
             }
             let pending = update.status["pending"] != 0;
             if !emit(update) {
@@ -314,6 +490,12 @@ impl Worker {
             }
             loop {
                 update = Update::default();
+                if self.reconnect.due(Instant::now()) && !self.reconnect_output() {
+                    self.retry_later(&mut update);
+                    if update.notice.is_some() {
+                        break;
+                    }
+                }
                 let wait = Duration::from_millis(if pending {
                     2
                 } else if active {
@@ -346,16 +528,35 @@ impl Worker {
                         req = after;
                     }
                     if let Some(inspect) = req.inspect {
-                        inspect(&mut self);
+                        inspect(&mut self, &mut update);
+                        if update.output_lost.is_some() {
+                            break;
+                        }
                         continue;
                     }
                     self.serial = req.serial;
                     update.queued = req.sent.elapsed().max(Duration::from_nanos(1));
+                    if let Some(failure) = self.session.take_audio_failure() {
+                        self.receipt(failure, &mut update);
+                    }
                     let pitch = req.input["op"] == "pitch";
                     let note = req.input["op"] == "play_note";
                     let file = req.input["op"] == "play_file";
+                    let audio_request = pitch
+                        || note
+                        || file
+                        || matches!(
+                            req.input["op"].as_str(),
+                            Some("play" | "seek" | "repeat" | "ride")
+                        );
                     let handled = self.handle(req.input, req.generation, req.epoch, &mut update);
                     if let Err(e) = handled {
+                        if audio_request {
+                            if let Some(failure) = self.session.take_audio_failure() {
+                                self.receipt(failure, &mut update);
+                                break;
+                            }
+                        }
                         if pitch || note || (file && !self.touched.is_empty()) {
                             let name = if pitch {
                                 "Pitch preview"
@@ -379,31 +580,7 @@ impl Worker {
                     tick = Instant::now();
                     for receipt in self.session.poll() {
                         changed = true;
-                        match receipt["kind"].as_str() {
-                            Some("saved") => {
-                                if let Some(id) = receipt["operation"].as_str() {
-                                    update.confirmed.push(id.to_owned());
-                                }
-                            }
-                            Some("external" | "reset" | "error") => {
-                                self.generation += 1;
-                                self.cancel();
-                                update.external = true;
-                                update.reset |= receipt["kind"] == "reset";
-                                if receipt["kind"] == "error" {
-                                    update.drafts = receipt["drafts"].clone();
-                                    update.error = Some(
-                                        receipt["error"]
-                                            .as_str()
-                                            .unwrap_or("Could not save the change.")
-                                            .to_string(),
-                                    );
-                                }
-                                self.collect(&receipt);
-                                self.resolve(&mut update);
-                            }
-                            _ => {}
-                        }
+                        self.receipt(receipt, &mut update);
                     }
                 }
                 if changed || active {
@@ -530,6 +707,15 @@ impl Worker {
             }
             if op == "play_note" {
                 return self.play_note(&input, epoch);
+            }
+            if self.reconnect.disconnected() && !self.reconnect_output() {
+                if self.stop.epoch() == epoch {
+                    let stopped = self.stop.stop();
+                    self.route = None;
+                    update.output_lost = Some(stopped);
+                    update.notice = Some((stopped, OUTPUT_UNAVAILABLE.into()));
+                }
+                return Ok(());
             }
             if op == "play_file" {
                 self.session.prepare_audition(128, self.output)?;

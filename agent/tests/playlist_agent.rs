@@ -10,6 +10,11 @@ use std::{
     process::{Child, ChildStdout, Stdio},
 };
 
+const WARM_SUB: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../tests/fixtures/pact/warm-sub.pact"
+);
+
 struct Caller {
     child: Child,
     reader: BufReader<ChildStdout>,
@@ -113,6 +118,55 @@ fn preview_requires_the_selected_stereo_audio_and_no_error() -> Result<()> {
     assert!(preview_frames(&p.to_string()).is_err());
     assert!(preview_frames(r#"{"target":"mix","targets":{"stem":[]}}"#).is_err());
     assert!(preview_frames(r#"{"target":"mix","targets":{"mix":[[0]]}}"#).is_err());
+    Ok(())
+}
+
+#[test]
+fn cli_and_mcp_select_and_clear_only_the_requested_plugin_view() -> Result<()> {
+    let gain = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../tests/fixtures/pact/gain.pact"
+    );
+    for mcp in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let mut client = Caller::start(mcp)?;
+        let new = client.call(json!({"op":"new","path":dir.path().join("gain.phlp")}))?;
+        let add = |token: &Value| json!({"op":"add_effect","track":"master","token":token,"pact_file":gain});
+        let first = client.call(add(&new["token"]))?;
+        let second = client.call(add(&first["token"]))?;
+        let inspect = json!({"op":"plugin_inspect","effect":first["id"]});
+        let help = client.call(json!({"op":"describe","operation":"plugin_view"}))?;
+        let mut command = help["example"].clone();
+        command["token"] = second["token"].clone();
+        command["effect"] = first["id"].clone();
+        for bad in [
+            json!({"title":"Legacy","body":{"type":"knob","param":"gain"}}),
+            json!({"title":"Invalid","controls":[{"param":"gain","type":"knob"}]}),
+            json!({"title":"Missing","controls":[{"param":"missing"}]}),
+            json!({"title":"Twice","controls":[{"param":"gain"},{"param":"gain"}]}),
+            json!({"title":"Invalid","controls":[{"param":"gain","label":"\n"}]}),
+        ] {
+            let mut invalid = command.clone();
+            invalid["view"] = bad;
+            assert!(client.call(invalid).is_err());
+        }
+        let mut both = command.clone();
+        both["clear"] = json!(true);
+        assert!(client.call(both).is_err());
+        let focused = client.call(command.clone())?;
+        let selected = client.call(inspect.clone())?;
+        assert_eq!(selected["active_view"], command["view"]);
+        let other = client.call(json!({"op":"plugin_inspect","effect":second["id"]}))?;
+        assert_eq!(other["active_view"], Value::Null);
+        let mut expected = second["score"].clone();
+        let id = first["id"].as_str().unwrap();
+        expected["effects"][id]["view"] = command["view"].clone();
+        assert_eq!(focused["score"], expected);
+        let cleared = client
+            .call(json!({"op":"plugin_view","effect":id,"token":focused["token"],"clear":true}))?;
+        assert_eq!(cleared["score"], second["score"]);
+        assert_eq!(client.call(inspect)?["active_view"], Value::Null);
+    }
     Ok(())
 }
 
@@ -1926,10 +1980,8 @@ fn every_track_and_clip_operation_works_through_cli_and_mcp() -> Result<()> {
         &v,
     )?;
     assert_eq!(tracks(&v)["backing"]["gain"], 0.9);
-    let described = t.clients[0].call(json!({"op":"describe"}))?;
-    let synth = described["pact_language"]["example_instrument"].clone();
     let v = t.go(
-        json!({"op":"instrument","track":"pluck","pact_source":synth}),
+        json!({"op":"instrument","track":"pluck","pact_file":WARM_SUB}),
         &v,
     )?;
     let pact = &v["score"]["instruments"]["pluck"];
@@ -2485,10 +2537,8 @@ fn preset_requests_validate_every_field_before_writing() -> Result<()> {
         let song = dir.path().join("test.phlp");
         let home = dir.path().join("private");
         let mut client = Caller::start_in(mcp, Some(&home))?;
-        let src =
-            client.call(json!({"op":"describe"}))?["pact_language"]["example_instrument"].clone();
         let new = client.call(json!({"op":"new","path":song}))?;
-        let track=client.call(json!({"op":"add_track","kind":"instrument","name":"Warm Sub","token":new["token"],"pact_source":src}))?;
+        let track=client.call(json!({"op":"add_track","kind":"instrument","name":"Warm Sub","token":new["token"],"pact_file":WARM_SUB}))?;
         let id = &track["id"];
         let mut peer = Caller::start(!mcp)?;
         peer.call(json!({"op":"open","path":song}))?;

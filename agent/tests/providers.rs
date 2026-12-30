@@ -915,6 +915,22 @@ fn main() -> Result<()> {
         let plan = h.handle(&mut d, &ask)?;
         let stdin: Value = serde_json::from_str(plan["review"]["stdin"].as_str().unwrap())?;
         assert_eq!(stdin["conversation"]["earlier"], earlier);
+        let listening = &stdin["listening"];
+        let workflow = listening["workflow"].as_str().unwrap();
+        for term in [
+            "conflict",
+            "pact_pack",
+            "pact_file",
+            "agent-view.js",
+            "plugin_view",
+        ] {
+            assert!(workflow.contains(term), "missing {term} in {workflow}");
+        }
+        for obsolete in ["pact_compile", "pact_ui", "oac_view_schema"] {
+            assert!(!workflow.contains(obsolete), "{obsolete} in {workflow}");
+        }
+        assert_eq!(listening["code_mode"].is_string(), p["id"] == "codex");
+        assert_eq!(listening["audio_files"].is_string(), p["id"] == "agy");
         let run =
             json!({"op":"run_harness","token":v["token"],"id":plan["review"]["id"],"listen":true});
         assert_eq!(h.handle(&mut d, &run)?, json!({"started":true}));

@@ -8,7 +8,7 @@ pub(super) enum Change {
     MixAutomation(usize, Option<Box<Patch>>),
     Sends(usize, Option<Vec<(usize, f32)>>),
     Insert(usize, Option<Box<dyn Effect>>, Option<usize>),
-    Control(usize, usize, f32, u32),
+    Control(usize, usize, f64, u32),
     ControlOverride(usize, usize, Option<f64>),
     Meter(usize),
     /// The info rides back with the retired command, never freed here.
@@ -98,7 +98,7 @@ pub(super) struct Bus {
     pub(super) effect: Option<Box<dyn Effect>>,
     pub(super) meter: bool,
     pub(super) peak: Stereo,
-    sum: [f64; 2],
+    sum: Box<[[f64; 2]; MIX_FRAMES]>,
 }
 
 impl Bus {
@@ -120,7 +120,7 @@ impl Bus {
             effect: None,
             meter: false,
             peak: [0.; 2],
-            sum: [0.; 2],
+            sum: Box::new([[0.; 2]; MIX_FRAMES]),
         }
     }
     /// Take the level and mix a ramp is heading for at once.
@@ -130,12 +130,14 @@ impl Bus {
         self.wet = self.wet_target;
         self.wet_elapsed = self.wet_length;
     }
-    pub fn add(&mut self, x: Stereo) {
-        self.sum[0] += x[0] as f64;
-        self.sum[1] += x[1] as f64;
+    pub fn add(&mut self, offset: usize, x: Stereo) {
+        self.sum[offset][0] += x[0] as f64;
+        self.sum[offset][1] += x[1] as f64;
+    }
+    pub fn delay_hits(&mut self, delays: &mut latency::Delays, len: usize) {
+        delays.local(&mut self.sum[..len]);
     }
     pub fn reset(&mut self) {
-        self.sum = [0.; 2];
         if let Some(patch) = &mut self.mix_automation {
             patch.reset();
         }
@@ -172,35 +174,114 @@ impl Bus {
             e.track(info);
         }
     }
-    pub fn tick(&mut self, pos: u64, remaining: usize) -> Stereo {
-        let mut x = self.sum.map(|v| v as f32);
-        self.sum = [0.; 2];
+    /// Render the finite prefix. Keep the original sums for the dry path.
+    pub fn process(
+        &mut self,
+        pos: u64,
+        tail: bool,
+        frames: &mut [Stereo],
+        delays: Option<&mut latency::Delays>,
+        clock: &latency::Clock,
+    ) -> Result<(), (usize, Fault)> {
         // SAFETY: Casting a finite f64 sum to stereo f32 can overflow. An insert
         //   may discard its input entirely, so validate before calling it.
-        if !finite(x) {
-            return x;
+        let mut len = frames.len();
+        let mut result = Ok(());
+        for (i, frame) in frames.iter_mut().enumerate() {
+            *frame = self.sum[i].map(|v| v as f32);
+            if !finite(*frame) {
+                len = i;
+                result = Err((i, Fault::NonFinite));
+                break;
+            }
         }
+        if len == 0 {
+            return result;
+        }
+        if let Some(effect) = &mut self.effect {
+            let lag = delays.as_ref().map_or(0, |d| d.lag());
+            let processed = if lag != 0 {
+                clock.process(lag, effect.as_mut(), &mut frames[..len])
+            } else if tail {
+                effect.process_tail(pos, &mut frames[..len])
+            } else {
+                effect.process_block(pos, &mut frames[..len])
+            };
+            if let Err((valid, cause)) = processed {
+                len = if valid < len { valid } else { 0 };
+                result = Err((len, cause));
+            }
+        }
+        let frames = &mut frames[..len];
+        if self.mix_automation.is_some() && self.effect.is_some() && len > 0 {
+            self.finish_automated(pos, tail, frames, delays, clock)?;
+        } else if self.wet == 1. && self.wet_elapsed == self.wet_length {
+            self.finish(frames, delays, |_, _| 1.)?;
+        } else {
+            self.finish(frames, delays, |bus, _| bus.advance_wet())?;
+        }
+        result
+    }
+
+    /// Keep the lane buffer off the stack of buses without mix automation.
+    #[inline(never)]
+    fn finish_automated(
+        &mut self,
+        pos: u64,
+        tail: bool,
+        frames: &mut [Stereo],
+        delays: Option<&mut latency::Delays>,
+        clock: &latency::Clock,
+    ) -> Result<(), (usize, Fault)> {
+        let mut mix = [[0.; 2]; MIX_FRAMES];
+        let values = &mut mix[..frames.len()];
+        for value in values.iter_mut() {
+            *value = [self.advance_wet(); 2];
+        }
+        let patch = self.mix_automation.as_deref_mut().unwrap();
+        let lag = delays.as_ref().map_or(0, |d| d.output_lag());
+        if lag != 0 {
+            clock.process(lag, patch, values)?;
+        } else if tail {
+            patch.process_tail(pos, values)?;
+        } else {
+            patch.process_block(pos, values)?;
+        }
+        self.finish(frames, delays, |_, i| values[i][0].clamp(0., 1.))
+    }
+
+    fn finish(
+        &mut self,
+        frames: &mut [Stereo],
+        mut delays: Option<&mut latency::Delays>,
+        mut wet: impl FnMut(&mut Self, usize) -> f32,
+    ) -> Result<(), (usize, Fault)> {
+        for (i, frame) in frames.iter_mut().enumerate() {
+            if !finite(*frame) {
+                return Err((i, Fault::NonFinite));
+            }
+            let dry = std::mem::take(&mut self.sum[i]);
+            let dry = delays.as_mut().map_or(dry, |d| d.dry(dry));
+            let mix = wet(self, i);
+            *frame = self.trim(dry, *frame, mix);
+            if !finite(*frame) {
+                return Err((i, Fault::NonFinite));
+            }
+        }
+        Ok(())
+    }
+    fn advance_wet(&mut self) -> f32 {
         if self.wet_elapsed < self.wet_length {
             self.wet_elapsed += 1;
             let t = self.wet_elapsed as f64 / self.wet_length as f64;
             self.wet = ((1. - t) * self.wet_from as f64 + t * self.wet_target as f64) as f32;
         }
-        if let Some(e) = &mut self.effect {
-            let w = match &mut self.mix_automation {
-                Some(patch) => patch.tick(pos, [self.wet; 2])[0].clamp(0., 1.),
-                None => self.wet,
-            };
-            if w == 1.0 {
-                x = e.tick_span(pos, x, remaining);
-            } else {
-                let dry = x;
-                let wet_out = e.tick_span(pos, x, remaining);
-                if !finite(wet_out) {
-                    return wet_out;
-                }
-                let d = 1.0 - w;
-                x = [dry[0] * d + wet_out[0] * w, dry[1] * d + wet_out[1] * w];
-            }
+        self.wet
+    }
+    fn trim(&mut self, dry: [f64; 2], mut x: Stereo, w: f32) -> Stereo {
+        if self.effect.is_some() && w != 1. {
+            let d = 1. - w;
+            x = [dry[0] as f32 * d + x[0] * w, dry[1] as f32 * d + x[1] * w];
         }
         if self.elapsed < self.length {
             self.elapsed += 1;
@@ -339,8 +420,8 @@ impl Controls for Patch {
             .filter_map(|name| self.graph.parameter(name).map(|i| (name.clone(), i)))
             .collect()
     }
-    fn set(&mut self, index: usize, value: f32, ramp: u32) {
-        self.graph.set(index, value, ramp.into());
+    fn set(&mut self, index: usize, value: f64, ramp: u32) {
+        self.graph.set(index, value as f32, ramp.into());
     }
     fn override_value(&mut self, index: usize, value: Option<f64>) {
         self.graph.override_value(index, value.map(|v| v as f32));
@@ -400,17 +481,23 @@ fn child_patch_failure_silences_the_first_invalid_frame_before_parent_can_mask_i
         vec![Edit::Control {
             id: 2,
             name: "x".into(),
-            value: 1e30,
-            ramp: 0,
+            value: f64::from(2. * f32::MAX.sqrt()),
+            ramp: 8,
         }],
     )?;
     let mut out = [[1.; 2]; 8];
     let e = s.manual.as_mut().unwrap();
-    e.process(&mut out);
-    assert_eq!(out, [[0.; 2]; 8]);
+    crate::callback_tests::assert_no_alloc(|| e.process(&mut out));
+    assert_eq!(out[..4], [[0.25; 2]; 4]);
+    assert_eq!(out[4..], [[0.; 2]; 4]);
     assert_eq!(
-        (e.state.fault, e.state.fault_at, e.state.gaps),
-        (Some(Fault::NonFinite), 3, 8)
+        (
+            e.state.fault,
+            e.state.fault_at,
+            e.state.position,
+            e.state.gaps
+        ),
+        (Some(Fault::NonFinite), 7, 7, 4)
     );
     Ok(())
 }

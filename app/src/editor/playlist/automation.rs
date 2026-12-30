@@ -1,6 +1,6 @@
 use super::*;
 use eframe::egui::Event;
-use oac_spec::ParamCurve;
+use philoop_engine::pact::spec::ParamCurve;
 
 use philoop_music::{
     automation::{AutomationClip, Lane, Mode},

@@ -25,9 +25,10 @@ pub struct HostConfig {
     pub max_table_elements: usize,
     /// Epoch ticker resolution in milliseconds.
     pub epoch_tick_ms: u64,
-    /// Maximum wall time for a single `pact_process` block before epoch-trapping.
+    /// Default wall time limit for a single `pact_process` block, including live playback.
     pub process_timeout_ms: u64,
-    /// Maximum wall time for control-plane calls (`describe`, `init`, `state`, `tool`).
+    /// Wall time limit for control calls. Unpaced renders can opt into this
+    /// budget with [`PactInstance::use_background_deadline`].
     pub control_timeout_ms: u64,
 }
 
@@ -75,6 +76,12 @@ impl CompiledCore {
             .is_some()
     }
 
+    pub fn has_state_getter(&self) -> bool {
+        self.module
+            .get_export(pact_spec::abi::exports::GET_STATE)
+            .is_some()
+    }
+
     pub fn sha256(&self) -> &str {
         &self.sha256
     }
@@ -118,7 +125,7 @@ impl PactEngine {
     pub fn new(config: HostConfig) -> Result<Self> {
         let mut wt_cfg = Config::new();
         wt_cfg.cranelift_opt_level(OptLevel::Speed);
-        wt_cfg.cranelift_nan_canonicalization(true);
+        wt_cfg.cranelift_nan_canonicalization(false);
         wt_cfg.wasm_simd(true);
         wt_cfg.wasm_multi_value(true);
         wt_cfg.epoch_interruption(true);
@@ -202,6 +209,14 @@ impl PactEngine {
             .map_err(|e| anyhow::anyhow!("invalid PACT bundle: {e}"))?;
         let core = self.compile(&wasm)?;
         check_contract(&bundle.manifest, crate::instance::descriptor(&core)?)?;
+        if !core.has_state_setter() {
+            for preset in &bundle.presets {
+                if let Some(state) = &preset.state {
+                    pact_spec::preset::validate_host_state(&bundle.manifest, state)
+                        .map_err(|e| anyhow::anyhow!("invalid PACT preset {:?}: {e}", preset.id))?;
+                }
+            }
+        }
         Ok(core)
     }
 }

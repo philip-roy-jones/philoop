@@ -41,6 +41,16 @@ const CASES: &[Mutation] = &[
     },
 ];
 
+fn mutation_source(name: &str) -> bool {
+    matches!(
+        name,
+        "Cargo.lock" | "Cargo.toml" | "app/src/editor/webview/bridge.js"
+    ) || name.ends_with("/Cargo.toml")
+        || name.ends_with(".rs")
+        || name.ends_with(".json") && name.contains("/src/")
+        || name.starts_with("tests/fixtures/pact/") && name.ends_with(".pact")
+}
+
 fn copy_sources(root: &Path) -> Result<()> {
     let files = capture(
         "git",
@@ -53,11 +63,7 @@ fn copy_sources(root: &Path) -> Result<()> {
         ],
     )?;
     for name in files.split_terminator('\0') {
-        if !matches!(name, "Cargo.lock" | "Cargo.toml")
-            && !(name.ends_with("/Cargo.toml")
-                || name.ends_with(".rs")
-                || name.ends_with(".json") && name.contains("/src/"))
-        {
+        if !mutation_source(name) {
             continue;
         }
         ensure!(
@@ -152,6 +158,14 @@ pub fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_mutations_include_embedded_webview_and_pact_inputs() {
+        assert!(mutation_source("app/src/editor/webview/bridge.js"));
+        assert!(mutation_source("tests/fixtures/pact/gain.pact"));
+        assert!(!mutation_source("Plugins/gain.pact"));
+        assert!(!mutation_source("editor/bridge.js"));
+    }
 
     #[test]
     fn each_mutation_changes_exactly_one_site_and_has_a_distinct_assertion() {

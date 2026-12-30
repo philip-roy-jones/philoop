@@ -205,26 +205,18 @@ fn the_edit_and_add_menus_make_one_edit_each() {
 fn add_lists_indexed_pact_instruments_after_the_sampler() {
     let mut d = super::untitled::launch();
     let library = tempfile::tempdir().unwrap();
-    let source = r#"plugin "Chime" { id: "org.philoop.test.chime", kind: instrument, voices: 4, tail: 0, }
-        voice { fn render(note: Note) -> (f32, f32) { let y = note.velocity * 0.1; (y, y) } }
-        fn process(l: f32, r: f32) -> (f32, f32) { (l, r) }"#;
-    let plugin = philoop_engine::pact::lang::compile(source).unwrap();
-    std::fs::write(
-        library.path().join("bells.pact"),
-        serde_json::to_vec(&plugin.bundle).unwrap(),
-    )
-    .unwrap();
+    std::fs::write(library.path().join("bass.pact"), super::pact::SYNTH).unwrap();
     d.app.editor.browser.folders.push(library.path().to_owned());
-    d.wait(|s| s.pages.probes.contains_key("browser-item-bells.pact"));
+    d.wait(|s| s.pages.probes.contains_key("browser-item-bass.pact"));
     let t = token(&d);
     menu(&mut d, "ADD", "instrument-track");
     d.frame(vec![]);
     d.frame(vec![]);
-    assert!(at(&d, "item-instrument-Chime").y > at(&d, "item-instrument-Sampler").y);
-    click(&mut d, "item-instrument-Chime");
+    assert!(at(&d, "item-instrument-Acid Sub").y > at(&d, "item-instrument-Sampler").y);
+    click(&mut d, "item-instrument-Acid Sub");
     settle(&mut d, &t);
     let row = &data(&d).view.tracks[1];
-    assert_eq!(row.instrument.as_ref().unwrap().label, "Chime");
+    assert_eq!(row.instrument.as_ref().unwrap().label, "Acid Sub");
     let t = token(&d);
     d.key(Key::Z, Modifiers::COMMAND);
     settle(&mut d, &t);

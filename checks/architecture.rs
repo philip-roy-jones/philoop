@@ -11,32 +11,29 @@ const MEMBERS: &[(&str, &str)] = &[
     ("philoop-agent", "agent"),
     ("philoop-music", "music"),
     ("philoop-engine", "audio"),
-    ("oac-spec", "oac/spec"),
-    ("oac-ui", "oac/ui"),
     ("pact-spec", "pact/spec"),
     ("pact-host", "pact/host"),
-    ("pact-lang", "pact/lang"),
+    ("pact-ui", "pact/ui"),
     ("xtask", "checks"),
 ];
 
-fn local_edge(owner: &str, name: &str, kind: &str) -> bool {
+fn local_edge(owner: &str, name: &str) -> bool {
     match owner {
         "philoop" => matches!(
             name,
-            "philoop-agent" | "philoop-music" | "philoop-engine" | "oac-spec" | "oac-ui"
+            "philoop-agent" | "philoop-music" | "philoop-engine" | "pact-ui"
         ),
         "philoop-agent" => matches!(name, "philoop-music" | "philoop-engine"),
         "philoop-music" => name == "philoop-engine",
-        "philoop-engine" => matches!(name, "oac-spec" | "pact-spec" | "pact-host" | "pact-lang"),
-        "pact-lang" => name == "pact-spec" || (kind == "dev" && name == "pact-host"),
+        "philoop-engine" => matches!(name, "pact-spec" | "pact-host"),
         "pact-host" => name == "pact-spec",
-        "pact-spec" | "oac-ui" => name == "oac-spec",
+        "pact-ui" => name == "pact-host",
         _ => false,
     }
 }
 
 fn gui(name: &str) -> bool {
-    matches!(name, "oac-ui" | "iced" | "slint")
+    matches!(name, "pact-ui" | "iced" | "slint" | "tao" | "wry")
         || [
             "eframe", "egui", "rfd", "winit", "glutin", "wayland", "x11", "gtk",
         ]
@@ -51,13 +48,13 @@ fn device(name: &str) -> bool {
 }
 
 fn check_layer(owner: &str, name: &str) -> Result<()> {
-    if !matches!(owner, "philoop" | "oac-ui" | "xtask") {
+    if !matches!(owner, "philoop" | "pact-ui" | "xtask") {
         ensure!(
             !gui(name),
-            "{owner} depends on {name}. Keep GUI dependencies in philoop or oac-ui."
+            "{owner} depends on {name}. Keep GUI dependencies in philoop or pact-ui."
         );
     }
-    if matches!(owner, "pact-spec" | "oac-spec") {
+    if owner == "pact-spec" {
         ensure!(
             !["wasmtime", "wasmer", "wasmi", "cranelift", "wasm-encoder"]
                 .iter()
@@ -73,7 +70,7 @@ fn declaration(owner: &str, dep: &Value) -> Result<()> {
     let kind = dep["kind"].as_str().unwrap_or("normal");
     if !dep["path"].is_null() || MEMBERS.iter().any(|m| m.0 == name) {
         ensure!(
-            local_edge(owner, name, kind),
+            local_edge(owner, name),
             "{owner} cannot have a {kind} dependency on {name}"
         );
     }
@@ -207,7 +204,15 @@ mod tests {
     #[test]
     fn headless_checks_package_names_only() {
         check_tree("philoop-agent v1 (/work/egui)\nserde v1\niced-x86 v1").unwrap();
-        for name in ["cpal", "egui-winit", "alsa-sys", "wayland-client", "x11rb"] {
+        for name in [
+            "cpal",
+            "egui-winit",
+            "alsa-sys",
+            "wayland-client",
+            "x11rb",
+            "tao",
+            "wry",
+        ] {
             assert!(check_tree(&format!("{name} v1")).is_err());
         }
     }
@@ -228,20 +233,21 @@ mod tests {
 
     #[test]
     fn local_edges_follow_the_layers_including_tests_and_build_scripts() {
-        let mut dep = json!({"name":"pact-host","rename":"host","kind":"dev"});
-        declaration("pact-lang", &dep).unwrap();
-        for kind in [json!(null), json!("build")] {
-            dep["kind"] = kind;
-            assert!(declaration("pact-lang", &dep).is_err());
+        for kind in [json!(null), json!("build"), json!("dev")] {
+            let dep = json!({"name":"pact-host","rename":"host","kind":kind});
+            declaration("philoop-engine", &dep).unwrap();
+            assert!(declaration("philoop-agent", &dep).is_err());
         }
         for (owner, name) in [
             ("philoop-music", "philoop-agent"),
             ("philoop-engine", "philoop-music"),
-            ("oac-spec", "pact-spec"),
-            ("pact-host", "pact-lang"),
+            ("pact-host", "philoop-engine"),
+            ("pact-host", "pact-ui"),
+            ("pact-ui", "philoop-engine"),
+            ("pact-ui", "philoop-agent"),
+            ("philoop-agent", "pact-ui"),
             ("pact-spec", "pact-host"),
-            ("philoop-agent", "oac-ui"),
-            ("oac-ui", "philoop"),
+            ("philoop-agent", "philoop"),
             ("xtask", "philoop"),
         ] {
             let dep = json!({"name":name, "path":"repo/lib", "kind":"dev"});
@@ -256,15 +262,16 @@ mod tests {
             ("philoop-music", "egui"),
             ("philoop-engine", "winit"),
             ("pact-spec", "wasmtime"),
-            ("oac-spec", "wasm-encoder"),
+            ("pact-spec", "wasm-encoder"),
         ] {
             let dep = json!({"name":name, "rename":"support", "kind":"build",
                 "target":"cfg(unix)", "optional":true});
             assert!(declaration(owner, &dep).is_err(), "{owner} -> {name}");
         }
-        declaration("oac-ui", &json!({"name":"egui"})).unwrap();
+        declaration("philoop", &json!({"name":"egui"})).unwrap();
+        declaration("pact-ui", &json!({"name":"egui"})).unwrap();
         declaration("pact-host", &json!({"name":"wasmtime"})).unwrap();
-        declaration("pact-lang", &json!({"name":"wasm-encoder"})).unwrap();
+        declaration("pact-host", &json!({"name":"wasm-encoder","kind":"dev"})).unwrap();
     }
 
     #[test]

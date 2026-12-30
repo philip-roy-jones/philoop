@@ -337,6 +337,12 @@ impl Studio {
         if let Some(id) = ev.session {
             self.agent_event(id, &mut ev);
         }
+        if let (Some(win), Some(error)) = (&ev.rejected_preset, &ev.error) {
+            self.plugin_problem(win, error.clone());
+            if !ev.direct {
+                return;
+            }
+        }
         if ev.direct && !self.page_reply(&mut ev) {
             return;
         }
@@ -444,13 +450,11 @@ impl Studio {
                 }
             } else if let Some(previous) = prev_song.as_deref() {
                 self.agent.record(previous, &s, ev.status.as_deref());
+                self.follow_agent_views(previous, &s);
             }
             self.order
                 .retain(|n| s.regions.iter().any(|r| &r.name == n));
             self.song = Some(Arc::new(s));
-            if let (Some(previous), Some(current)) = (prev_song.as_deref(), self.song.clone()) {
-                self.follow_agent_views(previous, &current);
-            }
             if ev.opened {
                 self.restore_sessions(ev.untitled_backup.as_deref());
             }
@@ -481,6 +485,9 @@ impl Studio {
         }
         if ev.saved_plugin.is_some() {
             self.editor.browser.refresh_library();
+        }
+        if ev.saved_preset.is_some() {
+            self.refresh_presets();
         }
         if let Some(e) = ev.error {
             if ev.load_id.is_some() || ev.save_finished {
@@ -648,6 +655,7 @@ impl Studio {
     fn draw(&mut self, ctx: &Context) {
         self.input(ctx);
         self.receive();
+        self.poll_plugin_editors(ctx);
         self.standby();
         self.note_tick(ctx);
         if !self.close_pending() {
@@ -763,6 +771,16 @@ impl Studio {
 }
 
 fn main() -> eframe::Result {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|s| s == "--pact-editor")
+    {
+        if let Err(err) = editor::webview::run() {
+            eprintln!("{err:#}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     if std::env::args_os()
         .nth(1)
         .is_some_and(|s| s == "--inspect-native")

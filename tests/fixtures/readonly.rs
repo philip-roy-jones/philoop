@@ -1,9 +1,9 @@
-use philoop_engine::pact::{lang, spec::PluginBundle};
+use philoop_engine::pact::spec::PluginBundle;
 
-pub fn bundle(source: &str, key: &str) -> PluginBundle {
-    let mut core = lang::compile(source).unwrap();
+pub fn bundle(mut core: PluginBundle, key: &str) -> PluginBundle {
+    let mut wasm = core.decode_wasm().unwrap();
     let old = serde_json::to_vec(&core.manifest).unwrap();
-    let offset = core.wasm.windows(old.len()).position(|w| w == old).unwrap();
+    let offset = wasm.windows(old.len()).position(|w| w == old).unwrap();
     core.manifest
         .params
         .iter_mut()
@@ -12,6 +12,6 @@ pub fn bundle(source: &str, key: &str) -> PluginBundle {
         .readonly = true;
     let mut new = serde_json::to_vec(&core.manifest).unwrap();
     new.push(b' ');
-    core.wasm[offset..offset + old.len()].copy_from_slice(&new);
-    PluginBundle::from_wasm(core.manifest, &core.wasm).unwrap()
+    wasm[offset..offset + old.len()].copy_from_slice(&new);
+    PluginBundle::from_wasm(core.manifest, &wasm).unwrap()
 }

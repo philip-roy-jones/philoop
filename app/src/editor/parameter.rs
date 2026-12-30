@@ -56,6 +56,7 @@ enum Source {
     Controls {
         track: String,
         params: BTreeMap<String, (BoundParameter, Movement)>,
+        editor: Option<Win>,
     },
 }
 
@@ -66,6 +67,13 @@ pub(crate) struct Gesture {
 }
 
 impl Gesture {
+    pub(crate) fn webview(&self) -> Option<&Win> {
+        match &self.source {
+            Source::Controls { editor, .. } => editor.as_ref(),
+            _ => None,
+        }
+    }
+
     fn new(source: Source) -> Self {
         Self {
             id: uuid::Uuid::new_v4().to_string(),
@@ -521,6 +529,7 @@ impl Studio {
                         control: target,
                     }],
                     commit,
+                    None,
                 );
             }
             return true;
@@ -706,7 +715,7 @@ impl Studio {
                 let control = resolve(&d.score, track, &parameter).ok()??;
                 Some(curve.record(&control, &held.points))
             }
-            Source::Controls { track, params } => params
+            Source::Controls { track, params, .. } => params
                 .values()
                 .find(|(control, held)| linked(track, &control.spec.key, held))
                 .map(|(control, held)| curve.record(control, &held.points)),
@@ -725,6 +734,7 @@ impl Studio {
             Source::Controls {
                 track: owner,
                 params,
+                ..
             } if owner == track => &params.get(parameter)?.1,
             _ => return None,
         };
@@ -737,12 +747,13 @@ impl Studio {
         track: &str,
         changes: &[ControlChange],
         commit: bool,
+        editor: Option<&Win>,
     ) {
         if self.suppressed || self.reloading || self.pages.needs_refresh || self.editing_paused() {
             self.cancel_preview();
             return;
         }
-        let tick = self.playing().then(|| self.position_tick(d));
+        let tick = (self.playing() && self.automation_armed()).then(|| self.position_tick(d));
         if tick.is_some() && self.gesture.is_none() {
             for change in changes {
                 self.open_automation(track.into(), change.control.spec.key.clone());
@@ -752,16 +763,18 @@ impl Studio {
             Gesture::new(Source::Controls {
                 track: track.into(),
                 params: BTreeMap::new(),
+                editor: editor.cloned(),
             })
         });
         let Source::Controls {
             track: owner,
             params,
+            editor: source,
         } = &mut held.source
         else {
             return;
         };
-        if track != owner {
+        if track != owner || editor != source.as_ref() {
             return;
         }
         let mut edits = Vec::new();

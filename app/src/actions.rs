@@ -92,6 +92,13 @@ impl Studio {
                         self.exporting = false;
                         self.status = "WAV export cancelled".into();
                     }
+                    if let Some(win) = authoring_bridge::preset_window(&cmd) {
+                        self.plugin_problem(
+                            &win,
+                            "Wait for the current edit to finish, then try again.".into(),
+                        );
+                        return;
+                    }
                     let message = "Finish the edit and wait for it to save. Stop playback before switching songs.";
                     if let Some(id) = session {
                         self.bridge.revoke_session(id);
@@ -149,6 +156,7 @@ impl Studio {
                 }));
             }
         }
+        self.editor.plugins.feedback = update.feedback;
         if let Some(levels) = update.levels {
             let now = self.ctx.input(|i| i.time);
             self.editor.meters.hear(levels, now);
@@ -183,21 +191,29 @@ impl Studio {
         control.generation = update.generation;
         control.received = update.serial;
         control.pending = state["pending"].as_u64().unwrap_or_default() as usize;
-        let current = update.playback_epoch == Some(control.epoch());
+        let epoch = control.epoch();
+        let current = update.playback_epoch == Some(epoch);
+        let interrupted = |at| at == epoch && control.play_epoch != Some(epoch);
+        let disconnected = update.output_lost.is_some_and(interrupted);
+        let failed = update
+            .playback_error
+            .as_ref()
+            .is_some_and(|(at, _)| interrupted(*at));
         let moved = update.serial >= control.moved;
-        if generation_changed {
-            if !following || update.error.is_some() {
-                self.abort();
-            }
-            if !current && self.playing() && !self.play_pending() {
-                self.stop()
-            }
+        if generation_changed && (!following || update.error.is_some()) {
+            self.abort();
         }
-        if current {
+        if (failed || (generation_changed && !current)) && self.playing() && !self.play_pending() {
+            self.stop();
+        }
+        if disconnected {
+            self.interrupt_playback();
+        } else if current && state["failed"] != true {
             self.update_playback(&state, moved);
         }
         let mut refresh = !following
             && (update.reset
+                || !update.confirmed.is_empty()
                 || (update.external && self.song.as_ref().is_some_and(|s| s.pages.is_some())));
         let mut changes = vec![];
         let Some(song) = self.song.as_mut().and_then(Arc::get_mut) else {
@@ -244,11 +260,17 @@ impl Studio {
             self.agent.change(format!("{who}\n{}", changes.join("\n")));
         }
         if (refresh || (update.external && self.reloading && self.projection_token != song.token))
+            && state["pending"] == 0
             && state["blocked"] != true
         {
             self.refresh_projection();
         }
-        if let Some(error) = update.error {
+        let error = match (update.error, update.playback_error) {
+            (Some(edit), Some((_, playback))) => Some(format!("{edit}\n{playback}")),
+            (None, Some((_, playback))) => Some(playback),
+            (edit, None) => edit,
+        };
+        if let Some(error) = error {
             if !update.drafts.is_null() {
                 self.save_label = "Check changes".into();
             }
@@ -332,6 +354,9 @@ impl Studio {
     pub fn urgent_input(&mut self, ctx: &Context, input: &mut RawInput) {
         use eframe::egui::Event;
         self.editor.windows.paused = self.editing_paused();
+        if !self.editor.windows.paused {
+            self.route_plugin_input(ctx, input);
+        }
         self.editor.windows.keys(ctx, input);
         self.reference_epoch =
             if input.focused && !self.playing() && !self.agent.busy() && !self.opening() {
@@ -456,14 +481,19 @@ impl Studio {
             self.tempo.cancel();
             self.suppressed = true;
         }
-        if (lost || escape || self.dialog != Dialog::None || self.opening())
-            && self.gesture.is_some()
-        {
+        if self.gesture.as_ref().is_some_and(|g| {
+            (lost && g.webview().is_none())
+                || escape
+                || self.dialog != Dialog::None
+                || self.opening()
+        }) {
             self.abort();
         }
     }
     pub fn end_input(&mut self, ctx: &Context) {
-        if self.gesture.is_some() && !ctx.input(|i| i.pointer.primary_down()) {
+        if self.gesture.as_ref().is_some_and(|g| g.webview().is_none())
+            && !ctx.input(|i| i.pointer.primary_down())
+        {
             self.abort();
         }
         if !ctx.input(|i| i.pointer.any_down()) {

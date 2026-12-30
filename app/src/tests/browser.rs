@@ -581,32 +581,14 @@ fn pact_and_sampler_drops_replace_only_the_instrument_and_respect_track_kind() {
     let mut d = super::pages::open();
     front(&mut d, crate::editor::Pane::Playlist);
     let library = tempfile::tempdir().unwrap();
-    for (file, source) in [
-        (
-            "pulse.pact",
-            r#"plugin "Pulse" { id: "org.philoop.test.pulse", kind: instrument, voices: 4, tail: 0, }
-          voice { fn render(note: Note) -> (f32, f32) { let y = note.velocity * 0.1; (y, y) } }
-          fn process(l: f32, r: f32) -> (f32, f32) { (l, r) }"#,
-        ),
-        (
-            "half.pact",
-            r#"plugin "Half" { id: "org.philoop.test.half", kind: effect, }
-          fn process(l: f32, r: f32) -> (f32, f32) { (l*0.5, r*0.5) }"#,
-        ),
-    ] {
-        let compiled = philoop_engine::pact::lang::compile(source).unwrap();
-        std::fs::write(
-            library.path().join(file),
-            serde_json::to_vec(&compiled.bundle).unwrap(),
-        )
-        .unwrap();
-    }
+    std::fs::write(library.path().join("acid-sub.pact"), super::pact::SYNTH).unwrap();
+    std::fs::write(library.path().join("gain-drive.pact"), super::pact::FX).unwrap();
     wav(&library.path().join("Clap.wav"));
     d.app.add_place(library.path().to_owned());
     d.frame(vec![]);
     let to = d.app.playlist_spot(8, 100.);
-    load(&mut d, "pulse.pact", to);
-    assert_eq!(data(&d).view.tracks[7].name, "Pulse");
+    load(&mut d, "acid-sub.pact", to);
+    assert_eq!(data(&d).view.tracks[7].name, "Acid Sub");
     assert_eq!(
         d.app.song.as_ref().unwrap().tracks[8].id,
         data(&d).view.tracks[7].id
@@ -614,15 +596,15 @@ fn pact_and_sampler_drops_replace_only_the_instrument_and_respect_track_kind() {
     undo(&mut d);
     let original = d.reference();
     let to = d.app.playlist_spot(4, 1200.);
-    load(&mut d, "pulse.pact", to);
+    load(&mut d, "acid-sub.pact", to);
     let keys = &data(&d).view.tracks[3];
-    assert_eq!(keys.instrument.as_ref().unwrap().label, "Pulse");
+    assert_eq!(keys.instrument.as_ref().unwrap().label, "Acid Sub");
     assert_eq!(keys.strip.effects[0].0, "colour");
     assert_eq!(data(&d).view.clips.len(), 32);
     assert_ne!(original, d.reference());
     hear(&mut d);
     let header = at(&d, "track-keys");
-    load(&mut d, "half.pact", header);
+    load(&mut d, "gain-drive.pact", header);
     assert_eq!(data(&d).view.tracks[3].strip.effects.len(), 2);
     hear(&mut d);
     undo(&mut d);

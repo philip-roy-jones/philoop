@@ -2471,9 +2471,10 @@ fn standalone_curve_links_resolve_plugin_parameters_and_follow_replaced_samples(
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("targets.phlp");
     let mut desk = Desk::default();
-    let source = desk.request(&json!({"op":"describe"}), false)?["pact_language"]
-        ["example_instrument"]
-        .clone();
+    let synth = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../tests/fixtures/pact/acid-sub.pact"
+    );
     let start = desk.request(&json!({"op":"new","path":path}), false)?;
     let sample = dir.path().join("quiet.wav");
     std::fs::write(&sample, fixture::wav(&[[0.25; 2]; 2400])?)?;
@@ -2482,7 +2483,7 @@ fn standalone_curve_links_resolve_plugin_parameters_and_follow_replaced_samples(
         &start,
         json!([
             {"op":"load_sample","track":"sampler","file":sample},
-            {"op":"add_track","kind":"instrument","id":"synth","pact_source":source},
+            {"op":"add_track","kind":"instrument","id":"synth","pact_file":synth},
             {"op":"add_automation","id":"4"},
             {"op":"link_automation","id":"4","track":"sampler","parameter":"sampler/normalize"},
             {"op":"link_automation","id":"4","track":"synth","parameter":"instrument/filter/cutoff"}

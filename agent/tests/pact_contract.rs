@@ -20,35 +20,11 @@ mod readonly;
 const FRAMES: usize = 8192;
 type Stereo = Vec<[f32; 2]>;
 
-const SYNTH: &str = r#"
-plugin "Signal" { id: "org.philoop.test.signal", kind: instrument, voices: 2, }
-voice {
-    let phase: f32 = 0.0;
-    fn render(note: Note) -> (f32, f32) {
-        phase = wrap(phase + note.hz * inv_sample_rate);
-        let y = sine(phase) * note.gate * 0.5;
-        (y, y * 0.5)
-    }
-}
-"#;
-const FX: &str = r#"
-plugin "Level" { id: "org.philoop.test.level", kind: effect, }
-"#;
-const CONTROLS: &str = r#"
-param tone: pct = 0.25 (0.0..1.0)
-param bright: bool = false
-param mode: int = 0 (0..1, labels: ["Low", "High"])
-param gain: pct = 0.75 (0.0..1.0)
-fn process(l: f32, r: f32) -> (f32, f32) {
-    let a = if bright { 0.25 } else { 0.0 };
-    let b = if mode == 1 { 0.25 } else { 0.0 };
-    let g = gain * (0.5 + tone + a + b);
-    (l * g, r * g)
-}
-"#;
+const SYNTH: &str = include_str!("../../tests/fixtures/pact/signal.pact");
+const FX: &str = include_str!("../../tests/fixtures/pact/level.pact");
 
 fn matching(plugin: &str) -> Result<PluginBundle> {
-    let mut bundle = readonly::bundle(&format!("{plugin}{CONTROLS}"), "tone");
+    let mut bundle = readonly::bundle(serde_json::from_str(plugin)?, "tone");
     let mut wasm = bundle.decode_wasm().unwrap();
     let old = serde_json::to_vec(&bundle.manifest)?;
     let pos = wasm.windows(old.len()).position(|w| w == old).unwrap();
@@ -589,11 +565,17 @@ fn host_filters_changes_without_losing_writable_events() -> Result<()> {
 }
 
 fn pair(guest_readonly: bool, tag: &str) -> (PluginBundle, PluginBundle) {
-    let source = format!("{SYNTH}{CONTROLS}").replace("test.signal", &format!("test.signal-{tag}"));
+    let bundle: PluginBundle = serde_json::from_str(SYNTH).unwrap();
+    let mut wasm = bundle.decode_wasm().unwrap();
+    // EXTERNAL: An empty Wasm custom section with a distinct name gives each test its own cache key.
+    assert!(tag.len() < 127);
+    wasm.extend([0, tag.len() as u8 + 1, tag.len() as u8]);
+    wasm.extend_from_slice(tag.as_bytes());
+    let bundle = PluginBundle::from_wasm(bundle.manifest, &wasm).unwrap();
     let good = if guest_readonly {
-        readonly::bundle(&source, "tone")
+        readonly::bundle(bundle, "tone")
     } else {
-        pact::lang::compile(&source).unwrap().bundle
+        bundle
     };
     let mut bad = good.clone();
     let tone = bad

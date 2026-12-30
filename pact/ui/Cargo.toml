@@ -1,0 +1,22 @@
+[package]
+name = "pact-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Portable PACT preset editor and isolated input surface"
+
+[features]
+default = ["native-files"]
+native-files = ["dep:rfd"]
+
+[dependencies]
+anyhow = "1"
+egui = { version = "0.31.1", default-features = false }
+pact-host.workspace = true
+rfd = { version = "0.15", optional = true }
+
+[dev-dependencies]
+egui = { version = "0.31.1", features = ["default_fonts"] }
+serde_json = "1"
+tempfile = "3"

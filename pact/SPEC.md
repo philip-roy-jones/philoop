@@ -1,19 +1,18 @@
-# Portable Audio Core Technology (PACT) v1 Specification
+# Portable Audio Core Technology (PACT) Specification
 
-**Status:** Draft v1 (implemented in `pact-spec`, `pact-host`, `pact-lang`)  
-**Scope:** Sandboxed, deterministic, cross-platform headless WebAssembly (`wasm32`) binary audio plugin format, positioned as a sibling to VST3, CLAP, and AU, natively implementing **OAC (Open Audio Control) v1**.
+This draft defines DSP ABI **v1** and the **`pact.bundle/2`** package. A plugin contains a portable WebAssembly (`wasm32`) audio processor and can include a web editor. The processor, editor and agents share a manifest of parameters and plugin actions.
 
 ---
 
 ## 1. Design Goals
 
 1. **Vibe-Code & Sandbox Safe:** Every DSP core runs inside a strict `wasm32` Cranelift JIT sandbox. Out-of-bounds memory access, integer divide-by-zero, infinite loops (epoch watchdog), memory bombs (`ResourceLimiter`), and `NaN`/denormal outputs are trapped or sanitized without ever crashing the host DAW or glitching the OS audio thread.
-2. **Zero External Compiler Required (`pact-lang`):** Hosts can embed the pure-Rust `pact-lang` compiler to compile PACT DSP source directly into a `<10 KB` `.wasm` binary in `<1 ms` with structured JSON diagnostics (`line`, `col`, `message`, `suggestion`). External developers can also compile to PACT ABI v1 from Rust, C, C++, Zig, or Faust.
+2. **Language-independent DSP.** A plugin author can use any toolchain that produces a `wasm32` module conforming to the PACT ABI. The module exposes its manifest through `pact_describe`. Musicians can load and play the compiled bundle without installing the author's toolchain.
 3. **Optional Project Portability (`redistributable` & `CoreRef`):**
-   - When `redistributable: true` (default for custom, open, vibe-coded, and promo cores), the self-contained `.pact` bundle embeds directly inside a DAW project (e.g., `Plugins/<slug>.pact` inside `.phlp`) and plays bit-identically on Windows, macOS, and Linux with zero installation.
+   - When `redistributable: true` (default for custom, open, vibe-coded, and promo cores), the self-contained `.pact` bundle embeds directly inside a DAW project (e.g., `Plugins/<slug>.pact` inside `.phlp`). A PACT host can play the project on Windows, macOS, and Linux without a separate plugin installation.
    - When `redistributable: false` (commercial/licensed indie cores installed locally), hosts store a lightweight `CoreRef` (`id`, `version`, `wasm_sha256`, optional `frozen_stem`) instead of copying the binary into shared projects.
-4. **Deterministic & Bit-Identical:** For the same inputs, host information and parameters, a core produces bit-identical output in live playback, offline rendering and on every OS, whatever block sizes the host chooses. This rests on `NaN` canonicalization, the deterministic `"pact_math"` imports, no wall clock or WASI, and the per-frame position rule of §4.4. A core that changes its DSP between the realtime and offline render modes (§4.5) gives up identity between those modes by design, so a host that compares a performance with a render renders it in the same mode.
-5. **Mandatory Modular Style (`theme`) & Optional Monolithic Faceplate (`FaceplateSpec`):** DSP cores remain pure sandboxed `.wasm` with zero OS GUI syscalls. Every PACT v1 bundle **MUST** include a validated modular OAC Layer 3 `theme` (`ThemeSpec` — palette, gradient stops, recessed screen tone, glow, and modular knob/control skins). That single `theme` is the sole styling source of truth for **both** the plugin's optional monolithic `ui` (`FaceplateSpec`) and any dynamic OAC Agent View (`ViewSpec`) rendered by an OAC-compatible DAW. Headless cores without `ui` fall back cleanly to the host's Stock UI, while **OAC** remains strictly the AI-agent control & dynamic micro-UI layer.
+4. **Consistent timing and playback.** A core should preserve event timing and sound when the host splits the same performance into different block sizes (§4.4). PACT does not require bit-identical audio across processors, operating systems, block sizes or render modes. Hosts may use the processor's native NaN handling. Cores should avoid relying on the bit pattern of an intermediate NaN and must produce finite audio samples.
+5. **Plugin-owned editors.** The plugin author defines the controls, appearance and interactions in HTML, CSS and JavaScript. The host supplies the WebView and the `window.pact` bridge to the plugin instance. A core MUST work with the editor closed or absent, including during offline rendering.
 
 ---
 
@@ -38,7 +37,7 @@ A valid PACT v1 `.wasm` module:
 | `memory` | exported linear memory | Shared audio/event/JSON buffer memory. |
 | `pact_abi_version` | `() -> u32` | MUST return `1`. |
 | `pact_io_base` | `() -> u32` | Byte offset where host-owned I/O arena starts (8-byte aligned). A core that exports `pact_alloc` need not export it. |
-| `pact_describe` | `(out_ptr: u32, out_cap: u32) -> i32` | If `out_cap < len`, return required byte length `len` without writing; otherwise write UTF-8 OAC `Manifest` JSON into `out_ptr` and return `len`. |
+| `pact_describe` | `(out_ptr: u32, out_cap: u32) -> i32` | If `out_cap < len`, return required byte length `len` without writing; otherwise write UTF-8 PACT `Manifest` JSON into `out_ptr` and return `len`. |
 | `pact_init` | `(sample_rate: f64, max_block_frames: u32, in_channels: u32, out_channels: u32) -> i32` | Initialize DSP state for `sample_rate`, `max_block_frames`, and active channel counts. Return `0` on success. |
 | `pact_reset` | `() -> ()` | Clear filter/delay/voice state for seek/restart determinism. |
 | `pact_process` | `(in_ptr: u32, out_ptr: u32, frames: u32, ev_ptr: u32, ev_count: u32) -> i32` | Process planar non-interleaved `f32` buffers (`ch * frames * 4` bytes) and `ev_count` packed 24-byte events (§5). Return `0` on success. |
@@ -55,7 +54,7 @@ A valid PACT v1 `.wasm` module:
 | `pact_get_state` | `(out_ptr: u32, out_cap: u32) -> i32` | Serialize full structured JSON state (`<= 4 MiB`); if `out_cap < len`, return `len`. |
 | `pact_set_state` | `(in_ptr: u32, in_len: u32) -> i32` | Restore full structured JSON state atomically. |
 | `pact_read_telemetry` | `(id: u32, out_ptr: u32, max_floats: u32) -> i32` | Copy up to `max_floats` `f32` telemetry values into `out_ptr`; return float count. |
-| `pact_invoke_tool` | `(name_ptr: u32, name_len: u32, args_ptr: u32, args_len: u32, out_ptr: u32, out_cap: u32) -> i32` | Execute semantic OAC tool with UTF-8 JSON args; write UTF-8 JSON reply to `out_ptr`. |
+| `pact_invoke_tool` | `(name_ptr: u32, name_len: u32, args_ptr: u32, args_len: u32, out_ptr: u32, out_cap: u32) -> i32` | Run the named plugin tool with UTF-8 JSON arguments and write its UTF-8 JSON reply to `out_ptr`. |
 | `pact_set_transport` | `(info_ptr: u32, info_len: u32) -> ()` | Receive the host's transport for the next block, a 128-byte record (§4.2). The record stays valid until the next `pact_set_transport`. |
 | `pact_set_render_mode` | `(mode: u32) -> i32` | Learn whether the host plays in real time (`0`) or renders offline (`1`) (§4.5). Return `0`, or `ERR_INVALID_ARG` for an unknown mode. |
 | `pact_set_track_info` | `(info_ptr: u32, info_len: u32) -> ()` | Learn about the track the core is on, a 280-byte record (§4.6). The record is valid only during the call. |
@@ -162,6 +161,8 @@ With `HAS_SECONDS_TIMELINE`, frame `f` is at `seconds + f / sample_rate` seconds
 
 A core MUST accept both modes. It MAY use them, for example to raise its oversampling offline. A host calls `pact_set_render_mode` before the first block and between blocks whenever the mode changes. Without the call a core assumes `RENDER_REALTIME`. The transport's `IS_OFFLINE` flag always matches the last mode given.
 
+When comparing a performance with a render, use the same mode for both so that the core applies the same quality settings.
+
 ### 4.6 Track Information (280 bytes, little-endian)
 
 | Offset | Type | Field | Valid when |
@@ -221,36 +222,44 @@ Expression IDs: `0` volume, `1` pan, `2` tuning in semitones, `3` vibrato, `4` b
 
 ---
 
-## 6. Portable Bundle Format (`.pact`, `pact.bundle/1`)
+## 6. Portable Bundle Format (`.pact`, `pact.bundle/2`)
 
-Decoding checks the package without executing Wasm. When opening a song or using a bundle, the host checks each wrapper against the sandboxed `pact_describe` result, including when the Wasm is cached. The plugin ID, category, audio bus layout, latency, tail and parameter contract must agree. Match parameters by ID and require the same key, kind, bounds, curve, units, labels and behavior flags. A preset may change display names, presentation, order and valid defaults without recompiling the core. A disagreement rejects the bundle before DSP initialization or state restoration.
+A `.pact` file is a self-contained JSON object. `pact.bundle/2` replaces the previous package format. The DSP ABI stays at version 1. Philoop accepts a maximum of 32 MiB for the complete serialized file, including base64 expansion, metadata and any editor.
+
+Decoding checks the manifest, Wasm checksum and every editor resource without executing plugin code. When opening a song or using a bundle, the host checks each wrapper against the sandboxed `pact_describe` result, including when the Wasm is cached. The plugin ID, category, audio bus layout, latency, tail and parameter contract must agree. Match parameters by ID and require the same key, kind, bounds, curve, units, labels and behavior flags. A preset may change display names, presentation, order and valid defaults without recompiling the core. A disagreement rejects the bundle before DSP initialization or state restoration.
+
+This example shows the package structure with placeholders for encoded bytes and their hashes.
 
 ```json
 {
-  "format": "pact.bundle/1",
-  "manifest": { "...OAC v1 Manifest..." },
+  "format": "pact.bundle/2",
+  "manifest": {
+    "id": "org.example.acid-sub",
+    "name": "Acid Sub",
+    "category": "instrument",
+    "audio_outputs": [{ "name": "Main", "channels": 2, "main": true }],
+    "params": [
+      { "id": 0, "key": "filter/cutoff", "name": "Cutoff", "unit": "Hz", "min": 40, "max": 18000, "default": 1200, "curve": "log" },
+      { "id": 1, "key": "tone/drive", "name": "Drive", "unit": "dB", "min": 0, "max": 24, "default": 2 }
+    ],
+    "telemetry": [{ "id": 0, "key": "peak", "name": "Peak", "kind": "meter", "len": 2 }],
+    "tools": [{ "name": "brighten", "description": "Raise cutoff and drive", "input_schema": { "type": "object" } }]
+  },
   "wasm_sha256": "<64-char lowercase hex SHA-256 of decoded wasm bytes>",
   "wasm_b64": "<standard base64-encoded .wasm binary>",
   "redistributable": true,
-  "source_language": "pact",
-  "source": "plugin \"Acid Sub\" { ... }",
-  "theme": {
-    "id": "org.pact.acid-sub.theme",
-    "name": "Acid Sub",
-    "palette": { "background": "#191e2a", "background_top": "#0f1219", "panel": "#1d2331", "screen": "#07090e", "border": "#30394d", "accent": "#ff6b2b", "accent_secondary": "#ffc145", "text": "#eef2f8", "muted": "#8a95aa", "warn": "#e25d5d", "meter_low": "#4ec26b", "meter_mid": "#ffc145", "meter_high": "#e25050", "glow": true },
-    "default_control": { "cap": "hardware", "sweep_degrees": 270, "arc_width": 3.0, "tick_marks": true, "corner_radius": 8.0 }
-  },
   "default_state": { "params": { "filter/cutoff": 2400.0 } },
-  "ui": {
-    "width": 540,
-    "header": { "title": "ACID SUB", "subtitle": "SUB-BASS ENGINE", "meter": "peak" },
-    "body": { "type": "column", "gap": 10, "children": [ "..." ] }
-  },
-  "assets": {
-    "ir/hall": { "mime": "audio/wav", "sha256": "...", "data_b64": "..." }
+  "editor": {
+    "files": {
+      "index.html": { "mime": "text/html", "sha256": "<sha256>", "data_b64": "<base64>" },
+      "agent-view.js": { "mime": "text/javascript", "sha256": "<sha256>", "data_b64": "<base64>" },
+      "js/main.js": { "mime": "text/javascript", "sha256": "<sha256>", "data_b64": "<base64>" }
+    }
   }
 }
 ```
+
+The optional `source` and `source_language` fields preserve authoring metadata. Philoop runs the compiled WebAssembly module. The optional `default_state` applies before song-specific state and parameter overrides.
 
 When `redistributable == false`, hosts reference the locally installed plugin in project files using `CoreRef`:
 
@@ -263,87 +272,85 @@ When `redistributable == false`, hosts reference the locally installed plugin in
 }
 ```
 
----
+### 6.1 Plugin manifest
 
-## 7. Embedded `pact-lang` DSP Language Reference
+The bundle’s `manifest` and the core’s `pact_describe` use the same [Manifest](spec/src/manifest.rs). It identifies the plugin by `id`, `name` and `category` (`instrument`, `effect` or `utility`). Audio buses specify a name, channel count and optional `main` flag. Latency and tail lengths are in samples.
 
-`pact-lang` compiles directly to PACT ABI v1 `.wasm` in pure Rust with zero external toolchains.
+- **Parameters** have a unique numeric `id` for DSP events and a stable `key` for controls and automation. Supply `name`, `min`, `max` and `default` in plain units. Optional fields include `unit`, `group`, `kind` (`float`, `int`, `bool` or `enum` with `labels`), `automatable`, `modulatable` and `readonly`. The `curve` maps normalized control travel to plain values. Choose `linear` (default), `log` or `exp` with positive bounds, or `skew` with a power exponent in `skew`.
+- **Telemetry** streams have an `id`, `key`, `name`, `kind` and `len` of 1 to 4096 floats. Kinds are `meter`, `curve`, `scope`, `spectrum`, `voices` and `scalar`.
+- **Tools** describe named plugin operations with a unique `name`, a `description` and an optional JSON Schema in `input_schema`. A button and an agent can call the same tool through the host. A plugin can also describe its structured state in `state_schema`.
 
-```text
-plugin "Warm Sub" {
-    id: "org.pact.examples.warm-sub",
-    kind: instrument,   // instrument | effect | utility
-    voices: 8,          // auto polyphonic allocator + oldest-releasing voice stealing
-    tail: 4800,
-}
+### 6.2 Web editors
 
-param cutoff: hz = 900.0 (40.0..18000.0, log, group: "Filter")
-param drive:  db = 2.0   (0.0..24.0, group: "Tone")
-telemetry peak: meter[2] ("Peak")
+An editor is optional. When a musician opens one, Philoop creates a separate window and loads the plugin's `index.html` in the system WebView. The plugin supplies the entire control surface. Closing the window leaves audio processing and song state intact. Each time the editor opens it should initialize its controls from the host. A plugin without an editor remains available for playback, automation, export and agent control.
 
-voice {
-    let phase: f32 = 0.0;
-    let env: Adsr;
-    let filt: Svf;
+The [bundle implementation](spec/src/bundle.rs) defines the resource contract.
 
-    fn render(note: Note) -> (f32, f32) {
-        let dt = note.hz * inv_sample_rate;
-        phase = wrap(phase + dt);
-        let osc = saw_blep(phase, dt);
-        let g = env.tick(note.gate, 3.0, 25.0, 0.8, 80.0);
-        let y = filt.lowpass(tanh(osc * db_to_lin(drive)), cutoff, 0.25) * g * note.velocity * 0.4;
-        (y, y)
-    }
-}
+- `editor.files` maps relative paths to records containing `mime`, `sha256` (lowercase hex over the original file bytes) and `data_b64` (standard base64). Each editor MUST include nonempty UTF-8 files named `index.html` and `agent-view.js` at the root. The latter registers the plugin's [Agent View](#64-agent-view) renderer.
+- A site may contain up to 256 files totaling at most 16 MiB before base64 encoding. Each path is at most 256 bytes. Use ASCII letters, digits, `-`, `_`, `.` or `~` in names and separate directories with `/`. Empty segments, `.` and `..` are invalid.
+- Use lowercase extensions. Philoop accepts `.html`, `.css`, `.js`, `.mjs`, `.json`, `.wasm`, `.svg`, `.png`, `.jpg`, `.jpeg`, `.webp`, `.avif`, `.gif`, `.ico`, `.woff`, `.woff2`, `.ttf` and `.otf`. Text files, SVG and JSON MUST be UTF-8. The packager derives MIME types from extensions and the host verifies them when loading.
+- Use relative URLs such as `<script src="js/main.js"></script>` for local assets. Bundle dependencies in advance. Philoop's content security policy permits inline scripts and styles and disallows remote resources, frames and JavaScript `eval`.
 
-fn process(l: f32, r: f32) -> (f32, f32) {
-    // A gentle tremolo, once per quarter note of the song.
-    let wobble = 0.9 + 0.1 * sine(beat_phase(1.0));
-    emit(peak, l, r);
-    (l * wobble, r * wobble)
-}
+### 6.3 JavaScript bridge
 
-tool "brighten" ("Open filter and boost drive") {
-    cutoff = clamp(cutoff * arg("multiplier", 2.0), 40.0, 18000.0);
-    drive = clamp(drive + arg("drive_db", 6.0), 0.0, 24.0);
-}
+Philoop supplies `window.pact` before the entry page's scripts run. The bridge addresses the current plugin instance. It exposes no general-purpose host commands. Use manifest keys and plain parameter units. For example, a cutoff of 1200 Hz is `1200` even if the knob uses a logarithmic scale.
+
+| Method | Behavior |
+| --- | --- |
+| `getParameter(key)` | Synchronously read the current plain value as a number. |
+| `setParameter(key, value)` | Request a change to a writable parameter. Pass a finite number within the declared bounds. |
+| `beginEdit(key)` and `endEdit(key)` | Group the updates from a continuous gesture into one undo step. End the gesture on release, cancellation or focus loss. |
+| `onParameterChange(key, callback)` | Receive a plain number when a parameter changes. Returns an unsubscribe function. |
+| `onMessage(key, callback)` | Subscribe to a telemetry stream by its manifest key. The callback receives an array of numbers. Returns an unsubscribe function. |
+| `invokeTool(name, args)` | Request a manifest tool with a JSON object of arguments. The call is asynchronous and has no return payload. |
+| `onAgentView(callback)` | Register the required renderer in `agent-view.js`. The host supplies a selection object or `null` for the full editor. |
+| `closeAgentView()` | Request a return to the full editor. Wait for the host to deliver `null` before switching. |
+
+Philoop accepts up to 64 KiB per JSON message from the editor and up to 32 active telemetry streams per editor. The host can coalesce intermediate parameter updates and drop display updates when the editor falls behind. Use telemetry for display updates, leaving sample timing to the DSP.
+
+An editor for the instrument in §6 can subscribe to its stereo peak stream and invoke its `brighten` tool. The processor implements `pact_read_telemetry` and `pact_invoke_tool` for those features.
+
+```html
+<meter id="peak" min="0" max="1"></meter>
+<button id="brighten">Brighten</button>
+<script>
+  const peak = document.querySelector("#peak");
+  const unsubscribe = window.pact.onMessage("peak", ([left, right]) => {
+    peak.value = Math.max(left, right);
+  });
+  document.querySelector("#brighten").onclick = () => window.pact.invokeTool("brighten", {});
+  window.addEventListener("pagehide", unsubscribe);
+</script>
 ```
 
-### Built-In DSP Standard Library
-- **Oscillators & Math:** `saw_blep(phase, dt)`, `square_blep(phase, dt, pw)`, `tri(phase)`, `sine(phase)`, `noise()`, `wrap(x)`, `clamp(x, lo, hi)`, `lerp(a, b, t)`, `db_to_lin(db)`, `lin_to_db(x)`, `midi_to_hz(note)`, `sin`, `cos`, `tan`, `tanh`, `exp`, `exp2`, `ln`, `log2`, `pow`, `sqrt`, `abs`, `min`, `max`, `floor`, `ceil`, `sample_rate`, `inv_sample_rate`, `pi`, `tau`.
-- **Stateful Units:** `Svf` (`lowpass`, `highpass`, `bandpass`, `notch`), `Biquad` (`lowpass`, `highpass`, `bandpass`, `peak`, `lowshelf`, `highshelf`), `OnePole` (`lowpass`, `highpass`), `Adsr` (`tick(gate, a_ms, d_ms, sustain, r_ms)`), `Smooth` (`tick(target, ms)`), `EnvFollower` (`tick(x, a_ms, r_ms)`), `Delay(N)` (`write`, `read(samples)`), `Allpass(N)` (`tick(x, samples, coeff)`), and bounds-clamped fixed arrays `[f32; N]`.
+Agents can inspect the same instance with `plugin_inspect`, which reports `has_editor`, `active_view`, parameters and state. Use `plugin_set` or `plugin_tool` to make changes without opening a WebView.
 
-### Host Information
+### 6.4 Agent View
 
-Read-only `f32` values from the host information of §4, available everywhere a plugin's code runs. `beat`, `bar`, `bar_start`, `seconds` and `beat_phase` hold the values at the frame being processed in `process` and in a voice's `on_note` and `render`; every other value holds for the whole block. In a tool or in `track_changed` each holds its latest value. A value the host doesn't give holds its default.
+Every plugin with an editor MUST support Agent View. The agent chooses which parameters matter for a musical task. The plugin renders those controls in its own style using the same bindings and interaction behavior as the full editor. An audio-only bundle has no Agent View.
 
-| Identifier | Meaning | Default |
-| --- | --- | --- |
-| `playing`, `recording`, `looping`, `pre_roll`, `offline` | `1.0` while the transport plays, records, loops or is in a pre-roll, or while the host renders offline | `0.0` |
-| `tempo` | tempo in BPM | `120.0` |
-| `beat` | song position in quarter notes at this frame (§4.4). With a beats timeline but no tempo it holds `ppq_pos`. | `0.0` |
-| `bar`, `bar_start` | the bar at this frame: its number, and its start in quarter notes | `0.0` |
-| `time_sig_num`, `time_sig_den` | time signature | `4.0`, `4.0` (also for an invalid one) |
-| `seconds` | song position in seconds at this frame | `0.0` |
-| `loop_start`, `loop_end` | the loop range in quarter notes, while the transport loops | `0.0` |
-| `has_tempo`, `has_beats`, `has_seconds`, `has_time_sig`, `has_bar` | `1.0` when the host gives that value | `0.0` |
-| `on_audio`, `on_instrument`, `on_bus`, `on_return`, `on_master` | `1.0` on a track of that kind | `0.0` |
-| `track_red`, `track_green`, `track_blue`, `has_track_color` | the track's colour, `0.0..1.0` each, and whether the host gives it | `0.0` |
-| `track_channels` | the track's channel count | `0.0` |
+After `DOMContentLoaded`, the host loads `agent-view.js` once as a classic script in the existing editor page. Leave it out of the HTML script tags. The file MUST synchronously register one function with `window.pact.onAgentView`. Philoop calls it with the initial selection or `null` and again when the selection changes, including undo and redo. A missing or failing renderer prevents the editor from running. The audio processor remains independent.
 
-`beat_phase(period)` returns the position within a cycle of `period` quarter notes at this frame, from `0.0` up to but not including `1.0`, worked out in `f64` from §4.4. It keeps a tempo-synced oscillator exact late in long songs, where `beat` in `f32` loses precision.
+Use `plugin_inspect` to find parameter keys. For the instrument in §6, an agent could send the following request using the current project token.
 
-An optional `fn track_changed() { ... }` runs whenever the host sends track information, between blocks, and again after `pact_reset` once the host has sent it. It may assign `state` fields, for example to fall back to a fully wet mix on a return track. It may not assign parameters, and nothing may call it.
+```json
+{"op":"plugin_view","track":"bass","token":"<current token>","view":{"title":"Shape the bass","controls":[{"param":"filter/cutoff","group":"Tone","label":"Brightness"},{"param":"tone/drive","group":"Tone","label":"Grit"}]}}
+```
+
+The callback receives just the `view` object. Its `controls` array contains 1–32 distinct parameter keys in display order. Each entry requires `param` and can include a `label` and `group`. The title and any supplied labels and groups must be nonblank plain text of at most 120 characters without control characters. Insert these strings with `textContent` or the equivalent in your UI framework. The agent cannot supply executable code or styling through this API.
+
+Target an effect with `effect` in place of `track`. To clear a selection, send `"clear":true` in place of `view` or call `window.pact.closeAgentView()` in the plugin. The selection belongs to the song instance. Switching views is undoable and leaves DSP state, automation and the packaged plugin unchanged.
 
 ---
 
-## 8. Targeting PACT ABI v1 from Rust or C (Without `pact-lang`)
+## 7. Building and packaging a plugin
 
-External developers can compile any `no_std` Rust (`--target wasm32-unknown-unknown`) or C (`clang --target=wasm32 -nostdlib -Wl,--no-entry`) crate directly to PACT ABI v1:
+### 7.1 Compile a WebAssembly module
+
+Use a toolchain that can export the functions in §3 and restrict imports to the list in §2. For example, use `no_std` Rust with the `wasm32-unknown-unknown` target, or save the following stereo gain effect as `gain.c` and build it with the Clang command in the first line. This minimal example handles direct gain changes and omits sample-accurate automation.
 
 ```c
-// Minimal standalone C PACT v1 stereo gain effect:
-// clang --target=wasm32 -O3 -nostdlib -Wl,--no-entry -Wl,--export-dynamic gain.c -o gain.wasm
+// clang --target=wasm32 -O3 -mbulk-memory -nostdlib -Wl,--no-entry -Wl,--export-dynamic gain.c -o gain.wasm
 #include <stdint.h>
 
 extern unsigned char __heap_base;
@@ -398,4 +405,87 @@ int32_t pact_process(const float* in_buf, float* out_buf, uint32_t frames,
 }
 ```
 
-Wrap the resulting `.wasm` with `pact_spec::PluginBundle::from_wasm(manifest, &wasm)` (setting `redistributable: true` for portable bundling or `false` for locally installed commercial distribution) and any PACT-compatible DAW loads it natively.
+### 7.2 Add a web editor
+
+Save the following as `/work/ui/index.html` to control the gain processor in §7.1. The slider uses the same `gain` key and 0–2 range as the C manifest. A drag sends intermediate values as one gesture. An external edit or undo updates the slider through its subscription.
+
+```html
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Gain</title>
+<style>
+  body { color-scheme: dark; background: #24262a; color: white; font: 1rem system-ui; padding: 2rem }
+  input { display: block; width: 100%; margin: 1rem 0; accent-color: #adf7b1 }
+</style>
+<section id="focus" hidden>
+  <h1></h1>
+  <button id="back">Back to full editor</button>
+</section>
+<div id="group"></div>
+<label for="gain">Gain</label>
+<output for="gain"></output>
+<input type="range" id="gain" min="0" max="2" step="0.01">
+<script>
+  const host = window.pact;
+  const slider = document.querySelector("#gain");
+  const output = document.querySelector("output");
+  let editing = false;
+
+  function show(value) {
+    slider.value = value;
+    output.value = Math.round(value * 100) + "%";
+  }
+  show(host.getParameter("gain"));
+  host.onParameterChange("gain", value => {
+    if (!editing) show(value);
+  });
+  slider.oninput = () => {
+    if (!editing) host.beginEdit("gain");
+    editing = true;
+    show(slider.valueAsNumber);
+    host.setParameter("gain", slider.valueAsNumber);
+  };
+  function finish() {
+    if (editing) host.endEdit("gain");
+    editing = false;
+  }
+  slider.onchange = slider.onpointercancel = slider.onblur = finish;
+</script>
+</html>
+```
+
+Save this script as `/work/ui/agent-view.js`. The focused editor keeps the existing slider, its current value and all its event handlers. For a larger plugin, use `view.controls` to select and order the corresponding components.
+
+```js
+document.querySelector("#back").onclick = () => window.pact.closeAgentView();
+window.pact.onAgentView(view => {
+  const control = view?.controls[0];
+  document.querySelector("#focus").hidden = !view;
+  document.querySelector("#focus h1").textContent = view?.title ?? "";
+  document.querySelector("#group").textContent = control?.group ?? "";
+  document.querySelector("label[for=gain]").textContent = control?.label ?? "Gain";
+});
+```
+
+### 7.3 Package and load the plugin
+
+Send one JSON object per line to `philoop-agent`. Substitute absolute paths on your system. On Windows, paths such as `C:/work/gain.wasm` work in JSON.
+
+```json
+{"op":"pact_pack","wasm_file":"/work/gain.wasm","editor_dir":"/work/ui","out":"/work/gain.pact"}
+```
+
+`pact_pack` works without an open song. It checks the module in the PACT host, reads its manifest and packages the Wasm and editor resources together. Use a dedicated `editor_dir` containing only the files to ship. The packager visits subdirectories recursively, allowing up to 256 subdirectories. It rejects links, Windows reparse points and paths containing `..` segments. Omit `editor_dir` for an audio-only plugin.
+
+The destination must be a new `.pact` file in an existing folder. The reply includes `manifest`, `has_editor`, `wasm_bytes`, `wasm_sha256`, `path` and the complete `bundle`. Omit `out` to receive the bundle without writing a file.
+
+To import the effect into an open song, substitute its current token and a track ID.
+
+```json
+{"op":"add_effect","track":"bass","token":"<current token>","pact_file":"/work/gain.pact"}
+```
+
+For an instrument, use `pact_file` on `add_track` with `kind: "instrument"` or on `instrument`. A prebuilt `.pact` file needs no packaging step. To update the editor, package the same Wasm module with the new editor files. To update the processor, recompile the Wasm and package a new file.
+
+Rust tools can construct a bundle with `pact_spec::PluginBundle::from_wasm(manifest, &wasm)`. To include an editor, assign `bundle.editor = Some(pact_spec::WebEditor::from_files(files)?)`, where `files` is a `BTreeMap<String, Vec<u8>>` of relative paths and raw bytes.
