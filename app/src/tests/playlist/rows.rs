@@ -1,6 +1,54 @@
 use super::*;
 
 #[test]
+fn instrument_audio_and_automation_headers_align_their_labels_and_lights() {
+    let mut d = open();
+    let height = spot(&d, 2, 0.).y - spot(&d, 1, 0.).y;
+    for op in [
+        json!({"op":"automation","track":"kick","parameter":"gain","lane":{"points":[[0,0.8]]}}),
+        json!({"op":"add_track","id":"vox","name":"Vocals","kind":"audio"}),
+        json!({"op":"move_playlist_track","track":"vox","to":2}),
+        json!({"op":"add_automation","id":"1"}),
+        json!({"op":"automation_curve","id":"1","lane":{"points":[[0,0.5]]}}),
+        json!({"op":"move_playlist_track","track":"/1","to":3}),
+        json!({"op":"link_automation","id":"1","track":"master","parameter":"pan"}),
+    ] {
+        let old = token(&d);
+        assert!(d.app.edit(op));
+        settle(&mut d, &old);
+    }
+    d.frame(vec![Input::PointerGone]);
+    pages::motion::Film("track-headers", 0).snap(&mut d, "");
+    let kick = at(&d, "track-mute-kick");
+    assert_eq!(kick.y, spot(&d, 1, 0.).y);
+    for (rows, light) in [
+        (1., "automation-bypass-kick-gain"),
+        (2., "track-mute-vox"),
+        (3., "automation-bypass-curve-1"),
+    ] {
+        assert_eq!(at(&d, light), kick + vec2(0., rows * height), "{light}");
+    }
+    assert_eq!(
+        at(&d, "track-vox"),
+        at(&d, "track-kick") + vec2(0., 2. * height)
+    );
+    assert_eq!(
+        at(&d, "curve-links-1").y,
+        at(&d, "track-instrument-kick").y + 3. * height
+    );
+
+    d.key(Key::Z, Modifiers::NONE);
+    d.sweep(spot(&d, 1, TICKS), spot(&d, 3, 3. * TICKS), Modifiers::NONE);
+    d.frame(vec![]);
+    let zoomed = at(&d, "track-mute-vox").y - at(&d, "automation-bypass-kick-gain").y;
+    assert!(zoomed > height);
+    assert_eq!(
+        at(&d, "automation-bypass-curve-1").y - at(&d, "track-mute-vox").y,
+        zoomed
+    );
+}
+
+#[test]
 fn mixed_rows_move_independently_and_reopen_without_touching_the_mixer() {
     let mut d = nested_drums();
     for op in [

@@ -9,32 +9,106 @@ pub(super) struct Rows {
     pub(super) strips: BTreeMap<String, usize>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(super) struct RowLayout {
-    bottoms: Vec<f32>,
+    pub(super) height: f32,
+    count: usize,
     pub(super) automation: BTreeSet<u16>,
 }
 
 impl RowLayout {
     pub(super) fn bottom(&self) -> f32 {
-        self.bottoms.last().copied().unwrap_or_default()
+        self.count as f32 * self.height
     }
 
-    pub(super) fn offset(&self, row: u16, height: f32) -> f32 {
-        let index = usize::from(row.saturating_sub(1));
-        if index == 0 {
-            return 0.;
+    pub(super) fn offset(&self, row: u16) -> f32 {
+        f32::from(row.saturating_sub(1)) * self.height
+    }
+
+    pub(super) fn row(&self, down: f32) -> u16 {
+        ((down / self.height) as u16).saturating_add(1)
+    }
+}
+
+/// Every Playlist row shares the same title, detail, light and meter positions.
+pub(super) struct TrackHeader {
+    bounds: Rect,
+    pub(super) title: Rect,
+    pub(super) detail: Rect,
+    pub(super) light: Rect,
+    pub(super) meter: Rect,
+}
+
+impl TrackHeader {
+    pub(super) fn new(bounds: Rect) -> Self {
+        let light = Rect::from_center_size(
+            pos2(bounds.right() - 24., bounds.center().y),
+            Vec2::splat(20.),
+        );
+        let right = light.left() - 1.;
+        let top = bounds.top() + 21.;
+        Self {
+            bounds,
+            title: Rect::from_min_max(bounds.min + vec2(8., 1.), pos2(right, top)),
+            detail: Rect::from_min_max(
+                pos2(bounds.left() + 8., top),
+                pos2(right, bounds.bottom() - 2.),
+            ),
+            light,
+            meter: Rect::from_min_max(
+                pos2(bounds.right() - 11., bounds.top() + 3.),
+                bounds.max - vec2(3., 3.),
+            ),
         }
-        self.bottoms
-            .get(index - 1)
-            .copied()
-            .unwrap_or_else(|| self.bottom() + (index - self.bottoms.len()) as f32 * height)
     }
 
-    pub(super) fn row(&self, down: f32, height: f32) -> u16 {
-        let index = self.bottoms.partition_point(|&y| y <= down);
-        let extra = ((down - self.bottom()) / height).max(0.);
-        (index as f32 + 1. + extra) as u16
+    pub(super) fn paint(&self, p: &Painter, color: Color32, selected: bool, hovered: bool) {
+        let r = self.bounds;
+        let fill = blend(HEAD_FILL, color, if selected { 0.24 } else { 0.09 });
+        p.block(
+            r,
+            3,
+            if hovered {
+                blend(fill, WHITE, 0.05)
+            } else {
+                fill
+            },
+        );
+        p.block(
+            Rect::from_min_size(r.min, vec2(STRIP_WIDTH, r.height())),
+            1,
+            color,
+        );
+        if selected {
+            p.outline(r, 3, ACCENT.gamma_multiply(0.8));
+        }
+        p.block(self.detail, 3, Color32::from_black_alpha(54));
+    }
+
+    pub(super) fn name(&self, p: &Painter, glyph: &str, color: Color32, name: &str, ink: Color32) {
+        let p = p.with_clip_rect(self.title);
+        let left = self.title.left_center();
+        p.label(
+            left + vec2(7., 0.),
+            Align2::CENTER_CENTER,
+            glyph,
+            13.,
+            color,
+        );
+        let start = left + vec2(17., 0.);
+        elide(&p, start, name, 12., p.clip_rect().right() - start.x, ink);
+    }
+
+    pub(super) fn detail_label(&self, p: &Painter, name: &str, color: Color32) {
+        let r = self.detail.shrink2(vec2(5., 0.));
+        elide(
+            &p.with_clip_rect(r),
+            r.left_center(),
+            name,
+            11.,
+            r.width(),
+            color,
+        );
     }
 }
 
@@ -65,18 +139,16 @@ impl Rows {
     }
 
     pub(super) fn layout(&self, height: f32) -> RowLayout {
-        let mut layout = RowLayout::default();
-        let mut y = 0.;
-        for (i, id) in self.ids.iter().enumerate() {
-            y += if id.contains('/') {
-                layout.automation.insert(i as u16 + 1);
-                automation::LANE_HEIGHT
-            } else {
-                height
-            };
-            layout.bottoms.push(y);
+        RowLayout {
+            height,
+            count: self.ids.len(),
+            automation: self
+                .ids
+                .iter()
+                .enumerate()
+                .filter_map(|(i, id)| id.contains('/').then_some(i as u16 + 1))
+                .collect(),
         }
-        layout
     }
 
     pub(super) fn id(&self, n: u16) -> Option<&str> {

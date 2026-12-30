@@ -189,6 +189,7 @@ fn automation_rows_appear_next_to_their_source_without_a_separate_section() {
     let clips = data(&d).playlist.placements.clone();
     let kick_y = spot(&d, 1, 0.).y;
     let snare_y = spot(&d, 2, 0.).y;
+    let height = snare_y - kick_y;
     visible_automation(&mut d, &[]);
     assert_eq!(spot(&d, 1, 0.).y, kick_y);
     assert_eq!(spot(&d, 2, 0.).y, snare_y);
@@ -199,7 +200,7 @@ fn automation_rows_appear_next_to_their_source_without_a_separate_section() {
     assert!(!d.app.pages.probes.contains_key("automation-section"));
     assert_eq!(spot(&d, 1, 0.).y, kick_y);
     assert_eq!(spot(&d, 2, 0.).y, kick.y);
-    assert_eq!(spot(&d, 3, 0.).y, snare_y + 80.);
+    assert_eq!(spot(&d, 3, 0.).y, snare_y + height);
     let snare = open_lane(&mut d, "snare", "pan");
     visible_automation(&mut d, &["kick-gain", "snare-pan"]);
     assert!(snare.y > kick.y);
@@ -209,14 +210,17 @@ fn automation_rows_appear_next_to_their_source_without_a_separate_section() {
     visible_automation(&mut d, &["kick-gain", "kick-pan", "snare-pan"]);
     let gain = at(&d, "automation-grid-kick-gain");
     let last_lane = at(&d, "automation-grid-snare-pan");
-    assert_eq!(pan.y - gain.y, 80.);
-    assert_eq!(last_lane.y - pan.y, 80. + snare_y - kick_y);
-    assert_eq!(at(&d, "track-snare").y, spot(&d, 4, 0.).y - 15.);
+    assert_eq!(pan.y - gain.y, height);
+    assert_eq!(last_lane.y - pan.y, 2. * height);
+    assert_eq!(
+        at(&d, "track-snare").y - at(&d, "track-kick").y,
+        3. * height
+    );
     click(&mut d, "automation-remove-kick-pan");
     visible_automation(&mut d, &["kick-gain", "snare-pan"]);
     assert_eq!(
         at(&d, "automation-grid-snare-pan").y - at(&d, "automation-grid-kick-gain").y,
-        80. + snare_y - kick_y
+        2. * height
     );
     click(&mut d, "automation-remove-kick-gain");
     visible_automation(&mut d, &["snare-pan"]);
@@ -282,6 +286,7 @@ fn automation_reveals_distant_rows_without_duplicating_them() {
     d.app.editor.bottom.height = Some(440.);
     d.frame(vec![]);
     let initial = spot(&d, 1, 0.);
+    let height = spot(&d, 2, 0.).y - initial.y;
     let before = token(&d);
     for source in data(&d).view.playlist_order.clone() {
         open_lane(&mut d, &source, "gain");
@@ -301,12 +306,12 @@ fn automation_reveals_distant_rows_without_duplicating_them() {
     d.sweep(thumb, thumb + vec2(0., 10.), Modifiers::NONE);
     let ruler_point = ruler(&d, TICKS);
     let clipped = at(&d, "automation-grid-kick-gain");
-    assert!(clipped.y - 40. < ruler_point.y && ruler_point.y < clipped.y + 40.);
+    assert!((clipped.y - ruler_point.y).abs() < height / 2.);
     d.tap(ruler_point);
     assert_eq!(d.app.position, BAR);
     assert!(data(&d).playlist.automation.is_empty());
     assert_eq!(open_lane(&mut d, "backing", "gain"), master);
-    assert_eq!(at(&d, "automation-grid-room-pan").y + 80., master.y);
+    assert_eq!(at(&d, "automation-grid-room-pan").y + height, master.y);
     d.key(Key::A, Modifiers::NONE);
     assert_eq!(spot(&d, 1, 0.), initial);
     assert_eq!(token(&d), before);
@@ -470,6 +475,7 @@ fn automation_toggles_all_saved_lanes_and_reveals_one_without_hiding_the_rest() 
 #[test]
 fn automation_lists_mixer_bus_and_source_lanes_even_when_nested_and_folded() {
     let mut d = nested_drums();
+    let height = spot(&d, 2, 0.).y - spot(&d, 1, 0.).y;
     for (track, parameter, points) in [
         (
             "kit",
@@ -508,7 +514,7 @@ fn automation_lists_mixer_bus_and_source_lanes_even_when_nested_and_folded() {
     let pan = at(&d, "automation-grid-kick-pan");
     let bus = at(&d, "automation-grid-kit-gain");
     assert!(at(&d, "track-kick").y < gain.y && pan.y < at(&d, "track-snare").y);
-    assert_eq!(pan.y - gain.y, 80.);
+    assert_eq!(pan.y - gain.y, height);
     assert!(bus.y > at(&d, "track-pluck").y);
     assert_eq!(
         at(&d, "automation-owner-kit-gain").x,
@@ -540,6 +546,8 @@ fn automation_lists_mixer_bus_and_source_lanes_even_when_nested_and_folded() {
 fn automation_tracks_shared_edits_and_undo_while_the_playlist_stays_open() {
     let mut d = open();
     let original = spot(&d, 2, 0.);
+    let snare = at(&d, "track-snare");
+    let height = original.y - spot(&d, 1, 0.).y;
     let before = token(&d);
     assert!(d.app.edit(json!({
         "op":"automation", "track":"kick", "parameter":"pan",
@@ -547,10 +555,11 @@ fn automation_tracks_shared_edits_and_undo_while_the_playlist_stays_open() {
     })));
     settle(&mut d, &before);
     visible_automation(&mut d, &["kick-pan"]);
-    assert_eq!(spot(&d, 3, 0.), original + vec2(0., 80.));
-    assert_eq!(at(&d, "automation-grid-kick-pan").y, spot(&d, 2, 0.).y);
+    assert_eq!(at(&d, "track-snare").y, snare.y + height);
+    assert_eq!(at(&d, "automation-grid-kick-pan").y, original.y);
     undo(&mut d);
     visible_automation(&mut d, &[]);
+    assert_eq!(at(&d, "track-snare"), snare);
     assert!(!d.app.pages.probes.contains_key("automation-section"));
     assert!(data(&d).playlist.automation.is_empty());
 }
@@ -672,14 +681,20 @@ fn automation_folds_all_curves_together_including_sends() {
     let labels = texts(&mut d);
     assert!(labels.iter().any(|s| s == "Send to"));
     assert!(labels.iter().any(|s| s == "Room Reverb"));
-    let row_spacing = spot(&d, 5, 0.).y - spot(&d, 1, 0.).y;
+    let row_spacing = at(&d, "track-snare").y - at(&d, "track-kick").y;
     for _ in 0..2 {
         d.key(Key::A, Modifiers::NONE);
         visible_automation(&mut d, &[]);
-        assert_eq!(spot(&d, 2, 0.).y - spot(&d, 1, 0.).y, row_spacing - 240.);
+        assert_eq!(
+            at(&d, "track-snare").y - at(&d, "track-kick").y,
+            row_spacing / 4.
+        );
         d.key(Key::A, Modifiers::NONE);
         visible_automation(&mut d, &all);
-        assert_eq!(spot(&d, 5, 0.).y - spot(&d, 1, 0.).y, row_spacing);
+        assert_eq!(
+            at(&d, "track-snare").y - at(&d, "track-kick").y,
+            row_spacing
+        );
     }
     assert_eq!(data(&d).playlist.automation, envelopes);
     assert_eq!(token(&d), before);
@@ -2806,7 +2821,10 @@ fn automation_reopens_the_selected_tracks_existing_curve() {
     d.motion(at(&d, "automation-bypass"));
     let labels = texts(&mut d);
     assert!(labels.iter().any(|s| s == "Bypass automation"));
-    assert!(labels.iter().any(|s| s == egui_phosphor::regular::POWER));
+    assert_eq!(
+        light_and_solo_ring(&mut d, "automation-bypass"),
+        (true, false)
+    );
     assert!(!labels.iter().any(|s| s == "On" || s == "Off"));
     let t = token(&d);
     click(&mut d, "automation-bypass");
@@ -2818,6 +2836,10 @@ fn automation_reopens_the_selected_tracks_existing_curve() {
     pages::motion::Film("bypassed-automation", 0).snap(&mut d, "");
     d.motion(at(&d, "automation-bypass"));
     assert!(texts(&mut d).iter().any(|s| s == "Re-enable automation"));
+    assert_eq!(
+        light_and_solo_ring(&mut d, "automation-bypass"),
+        (false, false)
+    );
     let t = token(&d);
     click(&mut d, "automation-bypass");
     settle(&mut d, &t);

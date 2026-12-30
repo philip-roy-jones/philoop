@@ -10,7 +10,7 @@ use automation_clips as ac;
 use philoop_music::automation::ClipEdit;
 mod chooser;
 mod rows;
-use rows::{RowLayout, Rows};
+use rows::{RowLayout, Rows, TrackHeader};
 
 const HEADS: f32 = 160.;
 const BAR: f32 = 9.;
@@ -321,7 +321,6 @@ struct View {
     scroll: f64,
     ppt: f64,
     top: f32,
-    track_h: f32,
     layout: RowLayout,
     line: u64,
 }
@@ -338,8 +337,7 @@ impl Default for View {
             scroll: 0.,
             ppt: ZOOM / PPQ as f64,
             top: 0.,
-            track_h: TRACK,
-            layout: Default::default(),
+            layout: Rows::default().layout(TRACK),
             line: STEP,
         }
     }
@@ -353,7 +351,7 @@ impl View {
         (self.scroll + f64::from(x - self.grid.left()) / self.ppt).max(0.)
     }
     fn y(&self, track: u16) -> f32 {
-        self.grid.top() - self.top + self.layout.offset(track, self.track_h)
+        self.grid.top() - self.top + self.layout.offset(track)
     }
     fn header(&self, n: u16) -> Rect {
         Rect::from_min_max(
@@ -366,8 +364,7 @@ impl View {
             && self.layout.automation.contains(&self.track(at.y))
     }
     fn track(&self, y: f32) -> u16 {
-        self.layout
-            .row(y - self.grid.top() + self.top, self.track_h)
+        self.layout.row(y - self.grid.top() + self.top)
     }
     fn down(&self, y: f32) -> f64 {
         f64::from(y - self.grid.top() + self.top)
@@ -1279,7 +1276,6 @@ impl Studio {
             scroll: st.scroll,
             ppt,
             top: st.top,
-            track_h,
             layout,
             line: spacing(s.meter, ppt, GAP),
         }
@@ -1381,14 +1377,17 @@ impl Studio {
             };
             if track.strip.mute || !track.heard {
                 p.block(
-                    Rect::from_min_max(pos2(v.grid.left(), y), pos2(v.grid.right(), y + v.track_h)),
+                    Rect::from_min_max(
+                        pos2(v.grid.left(), y),
+                        pos2(v.grid.right(), y + v.layout.height),
+                    ),
                     0,
                     Color32::from_black_alpha(40),
                 );
             }
             p.rule(
-                pos2(v.grid.left(), y + v.track_h - 0.5),
-                pos2(v.grid.right(), y + v.track_h - 0.5),
+                pos2(v.grid.left(), y + v.layout.height - 0.5),
+                pos2(v.grid.right(), y + v.layout.height - 0.5),
                 ROW_LINE,
             );
         }
@@ -1487,7 +1486,7 @@ impl Studio {
                 let tick = floor(v.tick(at.x), unit);
                 let x = v.x(tick as f64);
                 let top = v.y(track);
-                let bot = top + v.track_h;
+                let bot = top + v.layout.height;
                 let band = Rect::from_min_max(pos2(x, top), pos2(v.grid.right(), bot));
                 p.rect_filled(band, 0., Color32::from_rgba_unmultiplied(120, 210, 120, 28));
                 p.line_segment(
@@ -2928,10 +2927,10 @@ impl Studio {
                     let st = &mut self.editor.playlist;
                     st.zoom = (ppt * PPQ as f64).clamp(ZOOM_MIN, ZOOM_MAX);
                     st.scroll = t0.max(0.);
-                    if r.height() > 12. && v.grid.height() > 0. && v.layout.automation.is_empty() {
-                        let tracks_in_box = (r.height() / v.track_h).max(1.);
+                    if r.height() > 12. && v.grid.height() > 0. {
+                        let tracks_in_box = (r.height() / v.layout.height).max(1.);
                         let new_h = (v.grid.height() / tracks_in_box).clamp(TRACK_MIN, TRACK_MAX);
-                        let top_track_f = v.down(r.top()) as f32 / v.track_h;
+                        let top_track_f = v.down(r.top()) as f32 / v.layout.height;
                         st.track_h = new_h;
                         st.top = (top_track_f * new_h).max(0.);
                     }
@@ -4265,50 +4264,19 @@ impl Studio {
             );
             let color = track_color(t);
             let selected = self.editor.tracks.contains(id);
-            let fill = blend(HEAD_FILL, color, if selected { 0.24 } else { 0.09 });
-            p.rect_filled(
-                r,
-                3,
-                if head.hovered() {
-                    blend(fill, WHITE, 0.05)
-                } else {
-                    fill
-                },
-            );
-            p.rect_filled(
-                Rect::from_min_size(r.min, vec2(STRIP_WIDTH, r.height())),
-                1,
-                color,
-            );
-            if selected {
-                p.outline(r, 3, ACCENT.gamma_multiply(0.8));
-            }
-            let text_y = if t.instrument.is_some() {
-                r.top() + 11.
-            } else {
-                r.center().y
-            };
-            let name = pos2(r.left() + 25., text_y);
-            self.pages
-                .probe(&format!("track-{id}"), name + vec2(24., 0.));
-            p.label(
-                pos2(r.left() + 15., text_y),
-                Align2::CENTER_CENTER,
+            let layout = TrackHeader::new(r);
+            layout.paint(&p, color, selected, head.hovered());
+            layout.name(
+                &p,
                 browser::track_glyph(t.kind),
-                13.,
                 color,
+                &t.name,
+                if t.heard { WHITE } else { QUIET },
             );
-            let light =
-                Rect::from_center_size(pos2(r.right() - 24., r.center().y), Vec2::splat(20.));
-            let text_end = light.left() - 1.;
-            p.with_clip_rect(Rect::from_min_max(r.min, pos2(text_end, r.bottom())))
-                .label(
-                    name,
-                    Align2::LEFT_CENTER,
-                    &t.name,
-                    12.,
-                    if t.heard { WHITE } else { QUIET },
-                );
+            self.pages.probe(
+                &format!("track-{id}"),
+                layout.title.left_center() + vec2(41., 0.),
+            );
 
             if head.hovered() {
                 self.hint(format!(
@@ -4328,11 +4296,7 @@ impl Studio {
             head.context_menu(|ui| self.playlist_track_menu(ui, d, t));
 
             if let Some(inst) = t.instrument.as_ref() {
-                let label = Rect::from_min_max(
-                    pos2(r.left() + 8., r.top() + 21.),
-                    pos2(text_end, r.bottom() - 2.),
-                )
-                .intersect(v.heads);
+                let label = layout.detail.intersect(v.heads);
                 if label.is_positive() {
                     let button = ui.interact(
                         label,
@@ -4341,12 +4305,9 @@ impl Studio {
                     );
                     self.pages
                         .probe(&format!("track-instrument-{id}"), label.center());
-                    p.rect_filled(label, 3, Color32::from_black_alpha(54));
-                    p.with_clip_rect(label).label(
-                        label.left_center() + vec2(5., 0.),
-                        Align2::LEFT_CENTER,
+                    layout.detail_label(
+                        &p,
                         &inst.label,
-                        11.,
                         if button.hovered() || inst.missing {
                             ACCENT
                         } else {
@@ -4361,13 +4322,17 @@ impl Studio {
                         self.open_instrument(id);
                     }
                 }
+            } else {
+                layout.detail_label(
+                    &p,
+                    &format!("{}  {}", ph::ARROW_RIGHT, t.output_name),
+                    WHITE,
+                );
             }
-            if v.heads.contains_rect(light) {
-                self.track_light(ui, d, Some(t), light, &format!("track-mute-{id}"));
+            if v.heads.contains_rect(layout.light) {
+                self.track_light(ui, d, Some(t), layout.light, &format!("track-mute-{id}"));
             }
-            let meter =
-                Rect::from_min_max(pos2(r.right() - 11., r.top() + 3.), r.max - vec2(3., 3.))
-                    .intersect(v.heads);
+            let meter = layout.meter.intersect(v.heads);
             if meter.height() > 3. {
                 crate::controls::Meter::new(self.fl_level_track(id))
                     .probe(&format!("playlist-meter-{id}"))
@@ -4379,7 +4344,7 @@ impl Studio {
             let area = Rect::from_min_max(pos2(v.heads.left(), y.max(v.grid.top())), v.grid.max);
             let p = ui.painter().with_clip_rect(area);
             p.block(area.intersect(v.heads), 0, rgb(0x191c21));
-            let center = pos2(v.heads.center().x, y + v.track_h / 2.);
+            let center = pos2(v.heads.center().x, y + v.layout.height / 2.);
             p.label(
                 pos2(v.grid.left() + 12., center.y),
                 Align2::LEFT_CENTER,
@@ -4891,7 +4856,7 @@ impl Studio {
         if grab.dragged() {
             self.editor.playlist.scroll += f64::from(grab.drag_delta().x) / w * extent;
         }
-        let tracks = v.layout.bottom() + v.track_h;
+        let tracks = v.layout.bottom() + v.layout.height;
         let h = v.vbar.height();
         let top = v.vbar.top() + v.top / tracks * h;
         let thumb = Rect::from_min_max(

@@ -7,8 +7,6 @@ use philoop_music::{
     parameter::{Display, Parameter as ControlTarget},
 };
 
-pub(super) const LANE_HEIGHT: f32 = 80.;
-
 struct Target<'a> {
     track: &'a str,
     parameter: &'a str,
@@ -226,13 +224,13 @@ impl Panel {
                     while layout.automation.contains(&(last + 1)) {
                         last += 1;
                     }
-                    if f32::from(last - first + 1) * LANE_HEIGHT > viewport {
+                    if f32::from(last - first + 1) * layout.height > viewport {
                         first = n;
                         last = n;
                     }
                     let next = top
-                        .min(layout.offset(first, 0.))
-                        .max(layout.offset(last + 1, 0.) - viewport);
+                        .min(layout.offset(first))
+                        .max(layout.offset(last + 1) - viewport);
                     if *top != next {
                         self.arrangement_top.get_or_insert(*top);
                         *top = next;
@@ -532,7 +530,7 @@ impl Studio {
                 header.left(),
                 y,
                 v.grid.right() - header.left(),
-                LANE_HEIGHT,
+                v.layout.height,
             );
             let shown = row.intersect(viewport);
             if !shown.is_positive() {
@@ -649,82 +647,54 @@ impl Band<'_> {
         response
     }
 
-    fn title(&self, app: &mut Studio, ui: &Ui, header: &Response, empty: bool) {
-        let h = self.header;
-        let title = rect(h.left() + 10., h.top() + 2., h.width() - 16., 48.);
-        let owner = rect(
-            title.left(),
-            title.top(),
-            title.width() - if empty { 24. } else { 44. },
-            20.,
-        );
-        let over_owner = ui.rect_contains_pointer(owner);
-        self.probe(app, "automation-owner", owner.center());
+    fn title(
+        &self,
+        app: &mut Studio,
+        ui: &Ui,
+        header: &Response,
+        layout: &TrackHeader,
+        saved: bool,
+    ) {
+        let mut title = layout.title;
+        title.max.x -= 18.;
         let p = ui.painter().with_clip_rect(title);
-        let ink = if over_owner {
-            WHITE
+        let standalone = self.track.is_empty();
+        let name = if standalone {
+            format!("Automation {}", self.parameter)
         } else {
-            blend(self.color, WHITE, 0.35)
+            self.owner.to_owned()
         };
-        let label = p.with_clip_rect(owner);
-        label.label(
-            owner.left_center(),
-            Align2::LEFT_CENTER,
-            ph::BEZIER_CURVE,
-            13.,
-            ink,
-        );
-        label.label(
-            owner.left_center() + vec2(17., 0.),
-            Align2::LEFT_CENTER,
-            self.owner,
-            12.,
-            ink,
-        );
-        if over_owner && header.clicked() && app.gesture.is_none() {
-            app.editor.playlist.selected.clear();
-            app.select_track(self.track);
-            app.show_pane(Pane::Mixer);
-            app.editor.playlist.automation.reveal = true;
-        }
-        let name_y = if let Some(source) = &self.param.source {
-            p.label(
-                pos2(title.left(), h.top() + 26.),
-                Align2::LEFT_CENTER,
-                source,
-                11.,
-                QUIET,
-            );
-            h.top() + 41.
+        layout.name(&p, ph::BEZIER_CURVE, self.color, &name, WHITE);
+        if standalone {
+            app.pages
+                .probe(&format!("curve-title-{}", self.parameter), title.center());
         } else {
-            h.top() + 33.
-        };
-        p.bold(
-            pos2(title.left(), name_y),
-            Align2::LEFT_CENTER,
-            &self.param.name,
-            13.,
-            WHITE,
-        );
-        if over_owner {
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            app.hint(format!(
-                "Show {} in the Mixer   Drag to reorder",
-                self.owner
-            ));
-        } else if ui.rect_contains_pointer(title) {
-            let source = self.param.source.as_deref().unwrap_or("Mixer");
-            app.hint(format!(
-                "{} · {source} · {}   Right-click for menu",
-                self.owner, self.param.name
-            ));
+            self.probe(app, "automation-owner", title.center());
         }
-        if empty
+        if ui.rect_contains_pointer(title) {
+            if standalone {
+                ui.ctx().set_cursor_icon(CursorIcon::Grab);
+                app.hint("Drag to reorder this automation track");
+            } else {
+                if header.clicked() && app.gesture.is_none() {
+                    app.editor.playlist.selected.clear();
+                    app.select_track(self.track);
+                    app.show_pane(Pane::Mixer);
+                    app.editor.playlist.automation.reveal = true;
+                }
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                app.hint(format!(
+                    "Show {} in the Mixer   Drag to reorder",
+                    self.owner
+                ));
+            }
+        }
+        if !saved
             && self
                 .button(
                     app,
                     ui,
-                    rect(h.right() - 27., h.top() + 1., 23., 20.),
+                    Self::menu_slot(layout),
                     "automation-remove",
                     ph::X,
                     "Close this empty lane",
@@ -739,12 +709,21 @@ impl Band<'_> {
         }
     }
 
+    fn menu_slot(layout: &TrackHeader) -> Rect {
+        rect(
+            layout.title.right() - 18.,
+            layout.title.top(),
+            18.,
+            layout.title.height(),
+        )
+    }
+
     fn actions(
         &self,
         app: &mut Studio,
         ui: &Ui,
         lane: &Lane,
-        stepped: bool,
+        layout: &TrackHeader,
         compatible: bool,
         saved: bool,
     ) -> Option<Shortcut> {
@@ -752,22 +731,18 @@ impl Band<'_> {
         if !saved && !compatible {
             return None;
         }
-        let slot = rect(
-            self.header.right() - 48.,
-            if saved {
-                self.header.top() + 1.
-            } else {
-                self.header.top() + 51.
-            },
-            45.,
-            20.,
-        );
+        let stepped = self.param.mode() == Mode::Step;
+        let slot = if saved {
+            Self::menu_slot(layout)
+        } else {
+            layout.light
+        };
         let more = self.button(
             app,
             ui,
             slot,
             "automation-more",
-            &format!("Edit  {}", ph::CARET_DOWN),
+            ph::CARET_DOWN,
             "Set the curve shape or edit all clips on this track",
         );
         let mut cmd = None;
@@ -968,23 +943,12 @@ impl Band<'_> {
         let focused = active && app.editor.playlist.automation.focused;
         let param = self.param;
         let ink = blend(self.color, WHITE, 0.14);
-        let body = Rect::from_min_max(head.min + vec2(STRIP_WIDTH, 0.), head.max);
-        p.block(
-            rect(head.left(), head.top(), STRIP_WIDTH, head.height()),
-            1,
-            self.color,
-        );
-        p.block(
-            body,
-            0,
-            blend(BG, self.color, if active { 0.065 } else { 0.02 }),
-        );
+        let layout = TrackHeader::new(head);
         let key = Target {
             track: self.track,
             parameter: self.parameter,
             control: param,
         };
-        let stepped = param.mode() == Mode::Step;
         let empty = Lane {
             mode: param.mode(),
             ..Lane::default()
@@ -1015,7 +979,12 @@ impl Band<'_> {
             ui.id().with("automation-header"),
             Sense::click_and_drag(),
         );
-        self.probe(app, "automation-header", head.center());
+        layout.paint(&p, self.color, focused, header.hovered());
+        self.probe(
+            app,
+            "automation-header",
+            layout.title.left_center() + vec2(41., 0.),
+        );
         if saved {
             if header.drag_started_by(PointerButton::Primary) {
                 app.editor.playlist.header_drag = Some(row_id.clone());
@@ -1030,11 +999,7 @@ impl Band<'_> {
         } else if header.hovered() {
             app.hint("Place a clip to save this automation track");
         }
-        if standalone {
-            app.curve_header(ui, d, self.parameter, head, ink);
-        } else {
-            self.title(app, ui, &header, !saved);
-        }
+        self.title(app, ui, &header, &layout, saved);
 
         let compatible = app
             .editor
@@ -1044,7 +1009,7 @@ impl Band<'_> {
             .as_ref()
             .is_some_and(|(source, _)| source.compatible(param));
         let mut cmd = self
-            .actions(app, ui, lane, stepped, compatible, saved)
+            .actions(app, ui, lane, &layout, compatible, saved)
             .or(shortcut.filter(|_| focused));
         let recording = preview.is_some();
         let color = if recording {
@@ -1054,74 +1019,101 @@ impl Band<'_> {
         } else {
             ink
         };
-        let x = head.left() + 10.;
-        let y = head.top() + 51.;
-        let mut value = rect(
-            x,
-            y,
-            head.right()
-                - if !standalone && !present && compatible {
-                    49.
-                } else {
-                    10.
-                }
-                - x,
-            24.,
-        );
         let level = lane
             .value(app.position_tick(d))
             .filter(|_| !lane.bypass)
             .unwrap_or(param.base);
-        if present && !recording {
-            let r = rect(x, y, 26., 24.);
-            self.probe(app, "automation-bypass", r.center());
-            let resp = target(ui, r, "automation-bypass");
-            let (action, detail) = if lane.bypass {
-                ("Re-enable automation", "Follow the curve")
-            } else {
-                (
-                    "Bypass automation",
-                    "Keep the curve and use the manual value",
-                )
-            };
-            resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, resp.enabled(), action));
-            if resp.hovered() || !lane.bypass {
-                p.block(
-                    r,
-                    4,
-                    color.gamma_multiply(if resp.hovered() { 0.24 } else { 0.1 }),
-                );
+        if saved || !compatible {
+            let enabled = present && !recording;
+            let lit = controls::Light::new(present && !lane.bypass)
+                .enabled(enabled)
+                .show_padded(ui, ui.id().with("automation-bypass"), layout.light, 2.5);
+            if enabled {
+                self.probe(app, "automation-bypass", layout.light.center());
+                let (action, detail) = if lane.bypass {
+                    ("Re-enable automation", "Follow the curve")
+                } else {
+                    (
+                        "Bypass automation",
+                        "Keep the curve and use the manual value",
+                    )
+                };
+                lit.response
+                    .widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, action));
+                if lit.response.hovered() {
+                    app.hint(action);
+                }
+                lit.response.on_hover_text(format!("{action}\n{detail}"));
+                if lit.toggle {
+                    cmd = Some(Shortcut::Bypass);
+                }
             }
-            p.label(
-                r.center(),
-                Align2::CENTER_CENTER,
-                ph::POWER,
-                18.,
-                if resp.hovered() { WHITE } else { color },
-            );
-            if resp.hovered() {
-                app.hint(action);
-            }
-            if resp.on_hover_text(format!("{action}\n{detail}")).clicked() {
-                cmd = Some(Shortcut::Bypass);
-            }
-            value.min.x = r.right() + 8.;
         }
-        let label = if standalone && d.playlist.curves[self.parameter].targets.is_empty() {
-            if present {
-                format!("{} · Unlinked", key.label(level))
-            } else {
-                "Unlinked".into()
+
+        let mut detail = layout.detail.shrink2(vec2(5., 0.));
+        let mut label_color = WHITE;
+        let label = if standalone {
+            let links = app.curve_links(ui, d, self.parameter, layout.detail);
+            if links.hovered() {
+                label_color = ACCENT;
             }
-        } else if standalone && !present {
-            "No points".into()
-        } else if recording {
-            format!("Recording · {}", key.label(level))
+            let count = d.playlist.curves[self.parameter].targets.len();
+            if count == 0 {
+                format!("{}  Unlinked", ph::LINK)
+            } else {
+                format!("{}  Links  {count}", ph::LINK)
+            }
+        } else {
+            if ui.rect_contains_pointer(layout.detail) {
+                let source = param.source.as_deref().unwrap_or("Mixer");
+                app.hint(format!(
+                    "{} · {source} · {} · {}   Right-click for menu",
+                    self.owner,
+                    param.name,
+                    key.label(level)
+                ));
+            }
+            param.name.clone()
+        };
+        let value = if standalone && !present {
+            if d.playlist.curves[self.parameter].targets.is_empty() {
+                ph::PLUS.into()
+            } else {
+                String::new()
+            }
         } else {
             key.label(level)
         };
-        p.with_clip_rect(value)
-            .label(value.left_center(), Align2::LEFT_CENTER, &label, 12., color);
+        let value_rect = p.with_clip_rect(detail).text(
+            detail.right_center(),
+            Align2::RIGHT_CENTER,
+            &value,
+            FontId::proportional(11.),
+            color,
+        );
+        detail.max.x = (value_rect.left() - 4.).max(detail.left());
+        let p_detail = p.with_clip_rect(detail);
+        let mut at = detail.left_center();
+        if let Some(source) = &param.source {
+            if detail.height() >= 25. {
+                elide(
+                    &p_detail,
+                    at - vec2(0., 6.),
+                    source,
+                    10.,
+                    detail.width(),
+                    QUIET,
+                );
+                at.y += 6.;
+            }
+        }
+        elide(&p_detail, at, &label, 11., detail.width(), label_color);
+        p.block(layout.meter, 1, rgb(0x0c0d0f));
+        if present {
+            let mut bar = layout.meter.shrink(1.);
+            bar.min.y = key.y(bar, level).clamp(bar.top(), bar.bottom() - 2.);
+            p.block(bar, 1, color);
+        }
         if app.gesture.is_none()
             && !app.editing_paused()
             && !app.reloading
@@ -1178,7 +1170,12 @@ impl Band<'_> {
         self.probe(app, "automation-grid", self.area.center());
         self.clips(app, ui, s, &key, lane, color);
         p.block(
-            rect(body.left(), body.top(), self.area.right() - body.left(), 1.),
+            rect(
+                self.area.left(),
+                self.area.bottom() - 1.,
+                self.area.width(),
+                1.,
+            ),
             0,
             ROW_LINE,
         );

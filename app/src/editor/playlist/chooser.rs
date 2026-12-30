@@ -61,59 +61,27 @@ impl Studio {
         button.on_hover_text("Draw a curve now and link controls at any time");
     }
 
-    pub(super) fn curve_header(
-        &mut self,
-        ui: &mut Ui,
-        d: &Pages,
-        id: &str,
-        head: Rect,
-        color: Color32,
-    ) {
-        let x = head.left() + 9.;
-        let y = head.top() + 12.;
-        let title = rect(x, head.top() + 2., head.width() - 58., 20.);
-        self.pages
-            .probe(&format!("curve-title-{id}"), title.center());
-        if ui.rect_contains_pointer(title) {
-            self.hint("Drag to reorder this automation track");
-            ui.ctx().set_cursor_icon(CursorIcon::Grab);
-        }
-        let p = ui.painter().with_clip_rect(title.intersect(ui.clip_rect()));
-        p.label(
-            pos2(x, y),
-            Align2::LEFT_CENTER,
-            ph::BEZIER_CURVE,
-            13.,
-            color,
-        );
-        p.bold(
-            pos2(x + 16., y),
-            Align2::LEFT_CENTER,
-            &format!("Automation {id}"),
-            12.,
-            WHITE,
-        );
-        let count = d.playlist.curves[id].targets.len();
-        let label = if count == 0 {
-            format!("{}  Target links   {}", ph::LINK, ph::PLUS)
-        } else {
-            format!("{}  Target links   {count}", ph::LINK)
-        };
+    pub(super) fn curve_links(&mut self, ui: &mut Ui, d: &Pages, id: &str, area: Rect) -> Response {
         let mut links = ui.new_child(
             UiBuilder::new()
                 .id_salt("target-links")
-                .max_rect(rect(x, head.top() + 25., head.width() - 17., 23.))
+                .max_rect(area)
                 .layout(Layout::top_down_justified(Align::LEFT)),
         );
-        links.spacing_mut().interact_size.y = 22.;
-        let menu = links.menu_button(RichText::new(label).size(12.).color(color), |ui| {
-            self.curve_targets(ui, d, id);
-        });
+        links.spacing_mut().interact_size.y = area.height();
+        let menu = eframe::egui::menu::menu_custom_button(
+            &mut links,
+            Button::new("").frame(false).min_size(area.size()),
+            |ui| self.curve_targets(ui, d, id),
+        );
         self.pages
             .probe(&format!("curve-links-{id}"), menu.response.rect.center());
+        menu.response
+            .widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Target links"));
         if menu.response.hovered() {
-            self.hint("Link this curve to one or more controls");
+            self.hint("Target links   Link this curve to one or more controls");
         }
+        menu.response.on_hover_cursor(CursorIcon::PointingHand)
     }
 
     fn curve_targets(&mut self, ui: &mut Ui, d: &Pages, id: &str) {

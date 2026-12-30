@@ -105,6 +105,15 @@ impl Draw for Painter {
     }
 }
 
+pub fn elide(p: &Painter, at: Pos2, text: &str, size: f32, width: f32, color: Color32) {
+    let mut job =
+        text::LayoutJob::simple_singleline(text.to_owned(), FontId::proportional(size), color);
+    job.wrap = text::TextWrapping::truncate_at_width(width.max(0.));
+    let galley = p.layout_job(job);
+    let top = at.y - galley.size().y / 2.;
+    p.galley(pos2(at.x, top), galley, color);
+}
+
 pub fn blend(a: Color32, b: Color32, amount: f32) -> Color32 {
     let mix = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * amount) as u8;
     Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
