@@ -1,11 +1,15 @@
 use super::*;
 use crate::controls::{Knob, GREEN, ORANGE};
+use philoop_music::automation::Lane;
 use philoop_music::parameter::sampler::Field;
 pub(crate) use philoop_music::parameter::EqField;
 use philoop_music::parameter::{
     preview_path, resolve, Mixer, Parameter as BoundParameter, Scale, Slot, Strip, Unit,
 };
 use std::collections::BTreeMap;
+
+pub(super) const AUTOMATED_CONTROL_HINT: &str =
+    "Bypass automation or use Options > Record automation";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Parameter {
@@ -51,7 +55,7 @@ enum Source {
     Mixer(Parameter, Movement),
     Controls {
         track: String,
-        params: BTreeMap<String, Movement>,
+        params: BTreeMap<String, (BoundParameter, Movement)>,
     },
 }
 
@@ -166,18 +170,18 @@ impl Parameter {
         (track, binding.key())
     }
 
-    fn lane<'a>(&self, studio: &'a Studio) -> Option<&'a philoop_music::automation::Lane> {
-        let list = &studio.song.as_ref()?.pages.as_ref()?.playlist;
-        if list.automation.is_empty() {
+    fn lane<'a>(&self, studio: &'a Studio) -> Option<&'a Lane> {
+        let d = studio.song.as_ref()?.pages.as_ref()?;
+        let (track, binding) = self.binding();
+        if !d.has_automation(track) {
             return None;
         }
-        let (track, parameter) = self.automation();
-        list.automation.get(track)?.get(&parameter)
+        d.lane(track, &binding.key())
     }
 
     pub(super) fn reading(&self, studio: &Studio, base: f64) -> f64 {
         self.lane(studio)
-            .filter(|lane| !lane.bypass)
+            .filter(|lane| lane.active())
             .and_then(|lane| lane.value(studio.automation_tick()?))
             .unwrap_or(base)
     }
@@ -293,17 +297,15 @@ impl Parameter {
                 let Ok(Some(bound)) = resolve(&d.score, track, &parameter) else {
                     return false;
                 };
-                let lane = bound.record(self.lane(studio), &points);
+                let command = record_command(d, track, &bound, &points);
                 if !recording {
                     studio.open_automation(track.into(), parameter.clone());
                 }
-                return studio.edit(
-                    json!({"op":"automation","track":track,"parameter":parameter,"lane":lane}),
-                );
+                return studio.edit(command);
             }
-            if self.lane(studio).is_some_and(|lane| !lane.bypass) {
+            if self.lane(studio).is_some_and(|lane| lane.active()) {
                 studio.cancel_preview();
-                studio.status = "Bypass automation to change the base value, or arm automation and move the control during playback.".into();
+                studio.status = AUTOMATED_CONTROL_HINT.into();
                 return false;
             }
         }
@@ -324,7 +326,7 @@ impl Parameter {
     pub(super) fn show(&self, studio: &mut Studio, ui: &mut Ui, label: &str, live: Live) {
         let saved = self.lane(studio);
         let automated = saved.is_some();
-        if saved.is_some_and(|lane| !lane.bypass) || studio.automation_armed() {
+        if saved.is_some_and(|lane| lane.active()) || studio.automation_armed() {
             let color = if studio.automation_armed() {
                 ORANGE
             } else {
@@ -343,41 +345,37 @@ impl Parameter {
         } else if live.changed {
             self.hold(studio, live.value);
         }
-        let popup = live.response.id.with("val-menu");
-        if live.menu {
-            ui.memory_mut(|m| m.open_popup(popup));
+        if !live.menu && !live.response.context_menu_opened() {
+            return;
         }
-        popup_below_widget(
-            ui,
-            popup,
-            &live.response,
-            PopupCloseBehavior::CloseOnClick,
-            |ui| {
-                ui.set_min_width(136.);
-                let (track, parameter) = self.automation();
-                studio.automation_menu(ui, track, &parameter, automated);
-                ui.separator();
-                if ui.button("Reset").clicked() {
-                    self.finish(studio, live.initial, self.scale().default);
+        live.response.context_menu(|ui| {
+            ui.set_min_width(136.);
+            let (track, parameter) = self.automation();
+            studio.automation_menu(ui, track, &parameter, automated);
+            ui.separator();
+            if ui.button("Reset").clicked() {
+                self.finish(studio, live.initial, self.scale().default);
+                ui.close_menu();
+            }
+            if ui.button("Copy value").clicked() {
+                studio.editor.clipboard.value = Some(live.value);
+                ui.close_menu();
+            }
+            let copied = studio.editor.clipboard.value;
+            if ui
+                .add_enabled(copied.is_some(), Button::new("Paste value"))
+                .clicked()
+            {
+                if let Some(value) = copied {
+                    self.finish(studio, live.initial, value);
                 }
-                if ui.button("Copy value").clicked() {
-                    studio.editor.clipboard.value = Some(live.value);
-                }
-                let copied = studio.editor.clipboard.value;
-                if ui
-                    .add_enabled(copied.is_some(), Button::new("Paste value"))
-                    .clicked()
-                {
-                    if let Some(value) = copied {
-                        self.finish(studio, live.initial, value);
-                    }
-                }
-                if ui.button("Type in value…").clicked() {
-                    studio.editor.type_value =
-                        Some(TypeValue::new(self.clone(), label, live.value));
-                }
-            },
-        );
+                ui.close_menu();
+            }
+            if ui.button("Type in value…").clicked() {
+                studio.editor.type_value = Some(TypeValue::new(self.clone(), label, live.value));
+                ui.close_menu();
+            }
+        });
     }
 }
 
@@ -412,22 +410,35 @@ pub(super) struct ControlChange {
     pub value: f64,
 }
 
+fn record_command(
+    d: &Pages,
+    track: &str,
+    control: &BoundParameter,
+    points: &[(u64, f64)],
+) -> Value {
+    let parameter = &control.spec.key;
+    if let Some(id) = d.playlist.linked_curve(track, parameter) {
+        let lane = d.playlist.curves[id].record(control, points);
+        json!({"op":"automation_curve","id":id,"lane":lane})
+    } else {
+        let lane = control.record(d.lane(track, parameter), points);
+        json!({"op":"automation","track":track,"parameter":parameter,"lane":lane})
+    }
+}
+
 impl Studio {
     pub(crate) fn automation_value(&self, track: &str, key: &str) -> Option<f64> {
         let d = self.song.as_ref()?.pages.as_ref()?;
-        let lane = d.playlist.automation.get(track)?.get(key)?;
-        if lane.bypass {
+        let lane = d.lane(track, key)?;
+        if !lane.active() {
             return None;
         }
         lane.value(self.position_tick(d))
     }
 
     pub(super) fn automate_mute_menu(&mut self, ui: &mut Ui, d: &Pages, track: &str) {
-        let saved = d
-            .playlist
-            .automation
-            .get(track)
-            .is_some_and(|m| m.contains_key(Strip::Mute.key()));
+        let saved = d.lane(track, Strip::Mute.key()).is_some()
+            || d.playlist.linked_curve(track, Strip::Mute.key()).is_some();
         let item = ui.button(if saved {
             "Edit mute automation"
         } else {
@@ -439,6 +450,7 @@ impl Studio {
             self.open_automation(track.into(), Strip::Mute.key().into());
             ui.close_menu();
         }
+        self.control_links(ui, track, Strip::Mute.key(), saved);
     }
 
     /// Route native controls through the same gesture recorder as plugin
@@ -460,8 +472,8 @@ impl Studio {
         let Some(d) = song.pages.as_ref() else {
             return false;
         };
-        let saved = d.playlist.automation.get(track).and_then(|m| m.get(key));
-        let active = saved.is_some_and(|lane| !lane.bypass);
+        let saved = d.lane(track, key);
+        let active = saved.is_some_and(|lane| lane.active());
         if active || self.automation_armed() {
             let color = if self.automation_armed() {
                 ORANGE
@@ -514,7 +526,7 @@ impl Studio {
             return true;
         }
         if active && commit {
-            self.status = "Bypass automation to change the base value, or arm automation and move the control during playback.".into();
+            self.status = AUTOMATED_CONTROL_HINT.into();
         }
         active
     }
@@ -599,20 +611,105 @@ impl Studio {
         parameter: &str,
         saved: bool,
     ) {
-        let (id, label) = if saved {
+        let linked = self
+            .song
+            .as_ref()
+            .and_then(|song| song.pages.as_ref())
+            .is_some_and(|d| d.playlist.linked_curve(track, parameter).is_some());
+        let (id, label) = if saved || linked {
             ("edit-automation", "Edit automation")
         } else {
             ("automate", "Automate")
         };
         let button = ui
             .button(label)
-            .on_hover_text("Draw how this control changes over time below its track");
+            .on_hover_text("Edit how this control changes over time in the Playlist");
         self.pages.probe(id, button.rect.center());
         self.pages
             .probe(&format!("{id}-{track}-{parameter}"), button.rect.center());
         if button.clicked() {
             self.open_automation(track.into(), parameter.into());
             ui.close_menu();
+        }
+        self.control_links(ui, track, parameter, saved);
+    }
+
+    fn control_links(&mut self, ui: &mut Ui, track: &str, parameter: &str, saved: bool) {
+        let Some(song) = self.song.clone() else {
+            return;
+        };
+        let Some(d) = song
+            .pages
+            .as_ref()
+            .filter(|d| !d.playlist.curves.is_empty())
+        else {
+            return;
+        };
+        let enabled = !self.pending() && self.gesture.is_none() && !self.editing_paused();
+        let mute = parameter == Strip::Mute.key();
+        if let Some(id) = d.playlist.linked_curve(track, parameter) {
+            let label = if mute {
+                "Unlink mute automation"
+            } else {
+                "Unlink automation"
+            };
+            let unlink = ui
+                .add_enabled(enabled, Button::new(label))
+                .on_hover_text(format!(
+                    "Keep Automation {id} and restore this control's manual value"
+                ));
+            self.pages.probe(
+                &format!("unlink-automation-{track}-{parameter}"),
+                unlink.rect.center(),
+            );
+            if unlink.clicked() {
+                self.edit(json!({"op":"link_automation","id":id,"track":track,"parameter":parameter,"remove":true}));
+                ui.close_menu();
+            }
+        } else if !saved {
+            let label = if mute {
+                "Link mute to automation"
+            } else {
+                "Link to automation"
+            };
+            let choose = ui.menu_button(label, |ui| {
+                ui.set_min_width(144.);
+                ScrollArea::vertical().max_height(260.).show(ui, |ui| {
+                    for id in d.view.playlist_order.iter().filter_map(|row| row.strip_prefix('/')) {
+                        let item = ui.add_enabled(enabled, Button::new(format!("Automation {id}")));
+                        self.pages.probe(&format!("link-automation-{track}-{parameter}-{id}"), item.rect.center());
+                        if item.clicked() {
+                            self.edit(json!({"op":"link_automation","id":id,"track":track,"parameter":parameter}));
+                            ui.close_menu();
+                        }
+                    }
+                });
+            });
+            self.pages.probe(
+                &format!("link-automation-{track}-{parameter}"),
+                choose.response.rect.center(),
+            );
+        }
+    }
+
+    pub(super) fn curve_preview(&self, d: &Pages, id: &str) -> Option<Lane> {
+        let curve = d.playlist.curves.get(id)?;
+        let linked = |track: &str, key: &str, held: &Movement| {
+            !held.points.is_empty() && curve.targets.contains_key(&format!("{track}/{key}"))
+        };
+        match &self.gesture.as_ref()?.source {
+            Source::Mixer(target, held) => {
+                let (track, parameter) = target.automation();
+                if !linked(track, &parameter, held) {
+                    return None;
+                }
+                let control = resolve(&d.score, track, &parameter).ok()??;
+                Some(curve.record(&control, &held.points))
+            }
+            Source::Controls { track, params } => params
+                .values()
+                .find(|(control, held)| linked(track, &control.spec.key, held))
+                .map(|(control, held)| curve.record(control, &held.points)),
         }
     }
 
@@ -628,7 +725,7 @@ impl Studio {
             Source::Controls {
                 track: owner,
                 params,
-            } if owner == track => params.get(parameter)?,
+            } if owner == track => &params.get(parameter)?.1,
             _ => return None,
         };
         (!movement.points.is_empty()).then_some(&movement.points)
@@ -668,26 +765,16 @@ impl Studio {
             return;
         }
         let mut edits = Vec::new();
-        let mut ops = Vec::new();
         for change in changes {
             let parameter = &change.control.spec.key;
-            let movement = params.entry(parameter.clone()).or_default();
+            let (_, movement) = params
+                .entry(parameter.clone())
+                .or_insert_with(|| (change.control.clone(), Movement::default()));
             movement.update(change.value, tick);
-            if commit {
-                if movement.points.is_empty() {
-                    continue;
+            if !commit {
+                if let Some(path) = preview_path(&d.score, track, parameter) {
+                    edits.push(json!({"path":path,"value":change.value}));
                 }
-                let saved = d
-                    .playlist
-                    .automation
-                    .get(track)
-                    .and_then(|lanes| lanes.get(parameter));
-                let lane = change.control.record(saved, &movement.points);
-                ops.push(
-                    json!({"op":"automation","track":track,"parameter":parameter,"lane":lane}),
-                );
-            } else if let Some(path) = preview_path(&d.score, track, parameter) {
-                edits.push(json!({"path":path,"value":change.value}));
             }
         }
         if !commit {
@@ -698,6 +785,18 @@ impl Studio {
                 json!({"op":"ride","phase":"hold","gesture":held.id,"preview":true,"edits":edits});
             self.send_ride(Ride(cmd));
             return;
+        }
+        let mut ops = Vec::new();
+        let mut recorded = std::collections::BTreeSet::new();
+        for (parameter, (control, movement)) in params {
+            if movement.points.is_empty()
+                || d.playlist
+                    .linked_curve(track, parameter)
+                    .is_some_and(|id| !recorded.insert(id))
+            {
+                continue;
+            }
+            ops.push(record_command(d, track, control, &movement.points));
         }
         self.cancel_preview();
         match ops.len() {
@@ -733,7 +832,7 @@ impl Studio {
         match &mut gesture.source {
             Source::Mixer(_, held) if !held.points.is_empty() => held.sample(tick),
             Source::Controls { params, .. } => {
-                for movement in params.values_mut() {
+                for (_, movement) in params.values_mut() {
                     movement.sample(tick);
                 }
             }

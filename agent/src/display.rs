@@ -364,7 +364,7 @@ pub struct Strip {
     /// The playing effects in chain order, each with its kind.
     pub effects: Vec<(String, String)>,
     /// The tracks playing straight into it through their outputs or sends,
-    /// top to bottom: a bus's inputs, or for Master every track whose
+    /// left to right: a bus's inputs, or for Master every track whose
     /// output is Master. Other tracks have none.
     pub inputs: Vec<String>,
 }
@@ -405,22 +405,19 @@ pub struct SendView {
     pub pre: bool,
 }
 
-/// A Playlist track and its mixer strip.
+/// A Mixer strip, optionally associated with a Playlist row.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TrackView {
     pub id: String,
     pub kind: Kind,
     pub name: String,
-    /// Its 0-based place in display order, the tree the outputs make: top
-    /// to bottom on the Playlist and left to right after Master in the
-    /// Mixer, which numbers it `index + 1`. Its row and strip are indented
-    /// `depth` steps.
+    /// Its 0-based place after Master in the expanded Mixer tree.
     pub index: usize,
     /// 0 on the top level, one more inside each bus.
     pub depth: usize,
     /// The bus it outputs to and shows under, `None` on the top level.
     pub parent: Option<String>,
-    /// A bus whose members, and theirs, the Playlist and Mixer hide.
+    /// A bus whose members, and theirs, the Mixer hides.
     pub folded: bool,
     /// How many tracks output to it directly. A bus with members has a fold
     /// arrow.
@@ -502,7 +499,9 @@ pub struct AudioClip {
 /// the same way.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PlaylistView {
-    /// The tracks top to bottom.
+    /// Source IDs, direct owner/parameter lanes and /id curves in Playlist order.
+    pub playlist_order: Vec<String>,
+    /// All Mixer strips left to right, including folded members.
     pub tracks: Vec<TrackView>,
     /// Master's strip, always there.
     pub master: Strip,
@@ -627,6 +626,7 @@ impl PlaylistView {
             }
         };
         let mut view = Self {
+            playlist_order: list.playlist_order(&tree),
             pan_law: list.pan_law,
             swing: list.swing,
             master: strip("backing"),
@@ -668,6 +668,13 @@ impl PlaylistView {
                 strip: strip(id),
             });
         }
+        let rows: HashMap<&str, usize> = view
+            .playlist_order
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (id.as_str(), i))
+            .collect();
+        let place = |id: &str| rows.get(id).copied().unwrap_or(usize::MAX);
         let mut boundaries = HashMap::new();
         let mut at = |tick: u64| -> Result<u64> {
             if let std::collections::hash_map::Entry::Vacant(row) = boundaries.entry(tick) {
@@ -1042,7 +1049,7 @@ fn song_projection_preserves_native_instrument_label() -> Result<()> {
 }
 
 #[test]
-fn the_playlist_view_nests_tracks_under_their_bus() -> Result<()> {
+fn playlist_view_keeps_mixer_nesting_separate_from_playlist_rows() -> Result<()> {
     let score = json!({
         "tempo":[[0,120]],
         "tracks":{
@@ -1062,6 +1069,7 @@ fn the_playlist_view_nests_tracks_under_their_bus() -> Result<()> {
     });
     let clock = music::Clock::new(48000, u64::MAX, &score)?;
     let view = PlaylistView::new(&clock, &score)?;
+    assert_eq!(view.playlist_order, ["keys", "kick", "snare"]);
     let json = serde_json::to_value(&view)?;
     let rows: Vec<Value> = json["tracks"]
         .as_array()
@@ -1097,6 +1105,47 @@ fn the_playlist_view_nests_tracks_under_their_bus() -> Result<()> {
     assert_eq!(json["master"]["inputs"], json!(["keys", "drums", "verb"]));
     let read: PlaylistView = serde_json::from_value(json)?;
     assert_eq!(read, view);
+    Ok(())
+}
+
+#[test]
+fn playlist_order_sorts_both_clip_kinds_without_moving_mixer_strips() -> Result<()> {
+    let score = json!({
+        "tempo":[[0,120]],
+        "tracks":{
+            "a":{"kind":"instrument","name":"A","position":0},
+            "b":{"kind":"instrument","name":"B","position":1},
+            "c":{"kind":"audio","name":"C","position":2},
+            "d":{"kind":"audio","name":"D","position":3}
+        },
+        "clips":{
+            "one":{"take":"Loop","span":[0,12000],"track":"c"},
+            "two":{"take":"Loop","span":[12000,24000],"track":"d"}
+        },
+        "playlist":{
+            "order":["d","backing/gain","b","c","a/pan","a"],
+            "automation":{
+                "a":{"pan":{"points":[[0,0.5]]}},
+                "backing":{"gain":{"points":[[0,0.75]]}}
+            },
+            "samplers":{"a":{},"b":{}},
+            "patterns":{"notes":{"name":"Riff","events":{}}},
+            "placements":{
+                "first":{"pattern":"notes","tick":0,"track":"a"},
+                "last":{"pattern":"notes","tick":960,"track":"b"}
+            }
+        }
+    });
+    let clock = music::Clock::new(48000, u64::MAX, &score)?;
+    let view = PlaylistView::new(&clock, &score)?;
+    assert_eq!(
+        view.playlist_order,
+        ["d", "backing/gain", "b", "c", "a/pan", "a"]
+    );
+    assert_eq!(view.tracks[0].id, "a");
+    assert_eq!(view.tracks[3].id, "d");
+    assert_eq!(view.clips[0].track, "b");
+    assert_eq!(view.audio[0].track, "d");
     Ok(())
 }
 

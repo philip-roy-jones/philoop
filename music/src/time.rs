@@ -92,14 +92,29 @@ pub(crate) fn initial_bpm(score: &Value) -> Result<f64> {
 pub fn automated_tempo(score: &Value) -> Result<Option<Value>> {
     use crate::automation::{Lane, Mode};
     use crate::playlist::PPQ;
-    let Some(raw) =
-        score["playlist"]["automation"]["backing"].get(crate::parameter::Performance::Tempo.key())
-    else {
+    let key = crate::parameter::Performance::Tempo.key();
+    let lane: Lane = if let Some(raw) = score["playlist"]["automation"]["backing"].get(key) {
+        serde_json::from_value(raw.clone())?
+    } else if score["playlist"]["curves"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .any(|(_, curve)| curve["targets"].get("backing/tempo").is_some())
+    {
+        let list = crate::playlist::Playlist::read(score)?;
+        let Some(lane) = list
+            .linked_lanes(score)?
+            .get_mut("backing")
+            .and_then(|m| m.remove(key))
+        else {
+            return Ok(None);
+        };
+        lane
+    } else {
         return Ok(None);
     };
-    let lane: Lane = serde_json::from_value(raw.clone())?;
     lane.validate(score, "backing", "tempo")?;
-    if lane.bypass {
+    if !lane.active() {
         return Ok(None);
     }
     let mut points = std::collections::BTreeMap::from([(0, json!(lane.points[0].1))]);

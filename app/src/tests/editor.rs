@@ -186,6 +186,7 @@ fn the_edit_and_add_menus_make_one_edit_each() {
         assert_eq!(data(&d).view.tracks.last().unwrap().kind, kind);
     }
     assert_eq!(data(&d).view.tracks.len(), 4);
+    assert_eq!(data(&d).view.playlist_order.len(), 3);
     let t = token(&d);
     menu(&mut d, "ADD", "marker");
     settle(&mut d, &t);
@@ -545,12 +546,14 @@ fn draft_tracks_follow_the_mix_and_reuse_the_saved_waveform() {
     assert_eq!(view.sampler_waves["echo"], view.sampler_waves["keys"]);
     assert_eq!(d.app.song.as_ref().unwrap().tracks[5].id, "echo");
     settle(&mut d, &t);
+    let playlist = data(&d).view.playlist_order.clone();
     let t = token(&d);
     d.app
         .edit(json!({"op":"group_tracks","tracks":["keys","echo"],"id":"bus"}));
     d.app.show_release();
     assert_eq!(data(&d).view.tracks[3].id, "bus");
     assert_eq!(d.app.song.as_ref().unwrap().tracks[4].id, "bus");
+    assert_eq!(data(&d).view.playlist_order, playlist);
     settle(&mut d, &t);
     let t = token(&d);
     d.key(Key::Z, Modifiers::COMMAND);

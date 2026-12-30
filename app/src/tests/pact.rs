@@ -144,11 +144,13 @@ fn automation_uses_the_pact_parameter_curve_and_allows_float_ramps() {
         .open_automation("acid".into(), "instrument/filter/cutoff".into());
     d.frame(vec![]);
     let t = token(&d);
-    click(&mut d, "automation-grid-acid-instrument/filter/cutoff");
+    let center = (at(&d, "automation-plot-top").y + at(&d, "automation-plot-bottom").y) * 0.5;
+    let x = at(&d, "automation-grid-acid-instrument/filter/cutoff").x;
+    d.click(pos2(x, center));
     settle(&mut d, &t);
     let lane = &score(&d)["playlist"]["automation"]["acid"]["instrument/filter/cutoff"];
     assert_eq!(lane["mode"], "linear");
-    let value = lane["points"][0][1].as_f64().unwrap();
+    let value = lane["clips"][0]["source"]["points"][0][1].as_f64().unwrap();
     assert!((value - (40_f64 * 18000.).sqrt()).abs() < 0.01);
     let t = token(&d);
     click(&mut d, "automation-more-acid-instrument/filter/cutoff");
@@ -207,7 +209,6 @@ fn automation_search_in_a_plugin_finds_controls_missing_from_its_faceplate() {
         .app
         .edit(json!({"op":"add_track","kind":"instrument","id":"acid","pact_file":file})));
     settle(&mut d, &old);
-    click(&mut d, "automation");
     let window = Win::Instrument("acid".into());
     d.app.open_window(window.clone());
     for _ in 0..5 {
@@ -253,8 +254,7 @@ fn automation_records_a_plugin_drag_as_one_undoable_edit_and_escape_cancels() {
     }
     let original = score(&d)["instruments"]["acid"]["params"].clone();
     let before = token(&d);
-    click(&mut d, "automation");
-    click(&mut d, "automation-write");
+    pages::menu(&mut d, "OPTIONS", "record-automation");
     assert!(d.app.automation_armed());
     click(&mut d, "track-instrument-acid");
     for _ in 0..5 {
@@ -325,8 +325,7 @@ fn automation_records_both_axes_of_a_pad_as_one_edit() {
     settle(&mut d, &old);
     let original = score(&d)["instruments"]["acid"]["params"].clone();
     let before = token(&d);
-    click(&mut d, "automation");
-    click(&mut d, "automation-write");
+    pages::menu(&mut d, "OPTIONS", "record-automation");
     d.app.open_window(Win::Instrument("acid".into()));
     for _ in 0..5 {
         d.frame(vec![]);

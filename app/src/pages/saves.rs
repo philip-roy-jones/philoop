@@ -278,8 +278,9 @@ fn preview(song: &mut Song, cmd: &Value) -> Result<()> {
     let next = philoop_music::project_edits(&data.score, &plan.edits)?;
     let meter = philoop_music::Meter::read(&next)?;
     let clock = philoop_music::Clock::new(data.clock.rate(), u64::MAX, &next)?;
-    let list = philoop_music::playlist::Playlist::read(&next)?;
-    let mut view = philoop::PlaylistView::new(&clock, &next)?;
+    let view = philoop::PlaylistView::new(&clock, &next)?;
+    let mut pages = authoring_bridge::Pages::new(next, clock, view)?;
+    let view = &mut pages.view;
     for row in &mut view.tracks {
         let Some(instrument) = &mut row.instrument else {
             continue;
@@ -331,10 +332,13 @@ fn preview(song: &mut Song, cmd: &Value) -> Result<()> {
         .tracks
         .iter()
         .map(|t| (t.id.as_str(), t.name.as_str(), &t.strip, t.solo));
-    let mut clips = view.audio.iter().peekable();
+    let mut clips = std::collections::HashMap::<_, Vec<_>>::new();
+    for clip in &view.audio {
+        clips.entry(clip.track.as_str()).or_default().push(clip);
+    }
     for (id, name, strip, solo) in std::iter::once(master).chain(tracks) {
         let mut track = rows.remove(id).unwrap_or_else(|| {
-            let spec = next["instruments"].get(id);
+            let spec = pages.score["instruments"].get(id);
             authoring_bridge::Track {
                 id: id.to_owned(),
                 name: String::new(),
@@ -350,7 +354,7 @@ fn preview(song: &mut Song, cmd: &Value) -> Result<()> {
         track.pan = strip.pan as f32;
         track.mute = strip.mute;
         track.solo = solo;
-        while let Some(c) = clips.next_if(|c| c.track == id) {
+        for c in clips.remove(id).into_iter().flatten() {
             track.clips.push(authoring_bridge::Clip {
                 id: c.id.clone(),
                 name: c.take.clone(),
@@ -364,10 +368,7 @@ fn preview(song: &mut Song, cmd: &Value) -> Result<()> {
         song.tracks.push(track);
     }
     song.meter = meter;
-    data.playlist = list;
-    data.view = view;
-    data.clock = clock;
-    data.score = next;
+    *data = pages;
     Ok(())
 }
 

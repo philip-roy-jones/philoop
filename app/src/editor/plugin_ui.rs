@@ -284,6 +284,20 @@ impl State {
             .ok()
             .map(|b| b.manifest.name.clone())
     }
+
+    pub(super) fn automation_manifest(
+        &mut self,
+        root: &Path,
+        spec: &Value,
+    ) -> anyhow::Result<&Manifest> {
+        let rel = spec["files"]["bundle"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("Missing plug-in bundle"))?;
+        let pin = spec["bundle_pin"].as_str().unwrap_or_default();
+        self.load(root, rel, pin)
+            .map(|bundle| &bundle.manifest)
+            .map_err(anyhow::Error::msg)
+    }
 }
 
 enum SurfaceMode {
@@ -326,16 +340,11 @@ impl Studio {
         } else {
             "Instrument".to_string()
         };
-        let bundle = self
+        let manifest = self
             .editor
             .plugins
-            .load(
-                s.workspace.parent()?,
-                spec["files"]["bundle"].as_str()?,
-                spec["bundle_pin"].as_str().unwrap_or_default(),
-            )
+            .automation_manifest(s.workspace.parent()?, spec)
             .ok()?;
-        let manifest = &bundle.manifest;
         let mut control = resolve_pact(manifest, spec, key)
             .ok()?
             .bind(parameter.into());
@@ -565,12 +574,12 @@ impl Studio {
         let mut params = current_params(&manifest, spec);
         let automation = target
             .automation()
-            .and_then(|(track, prefix)| Some((d.playlist.automation.get(track)?, prefix)));
+            .filter(|(track, _)| d.has_automation(track));
         let saved = |key: &str| {
-            let (lanes, prefix) = automation.as_ref()?;
-            lanes.get(&format!("{prefix}{key}"))
+            let (track, prefix) = automation.as_ref()?;
+            d.lane(track, &format!("{prefix}{key}"))
         };
-        let automated = |key: &str| saved(key).filter(|lane| !lane.bypass);
+        let automated = |key: &str| saved(key).filter(|lane| lane.active());
         if automation.is_some() {
             let tick = self.position_tick(d);
             for (key, value) in &mut params {
@@ -983,10 +992,7 @@ impl Studio {
                         continue;
                     }
                     if automated(key).is_some() {
-                        self.status = format!(
-                            "Bypass automation to change {}, or arm automation and move the control during playback.",
-                            param.name
-                        );
+                        self.status = parameter::AUTOMATED_CONTROL_HINT.into();
                         continue;
                     }
                     changes.insert(key.clone(), json!(value));

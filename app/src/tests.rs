@@ -80,7 +80,8 @@ impl Desktop {
     fn below_tracks(&mut self) -> Pos2 {
         self.app.show_pane(crate::editor::Pane::Playlist);
         self.frame(vec![]);
-        let row = self.app.song.as_ref().unwrap().tracks.len() as u16;
+        let pages = self.app.song.as_ref().unwrap().pages.as_ref().unwrap();
+        let row = pages.view.playlist_order.len() as u16 + 1;
         self.app.playlist_spot(row, 1.)
     }
     pub(super) fn save_song(&mut self) {

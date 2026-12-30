@@ -18,9 +18,10 @@ pub(crate) fn automation_frames(
     let tempos = clock.tempo_changes();
     for (track, params) in lanes {
         for (param, mut lane) in params {
-            if lane.bypass {
+            if !lane.active() {
                 continue;
             }
+            lane.clips.clear();
             let mut points = Vec::with_capacity(lane.points.len());
             let mut changes = tempos.iter().skip(1).peekable();
             let mut bends = BTreeMap::new();
@@ -301,6 +302,7 @@ pub(crate) fn visual(e: &Value) -> bool {
     }
     let seg = |i: usize| p.get(i).and_then(Value::as_str);
     match (seg(0), seg(1), p.len()) {
+        (Some("playlist"), Some("order"), 2) => true,
         (Some("playlist"), Some("markers"), 2..=3) => true,
         (Some("playlist"), Some("patterns"), 4) => matches!(seg(3), Some("name" | "color")),
         (Some("tracks"), Some(id), 3) => {
@@ -1082,7 +1084,9 @@ impl Score {
                 self.fit_length()?;
             }
             if check_playlist && self.raw.get("playlist").is_some() {
-                crate::playlist::Playlist::read(&self.raw)?.validate(&self.raw)?;
+                let list = crate::playlist::Playlist::read(&self.raw)?;
+                list.validate(&self.raw)?;
+                list.linked_lanes(&self.raw)?;
             }
             for (kind, id) in keys.iter() {
                 if matches!(

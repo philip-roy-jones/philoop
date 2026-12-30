@@ -175,44 +175,14 @@ impl Studio {
         let x = hints.right();
         let snap_rect = rect(x + 10., two.top() + 3., 92., 26.);
         self.global_snap_selector(ui, snap_rect);
-        if let Some(d) = &s.pages {
-            let lane = rect(snap_rect.right() + 8., snap_rect.top(), 110., 26.);
-            let response = target(ui, lane, "automation");
-            self.pages.probe("automation", lane.center());
-            let on = self.automation_open();
-            let ink = if on { ACCENT } else { WHITE };
-            p.block(
-                lane,
-                3,
-                if on {
-                    rgb(0x49312b)
-                } else if response.hovered() {
-                    LINE
-                } else {
-                    rgb(0x2b2c31)
-                },
-            );
+        if self.automation_armed() {
             p.label(
-                lane.left_center() + vec2(14., 0.),
-                Align2::CENTER_CENTER,
-                ph::CHART_LINE,
-                16.,
-                ink,
-            );
-            p.label(
-                lane.left_center() + vec2(28., 0.),
+                snap_rect.right_center() + vec2(12., 0.),
                 Align2::LEFT_CENTER,
-                "Automation",
+                "Automation recording armed",
                 12.,
-                ink,
+                controls::RED,
             );
-            if response.hovered() {
-                self.hint("Show or hide automation in the Playlist   A");
-            }
-            if response.clicked() {
-                self.toggle_automation(d);
-            }
-            self.automation_tools(ui, lane.right() + 6., lane.top());
         }
     }
 
@@ -358,7 +328,9 @@ impl Studio {
                 if item(ui, &mut self.pages, "audio-track", "Audio track", "") {
                     self.edit(Edit::AddTrack(Kind::Audio));
                 }
-                if item(ui, &mut self.pages, "bus", "Bus", "") {
+                self.playlist_automation_menu(ui, d);
+                if item(ui, &mut self.pages, "bus", "Mixer bus", "") {
+                    self.show_pane(Pane::Mixer);
                     self.edit(Edit::AddTrack(Kind::Bus));
                 }
                 if item(ui, &mut self.pages, "marker", "Marker", "") {
@@ -378,7 +350,12 @@ impl Studio {
                     }
                 }
                 if let Some(d) = pages {
-                    if item(ui, &mut self.pages, "view-automation", "Automation", "A") {
+                    let label = if self.automation_open() {
+                        "Hide automation tracks"
+                    } else {
+                        "Show automation tracks"
+                    };
+                    if item(ui, &mut self.pages, "view-automation", label, "A") {
                         self.toggle_automation(d);
                     }
                 }
@@ -400,6 +377,9 @@ impl Studio {
                     "",
                 ) {
                     self.dialog = Dialog::Settings;
+                }
+                if let Some(d) = pages {
+                    self.record_automation_option(ui, d);
                 }
                 let mut left_resize = self.editor.allow_left_resize;
                 if ui

@@ -323,15 +323,17 @@ pub(super) fn request(path: &Path, r: &Value, registry: Registry) -> Result<Valu
         );
     }
     let [a, b] = interval(&v, r)?;
-    if matches!(op, "prepare_mix" | "mix_route" | "mix_sync") {
-        for (id, lanes) in crate::arrange::rows(&v["score"]["playlist"], "automation")? {
+    if matches!(op, "prepare_mix" | "mix_route" | "mix_sync")
+        && v["score"].get("playlist").is_some()
+    {
+        let mut playlist = crate::playlist::Playlist::read(&v["score"])?;
+        playlist.resolve_curves(&v["score"])?;
+        for (id, lanes) in &playlist.automation {
             ensure!(
-                object(lanes)?
-                    .iter()
-                    .all(|(key, lane)| lane["bypass"] == true
-                        || crate::automation::device_target(id, key).is_some()
-                        || key.starts_with("sampler/")
-                        || matches!(key.as_str(), "tempo" | "swing_mix")),
+                lanes.iter().all(|(key, lane)| !lane.active()
+                    || crate::automation::device_target(id, key).is_some()
+                    || key.starts_with("sampler/")
+                    || matches!(key.as_str(), "tempo" | "swing_mix")),
                 "A stem bank uses static faders. Use preview or export for mixer automation."
             );
         }

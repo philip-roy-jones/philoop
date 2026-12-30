@@ -466,6 +466,26 @@ impl Agent {
             changes.push(format!("Time signature {} → {}", before.meter, after.meter));
         }
         if let (Some(previous), Some(current)) = (&before.pages, &after.pages) {
+            let curves = &current.playlist.curves;
+            for (id, curve) in curves {
+                let old = previous.playlist.curves.get(id);
+                if old == Some(curve) {
+                    continue;
+                }
+                let points = curve.lane.all_points().count();
+                let targets = curve.targets.len();
+                let action = if old.is_none() { "Added" } else { "Edited" };
+                let point = if points == 1 { "point" } else { "points" };
+                let target = if targets == 1 { "target" } else { "targets" };
+                changes.push(format!(
+                    "{action} Automation {id}   {points} {point} · {targets} {target}"
+                ));
+            }
+            for id in previous.playlist.curves.keys() {
+                if !curves.contains_key(id) {
+                    changes.push(format!("Removed Automation {id}"));
+                }
+            }
             let old = &previous.playlist.automation;
             let new = &current.playlist.automation;
             for (id, params) in new {
@@ -484,7 +504,7 @@ impl Agent {
                             philoop_music::automation::Mode::Step => "step",
                         }
                     };
-                    let count = lane.points.len();
+                    let count = lane.all_points().count();
                     let units = if count == 1 { "point" } else { "points" };
                     changes.push(format!(
                         "{}   {key} automation · {count} {units} · {state}",

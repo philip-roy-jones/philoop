@@ -312,14 +312,6 @@ pub fn snapshot(path: &Path, expected: Option<&str>) -> Result<Value> {
     Ok(v)
 }
 
-#[derive(serde::Deserialize, serde::Serialize)]
-struct LaneSummary {
-    #[serde(default)]
-    mode: music::automation::Mode,
-    #[serde(default)]
-    bypass: bool,
-}
-
 fn parameters(root: &Path, view: &Value, cmd: &Value) -> Result<Value> {
     for key in cmd
         .as_object()
@@ -334,22 +326,26 @@ fn parameters(root: &Path, view: &Value, cmd: &Value) -> Result<Value> {
     let score = &view["score"];
     ensure!(score["playlist"].is_object(), "Open a Playlist song first");
     let track = music::playlist::master_key(arrangement::track_arg(cmd, "track")?);
-    let lanes = &score["playlist"]["automation"][track];
+    let list = music::playlist::Playlist::read(score)?;
+    let linked = list.linked_lanes(score)?;
+    let lanes = list.automation.get(track);
+    let links = linked.get(track);
     let controls =
         music::parameter::parameters(score, track, |node| pact::pinned_manifest(root, view, node))?;
     let mut entries = json!({});
     for control in controls {
         let spec = &control.spec;
-        let lane: Option<LaneSummary> = lanes
-            .get(&spec.key)
-            .map(serde::Deserialize::deserialize)
-            .transpose()?;
+        let lane = lanes
+            .and_then(|lanes| lanes.get(&spec.key))
+            .or_else(|| links?.get(&spec.key))
+            .map(|lane| json!({"mode":lane.mode,"bypass":lane.bypass}));
         entries[&spec.key] = json!({
             "name":control.name, "source":control.source, "group":spec.group,
             "base":control.base, "min":spec.min, "max":spec.max, "default":spec.default,
             "kind":spec.kind, "unit":spec.unit, "display":control.display, "curve":spec.curve,
             "skew":spec.skew, "labels":spec.labels,
-            "default_mode":control.mode(), "lane":lane
+            "default_mode":control.mode(), "lane":lane,
+            "linked_curve":list.linked_curve(track, &spec.key)
         });
     }
     Ok(json!({"track":track,"token":view["token"],"parameters":entries}))

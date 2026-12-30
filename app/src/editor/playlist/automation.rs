@@ -3,17 +3,11 @@ use eframe::egui::Event;
 use oac_spec::ParamCurve;
 
 use philoop_music::{
-    automation::{Lane, Mode},
+    automation::{AutomationClip, Lane, Mode},
     parameter::{Display, Parameter as ControlTarget},
 };
 
-const LANE_HEIGHT: f32 = 80.;
-
-#[derive(Clone, Debug)]
-pub(super) struct Row {
-    pub(super) top: f32,
-    pub(super) bottom: f32,
-}
+pub(super) const LANE_HEIGHT: f32 = 80.;
 
 struct Target<'a> {
     track: &'a str,
@@ -50,17 +44,75 @@ impl Target<'_> {
     }
 
     fn save(&self, app: &mut Studio, lane: &Lane) {
+        if self.track.is_empty() {
+            app.edit(json!({"op":"automation_curve","id":self.parameter,"lane":lane}));
+            return;
+        }
         let mut cmd = json!({"op":"automation","track":self.track,"parameter":self.parameter});
-        if lane.points.is_empty() {
+        if lane.points.is_empty() && lane.clips.is_empty() {
             cmd["remove"] = json!(true);
         } else {
             cmd["lane"] = json!(lane);
         }
         app.edit(cmd);
     }
+
+    fn save_points(
+        &self,
+        app: &mut Studio,
+        lane: &Lane,
+        bar: u64,
+        clip: Option<&AutomationClip>,
+        mut source: Lane,
+    ) {
+        let edit = if let Some(c) = clip {
+            ClipEdit::Visible {
+                id: c.id.clone(),
+                source,
+            }
+        } else {
+            let Some(&(tick, _)) = source.points.first() else {
+                return;
+            };
+            for (t, _) in &mut source.points {
+                *t -= tick;
+            }
+            source.bends = source
+                .bends
+                .into_iter()
+                .map(|(t, bend)| (t - tick, bend))
+                .collect();
+            let span = source.points.last().unwrap().0;
+            let max = lane
+                .clips(bar)
+                .iter()
+                .find(|c| c.tick > tick)
+                .map_or(u64::MAX - tick, |c| c.tick - tick);
+            let length = if span == 0 { bar } else { span }.min(max);
+            ClipEdit::Add {
+                id: lane.next_clip_id(),
+                tick,
+                length,
+                source,
+            }
+        };
+        match lane.edit_clip(bar, edit) {
+            Ok(next) => self.save(app, &next),
+            Err(error) => app.status = error.to_string(),
+        }
+    }
+
+    fn delete(&self, app: &mut Studio) {
+        if self.track.is_empty() {
+            app.edit(json!({"op":"automation_curve","id":self.parameter,"remove":true}));
+        } else {
+            app.edit(json!({"op":"automation","track":self.track,"parameter":self.parameter,"remove":true}));
+        }
+    }
 }
 
 enum DragKind {
+    New((u64, f64)),
     Point(Option<usize>),
     Bend(usize),
     Segment(usize),
@@ -69,6 +121,7 @@ enum DragKind {
 
 struct PointDrag {
     press: Pos2,
+    clip: Option<String>,
     kind: DragKind,
     before: Lane,
 }
@@ -85,58 +138,19 @@ enum Shortcut {
 }
 
 #[derive(Default)]
-struct TrackLanes {
-    order: Vec<String>,
-    drafts: BTreeSet<String>,
-    targets: BTreeMap<String, std::sync::Arc<ControlTarget>>,
-    folded: bool,
-}
-
-impl TrackLanes {
-    fn open(&mut self, parameter: &str) {
-        if !self.order.iter().any(|p| p == parameter) {
-            self.order.push(parameter.into());
-            self.drafts.insert(parameter.into());
-        }
-        self.folded = false;
-    }
-
-    fn sync(&mut self, saved: Option<&BTreeMap<String, Lane>>) {
-        self.targets.clear();
-        let stored = |key: &String| saved.is_some_and(|m| m.contains_key(key));
-        self.drafts.retain(|key| !stored(key));
-        self.order
-            .retain(|key| stored(key) || self.drafts.contains(key));
-        if let Some(saved) = saved {
-            let mut added = saved.keys().collect::<BTreeSet<_>>();
-            for key in &self.order {
-                added.remove(key);
-            }
-            self.order.extend(added.into_iter().cloned());
-        }
-    }
-
-    fn visible(&self) -> &[String] {
-        if self.folded {
-            &[]
-        } else {
-            &self.order
-        }
-    }
-}
-
-#[derive(Default)]
 pub(super) struct Panel {
-    pub(super) enabled: bool,
-    tracks: BTreeMap<String, TrackLanes>,
+    pub(super) hidden: bool,
+    pub(super) drafts: BTreeSet<String>,
+    targets: BTreeMap<String, std::sync::Arc<ControlTarget>>,
     target: Option<(String, String)>,
+    added: Option<String>,
     copied: Option<(ControlTarget, Lane)>,
     drag: Option<PointDrag>,
     pub(super) focused: bool,
-    selected: Option<u64>,
+    selected: Option<(String, u64)>,
     armed: bool,
-    draw: bool,
     reveal: bool,
+    arrangement_top: Option<f32>,
     displayed_digest: String,
 }
 
@@ -146,41 +160,32 @@ impl Panel {
     }
 
     pub(super) fn sync(&mut self, s: &Song, d: &Pages) {
+        if let Some(id) = self.added.take_if(|id| d.playlist.curves.contains_key(id)) {
+            self.focus("", &id);
+            self.reveal = true;
+        }
         if !s.digest.is_empty() && self.displayed_digest == s.digest {
             return;
         }
         self.displayed_digest.clone_from(&s.digest);
-        for id in d.playlist.automation.keys() {
-            self.tracks.entry(id.clone()).or_default();
-        }
-        self.tracks.retain(|id, lanes| {
-            lanes.sync(d.playlist.automation.get(id));
-            !lanes.order.is_empty() && (id == "backing" || d.score["tracks"].get(id).is_some())
+        self.targets.clear();
+        self.drafts.retain(|row| {
+            row.split_once('/').is_some_and(|(id, parameter)| {
+                (id == "backing" || d.score["tracks"].get(id).is_some())
+                    && d.playlist.linked_curve(id, parameter).is_none()
+                    && !d
+                        .playlist
+                        .automation
+                        .get(id)
+                        .is_some_and(|m| m.contains_key(parameter))
+            })
         });
     }
 
-    pub(super) fn has_lanes(&self, id: &str) -> bool {
-        self.tracks
-            .get(id)
-            .is_some_and(|lanes| !lanes.order.is_empty())
-    }
-
-    fn reveal_track(&mut self) {
-        if !self.enabled {
-            for lanes in self.tracks.values_mut() {
-                lanes.folded = true;
-            }
-            self.enabled = true;
-        }
-        self.reveal = true;
-    }
-
     fn dismiss(&mut self, track: &str, parameter: &str) {
-        if let Some(lanes) = self.tracks.get_mut(track) {
-            lanes.order.retain(|key| key != parameter);
-            lanes.drafts.remove(parameter);
-            lanes.targets.remove(parameter);
-        }
+        let row = format!("{track}/{parameter}");
+        self.drafts.remove(&row);
+        self.targets.remove(&row);
         if self.active(track, parameter) {
             self.unfocus();
         }
@@ -193,52 +198,52 @@ impl Panel {
         self.cancel();
     }
 
-    pub(super) fn layout(
+    fn target_row(&self) -> Option<String> {
+        self.target
+            .as_ref()
+            .map(|(id, parameter)| format!("{id}/{parameter}"))
+    }
+
+    pub(super) fn scroll_to_target(
         &mut self,
-        d: &Pages,
         rows: &Rows,
-        height: f32,
+        layout: &RowLayout,
         viewport: f32,
         top: &mut f32,
-    ) -> Vec<Row> {
-        if !self.enabled {
-            return Vec::new();
-        }
-        if self.target.as_ref().is_some_and(|(id, parameter)| {
-            (id != "backing" && !rows.number.contains_key(id))
-                || (!parameter.is_empty()
-                    && !self
-                        .tracks
-                        .get(id)
-                        .is_some_and(|lanes| lanes.visible().contains(parameter)))
-        }) {
-            self.armed = false;
-            self.unfocus();
-        }
-        let tracks = rows
-            .indices
-            .iter()
-            .map(|&i| d.view.tracks[i].id.as_str())
-            .chain(["backing"]);
-        let mut layout = Vec::with_capacity(rows.indices.len() + 1);
-        let mut y = 0.;
-        for id in tracks {
-            let visible = self.tracks.get(id).map_or(&[][..], TrackLanes::visible);
-            if self.reveal {
-                if let Some((_, parameter)) = self.target.as_ref().filter(|(t, _)| t == id) {
-                    let end = visible
-                        .iter()
-                        .position(|key| key == parameter)
-                        .map_or(y + height, |i| y + height + (i + 1) as f32 * LANE_HEIGHT);
-                    *top = top.min(y).max(end - viewport);
-                }
+    ) {
+        if self.hidden {
+            if let Some(previous) = self.arrangement_top.take() {
+                *top = previous;
             }
-            let bottom = y + height + LANE_HEIGHT * visible.len() as f32;
-            layout.push(Row { top: y, bottom });
-            y = bottom;
+        } else if let Some(target) = self.target_row() {
+            if let Some(&n) = rows.number.get(&target) {
+                if self.reveal {
+                    let mut first = n;
+                    let mut last = n;
+                    while layout.automation.contains(&(first - 1)) {
+                        first -= 1;
+                    }
+                    while layout.automation.contains(&(last + 1)) {
+                        last += 1;
+                    }
+                    if f32::from(last - first + 1) * LANE_HEIGHT > viewport {
+                        first = n;
+                        last = n;
+                    }
+                    let next = top
+                        .min(layout.offset(first, 0.))
+                        .max(layout.offset(last + 1, 0.) - viewport);
+                    if *top != next {
+                        self.arrangement_top.get_or_insert(*top);
+                        *top = next;
+                    }
+                }
+            } else {
+                self.armed = false;
+                self.unfocus();
+            }
         }
         self.reveal = false;
-        layout
     }
 
     fn active(&self, track: &str, parameter: &str) -> bool {
@@ -258,18 +263,34 @@ impl Panel {
 }
 
 impl Studio {
+    pub(super) fn add_automation_curve(&mut self, d: &Pages) {
+        let id = d.playlist.next_curve_id();
+        if self.edit(json!({"op":"add_automation","id":id})) {
+            self.show_pane(Pane::Playlist);
+            self.editor.playlist.selected.clear();
+            let panel = &mut self.editor.playlist.automation;
+            panel.hidden = false;
+            panel.added = Some(id);
+        }
+    }
+
     pub(crate) fn open_automation(&mut self, track: String, parameter: String) {
         if self.editor.track != track {
             self.select_track(&track);
         }
         let panel = &mut self.editor.playlist.automation;
-        panel.reveal_track();
-        panel
-            .tracks
-            .entry(track.clone())
-            .or_default()
-            .open(&parameter);
-        panel.focus(&track, &parameter);
+        panel.hidden = false;
+        panel.reveal = true;
+        let pages = self.song.as_ref().and_then(|s| s.pages.as_ref());
+        if let Some(id) = pages.and_then(|d| d.playlist.linked_curve(&track, &parameter)) {
+            panel.focus("", id);
+        } else {
+            let row = format!("{track}/{parameter}");
+            if !pages.is_some_and(|d| d.view.playlist_order.contains(&row)) {
+                panel.drafts.insert(row);
+            }
+            panel.focus(&track, &parameter);
+        }
         self.ctx.request_repaint();
     }
 
@@ -278,7 +299,7 @@ impl Studio {
     }
 
     pub(in crate::editor) fn automation_open(&self) -> bool {
-        self.editor.playlist.automation.enabled
+        !self.editor.playlist.automation.hidden
     }
 
     pub(in crate::editor) fn toggle_automation(&mut self, d: &Pages) {
@@ -288,113 +309,45 @@ impl Studio {
         self.playlist_cancel();
         let track = self.editor.track.clone();
         let panel = &mut self.editor.playlist.automation;
-        if panel.enabled {
-            panel.enabled = false;
-            panel.focused = false;
+        panel.unfocus();
+        panel.hidden = !panel.hidden;
+        panel.reveal = !panel.hidden;
+        if panel.hidden {
             panel.armed = false;
-            panel.selected = None;
-            let view = &self.editor.playlist.view;
-            let first = view.track(view.grid.top()).saturating_sub(1);
-            self.editor.playlist.top = f32::from(first) * self.editor.playlist.track_h;
-        } else {
-            panel.enabled = true;
-            let parameter = panel
-                .tracks
-                .get(&track)
-                .and_then(|lanes| lanes.visible().first())
-                .or_else(|| d.playlist.automation.get(&track)?.keys().next())
-                .cloned()
-                .unwrap_or_default();
+        } else if let Some(parameter) = d
+            .playlist
+            .automation
+            .get(&track)
+            .and_then(|lanes| lanes.keys().next())
+            .cloned()
+            .or_else(|| {
+                panel.drafts.iter().find_map(|row| {
+                    let (id, key) = row.split_once('/')?;
+                    (id == track).then(|| key.to_owned())
+                })
+            })
+        {
             panel.focus(&track, &parameter);
-            panel.reveal = true;
         }
     }
 
-    pub(in crate::editor) fn automation_tools(&mut self, ui: &Ui, left: f32, y: f32) {
-        if !self.automation_open() {
-            return;
-        }
-        let panel = &self.editor.playlist.automation;
-        let tools = [
-            (
-                "automation-write",
-                "Record moves",
-                ph::RECORD,
-                controls::RED,
-                panel.armed,
-                "During playback, record changes you make to mixer and plugin controls",
-            ),
-            (
-                "automation-draw",
-                "Draw",
-                ph::PENCIL_SIMPLE,
-                ACCENT,
-                panel.draw,
-                "Drag across a curve to draw multiple points   B",
-            ),
-        ];
-        let p = ui.painter();
-        for (i, (id, label, icon, color, on, hint)) in tools.into_iter().enumerate() {
-            let r = if i == 0 {
-                rect(left, y, 120., 26.)
-            } else {
-                rect(left + 124., y, 68., 26.)
-            };
-            let response = target(ui, r, id);
-            self.pages.probe(id, r.center());
-            let ink = if on {
-                color
-            } else if response.hovered() {
-                WHITE
-            } else {
-                rgb(0xc6c8d1)
-            };
-            p.block(
-                r,
-                3,
-                if on {
-                    blend(PANEL, color, 0.18)
-                } else if response.hovered() {
-                    LINE
-                } else {
-                    HEAD_FILL
-                },
-            );
-            p.label(
-                r.left_center() + vec2(15., 0.),
-                Align2::CENTER_CENTER,
-                icon,
-                16.,
-                ink,
-            );
-            p.label(
-                r.left_center() + vec2(28., 0.),
-                Align2::LEFT_CENTER,
-                label,
-                12.,
-                ink,
-            );
-            if response.hovered() {
-                self.hint(hint);
+    pub(in crate::editor) fn record_automation_option(&mut self, ui: &mut Ui, d: &Pages) {
+        let response = ui
+            .add_enabled(
+                self.gesture.is_none(),
+                Checkbox::new(
+                    &mut self.editor.playlist.automation.armed,
+                    "Record automation",
+                ),
+            )
+            .on_hover_text("Record mixer and plug-in control changes during playback");
+        self.pages
+            .probe("item-record-automation", response.rect.center());
+        if response.changed() {
+            if self.automation_armed() && !self.automation_open() {
+                self.toggle_automation(d);
             }
-            if response.clicked() && self.gesture.is_none() {
-                let panel = &mut self.editor.playlist.automation;
-                if i == 0 {
-                    panel.armed = !on;
-                } else {
-                    panel.draw = !on;
-                }
-            }
-        }
-        let hint = rect(left + 206., y, ui.clip_rect().right() - left - 212., 26.);
-        if hint.width() > 300. {
-            let text = if self.automation_armed() {
-                "Move a control during playback to record changes"
-            } else {
-                "Right-click a knob or fader and choose Automate"
-            };
-            p.with_clip_rect(hint)
-                .label(hint.left_center(), Align2::LEFT_CENTER, text, 12., QUIET);
+            ui.close_menu();
         }
     }
 
@@ -413,23 +366,28 @@ impl Studio {
         {
             return;
         }
-        let pressed = |key| {
+        let pressed = |key, held| {
             ui.input(|i| {
                 i.events.iter().any(|event| {
                     matches!(event, Event::Key {
-            key:k, pressed:true, repeat:false, modifiers, ..
-        } if *k == key && modifiers.is_none())
+                    key:k, pressed:true, repeat:false, modifiers, ..
+                } if *k == key && *modifiers == held)
                 })
             })
         };
-        if pressed(Key::A) {
+        if pressed(Key::A, Modifiers::NONE) {
             self.toggle_automation(d);
-        } else if self.automation_open()
-            && self.editor.playlist.automation.focused
-            && pressed(Key::B)
+            return;
+        }
+        if !self.automation_open() || !self.editor.playlist.automation.focused {
+            return;
+        }
+        if self.active_pane() == Some(Pane::Playlist)
+            && (pressed(Key::ArrowUp, Modifiers::ALT) || pressed(Key::ArrowDown, Modifiers::ALT))
         {
-            let panel = &mut self.editor.playlist.automation;
-            panel.draw = !panel.draw;
+            if let Some(id) = self.editor.playlist.automation.target_row() {
+                self.playlist_move_track(d, &id, pressed(Key::ArrowDown, Modifiers::ALT));
+            }
         }
     }
 
@@ -485,204 +443,155 @@ impl Studio {
         &mut self,
         s: &Song,
         d: &Pages,
-        track: Option<&philoop::TrackView>,
+        owner: &str,
         key: &str,
     ) -> Option<ControlTarget> {
-        let owner = track.map_or("backing", |t| t.id.as_str());
+        if owner.is_empty() {
+            return Some(ControlTarget::automation_curve());
+        }
         match philoop_music::parameter::resolve(&d.score, owner, key).ok()? {
             Some(p) => Some(p),
-            None => self.pact_automation(s, d, track, key),
+            None => {
+                let track = d.view.tracks.iter().find(|t| t.id == owner);
+                self.pact_automation(s, d, track, key)
+            }
         }
     }
 
-    pub(super) fn automation_fold(
-        &mut self,
-        ui: &Ui,
-        v: &View,
-        id: &str,
-        slot: Rect,
-        color: Color32,
-    ) {
-        let panel = &self.editor.playlist.automation;
-        let Some(lanes) = panel.tracks.get(id).filter(|l| !l.order.is_empty()) else {
-            return;
-        };
-        let open = panel.enabled && !lanes.folded;
-        let count = lanes.order.len();
-        let fold = ui
-            .interact(
-                slot.intersect(v.heads),
-                ui.id().with(("automation-fold", id)),
-                Sense::click(),
-            )
-            .on_hover_cursor(CursorIcon::PointingHand);
-        fold.widget_info(|| {
-            WidgetInfo::selected(WidgetType::Button, fold.enabled(), open, "Automation lanes")
-        });
-        self.pages
-            .probe(&format!("automation-fold-{id}"), slot.center());
-        let p = ui.painter().with_clip_rect(v.heads);
-        if open || fold.hovered() {
-            p.block(
-                slot,
-                4,
-                Color32::from_black_alpha(if fold.hovered() { 92 } else { 54 }),
-            );
+    pub(super) fn curve_input(&self, ui: &Ui, v: &View, items: &[Item]) -> bool {
+        let st = &self.editor.playlist;
+        if st.automation.drag.is_some() {
+            return true;
         }
-        if fold.hovered() {
-            let noun = if count == 1 { "lane" } else { "lanes" };
-            self.hint(if open {
-                format!("Collapse {count} automation {noun} · Playback continues")
-            } else {
-                format!("Show {count} automation {noun}")
-            });
+        if st.drag.is_some() || !matches!(st.tool, Tool::Draw | Tool::Paint) {
+            return false;
         }
-        let ink = if fold.hovered() { WHITE } else { color };
-        p.label(
-            slot.left_center() + vec2(12., 0.),
-            Align2::CENTER_CENTER,
-            ph::BEZIER_CURVE,
-            18.,
-            ink,
-        );
-        p.label(
-            slot.right_center() - vec2(8., 0.),
-            Align2::CENTER_CENTER,
-            if open {
-                ph::CARET_DOWN
-            } else {
-                ph::CARET_RIGHT
-            },
-            11.,
-            ink,
-        );
-        if fold.clicked() && self.gesture.is_none() {
-            let panel = &mut self.editor.playlist.automation;
-            if !open {
-                panel.reveal_track();
+        ui.input(|i| {
+            let Some(at) = i
+                .pointer
+                .press_origin()
+                .or_else(|| i.pointer.interact_pos())
+            else {
+                return false;
+            };
+            if !v.grid.contains(at)
+                || !v.over_automation(at)
+                || i.pointer.middle_down()
+                || i.modifiers.command
+                || i.modifiers.ctrl
+            {
+                return false;
             }
-            if let Some(lanes) = panel.tracks.get_mut(id) {
-                lanes.folded = open;
-                if open {
-                    if panel.target.as_ref().is_some_and(|(track, _)| track == id) {
-                        panel.unfocus();
-                    }
-                } else if let Some(first) = lanes.order.first().cloned() {
-                    panel.focus(id, &first);
+            let track = v.track(at.y);
+            let tick = v.tick(at.x);
+            if let Some(item) = items
+                .iter()
+                .find(|item| item.track == track && item.span[0] <= tick && tick < item.span[1])
+            {
+                let r = v.clip(track, item.span);
+                if at.y <= r.top() + HEAD {
+                    return false;
+                }
+                if at.y >= r.bottom() - 8.
+                    && clip_edge(r, at, self.editor.allow_left_resize).is_some()
+                {
+                    return false;
                 }
             }
-            self.ctx.request_repaint();
-        }
+            true
+        })
     }
 
-    pub(super) fn automation_panel(&mut self, ui: &mut Ui, s: &Song, d: &Pages, v: &View) {
-        if v.automation.is_empty() || !self.automation_open() {
+    pub(super) fn automation_rows(
+        &mut self,
+        ui: &mut Ui,
+        s: &Song,
+        d: &Pages,
+        v: &View,
+        grid: &Response,
+        curve_input: bool,
+    ) {
+        if v.layout.automation.is_empty() {
             return;
         }
         let shortcut = self.automation_shortcut(ui);
         let viewport = v.heads.union(v.grid);
-        for n in v.tracks() {
-            let track = self.editor.playlist.rows.track(d, n);
-            let id = track.map_or("backing", |t| t.id.as_str());
-            if !self.editor.playlist.automation.has_lanes(id) {
+        for &n in v.layout.automation.range(v.tracks()) {
+            let rows = &self.editor.playlist.rows;
+            let Some(row_id) = rows.id(n).map(str::to_owned) else {
+                continue;
+            };
+            let Some((id, parameter)) = row_id.split_once('/') else {
+                continue;
+            };
+            let track = rows.strips.get(id).map(|&i| &d.view.tracks[i]);
+            let color = ac::color(d, &row_id);
+            let y = v.y(n);
+            let header = v.header(n);
+            let row = rect(
+                header.left(),
+                y,
+                v.grid.right() - header.left(),
+                LANE_HEIGHT,
+            );
+            let shown = row.intersect(viewport);
+            if !shown.is_positive() {
                 continue;
             }
-            let color = track.map_or(COLORS[2], track_color);
-            let left = v.header_left(track);
-            if track.is_none() {
-                let header = rect(
-                    left,
-                    v.y(n) + 1.,
-                    v.heads.right() - left - 2.,
-                    v.track_h - 2.,
-                );
-                if header.intersects(v.heads) {
-                    let p = ui.painter().with_clip_rect(v.heads);
-                    p.block(header, 3, blend(HEAD_FILL, color, 0.15));
-                    p.block(
-                        rect(left, header.top(), STRIP_WIDTH, header.height()),
-                        1,
-                        color,
-                    );
-                    p.bold(
-                        header.left_center() + vec2(12., 0.),
-                        Align2::LEFT_CENTER,
-                        "Master",
-                        12.,
-                        WHITE,
-                    );
-                    self.automation_fold(ui, v, id, fold_slot(header), color);
-                }
-            }
-            let panel = &self.editor.playlist.automation;
-            let visible = panel.tracks[id].visible();
-            let row = &v.automation[usize::from(n) - 1];
-            if visible.is_empty() || row.bottom <= row.top + v.track_h {
-                continue;
-            }
-            let start = v.y(n) + v.track_h;
-            let strip = rect(left, v.y(n) + 1., STRIP_WIDTH, row.bottom - row.top - 1.);
-            ui.painter().with_clip_rect(v.heads).block(strip, 1, color);
-            let first = ((viewport.top() - start) / LANE_HEIGHT).floor() as usize;
-            let end = ((viewport.bottom() - start) / LANE_HEIGHT).ceil() as usize;
-            let keys = visible[first.min(visible.len())..end.min(visible.len())].to_vec();
-            for (i, parameter) in keys.iter().enumerate() {
-                let y = start + LANE_HEIGHT * (first + i) as f32;
-                let row = rect(left, y, v.grid.right() - left, LANE_HEIGHT);
-                let shown = row.intersect(viewport);
-                let cached = self.editor.playlist.automation.tracks[id]
+            let cached = self.editor.playlist.automation.targets.get(&row_id);
+            let param = if let Some(cached) = cached {
+                cached.clone()
+            } else if let Some(control) = self.automation_control(s, d, id, parameter) {
+                let control = std::sync::Arc::new(control);
+                self.editor
+                    .playlist
+                    .automation
                     .targets
-                    .get(parameter);
-                let param = if let Some(cached) = cached {
-                    cached.clone()
-                } else if let Some(control) = self.automation_control(s, d, track, parameter) {
-                    let control = std::sync::Arc::new(control);
-                    if let Some(lanes) = self.editor.playlist.automation.tracks.get_mut(id) {
-                        lanes.targets.insert(parameter.clone(), control.clone());
-                    }
-                    control
-                } else {
-                    let panel = &mut self.editor.playlist.automation;
-                    if panel.active(id, parameter) {
-                        panel.armed = false;
-                    }
-                    panel.dismiss(id, parameter);
-                    continue;
-                };
-                let mut lane_ui = ui.new_child(
-                    UiBuilder::new()
-                        .id_salt(("envelope", id, parameter))
-                        .max_rect(row),
-                );
-                lane_ui.set_clip_rect(ui.clip_rect().intersect(shown));
-                if lane_ui.input(|input| input.pointer.primary_pressed())
-                    && lane_ui.rect_contains_pointer(shown)
-                    && self.gesture.is_none()
-                    && self.editor.playlist.drag.is_none()
-                {
-                    self.editor.playlist.automation.focus(id, parameter);
+                    .insert(row_id.clone(), control.clone());
+                control
+            } else {
+                let panel = &mut self.editor.playlist.automation;
+                if panel.active(id, parameter) {
+                    panel.armed = false;
                 }
-                let band = Band {
-                    track: id,
-                    parameter,
-                    header: rect(left, y, v.heads.right() - left - 2., LANE_HEIGHT),
-                    area: Rect::from_min_max(pos2(v.grid.left(), y), row.max),
-                    color,
-                    param: &param,
-                    view: v,
-                };
-                band.show(self, &mut lane_ui, s, d, shortcut);
+                panel.dismiss(id, parameter);
+                continue;
+            };
+            let mut lane_ui = ui.new_child(
+                UiBuilder::new()
+                    .id_salt(("envelope", id, parameter))
+                    .max_rect(row),
+            );
+            lane_ui.set_clip_rect(ui.clip_rect().intersect(shown));
+            if lane_ui.input(|input| input.pointer.primary_pressed())
+                && lane_ui.rect_contains_pointer(header)
+                && self.gesture.is_none()
+                && self.editor.playlist.drag.is_none()
+            {
+                self.editor.playlist.automation.focus(id, parameter);
             }
+            let band = Band {
+                grid,
+                curve_input,
+                track: id,
+                owner: track.map_or("Master", |t| t.name.as_str()),
+                parameter,
+                header,
+                area: Rect::from_min_max(pos2(v.grid.left(), y), row.max),
+                color,
+                param: &param,
+                view: v,
+            };
+            band.show(self, &mut lane_ui, s, d, shortcut);
         }
     }
 }
 
-pub(super) fn fold_slot(header: Rect) -> Rect {
-    Rect::from_center_size(header.right_center() - vec2(54., 0.), vec2(36., 24.))
-}
-
 struct Band<'a> {
+    grid: &'a Response,
+    curve_input: bool,
     track: &'a str,
+    owner: &'a str,
     parameter: &'a str,
     header: Rect,
     area: Rect,
@@ -693,8 +602,13 @@ struct Band<'a> {
 
 impl Band<'_> {
     fn probe(&self, app: &mut Studio, id: &str, at: Pos2) {
+        let owner = if self.track.is_empty() {
+            "curve"
+        } else {
+            self.track
+        };
         app.pages
-            .probe(&format!("{id}-{}-{}", self.track, self.parameter), at);
+            .probe(&format!("{id}-{owner}-{}", self.parameter), at);
         if app
             .editor
             .playlist
@@ -735,38 +649,82 @@ impl Band<'_> {
         response
     }
 
-    fn action_top(&self) -> f32 {
-        self.header.top() + if self.param.source.is_none() { 10. } else { 4. }
-    }
-
-    fn title(&self, app: &mut Studio, ui: &Ui, empty: bool) {
+    fn title(&self, app: &mut Studio, ui: &Ui, header: &Response, empty: bool) {
         let h = self.header;
-        let title = rect(h.left() + 11., h.top() + 6., h.width() - 18., 37.);
-        let p = ui.painter().with_clip_rect(title);
-        let first = p.with_clip_rect(rect(
+        let title = rect(h.left() + 10., h.top() + 2., h.width() - 16., 48.);
+        let owner = rect(
             title.left(),
-            self.action_top(),
-            title.width() - if empty { 24. } else { 41. },
-            24.,
-        ));
-        let at = pos2(title.left(), self.action_top() + 12.);
-        let (label, pos) = if let Some(source) = &self.param.source {
-            first.label(at, Align2::LEFT_CENTER, source, 11., QUIET);
-            (p, at + vec2(0., 16.))
+            title.top(),
+            title.width() - if empty { 24. } else { 44. },
+            20.,
+        );
+        let over_owner = ui.rect_contains_pointer(owner);
+        self.probe(app, "automation-owner", owner.center());
+        let p = ui.painter().with_clip_rect(title);
+        let ink = if over_owner {
+            WHITE
         } else {
-            (first, at)
+            blend(self.color, WHITE, 0.35)
         };
-        label.bold(pos, Align2::LEFT_CENTER, &self.param.name, 13., WHITE);
-        if ui.rect_contains_pointer(title) {
+        let label = p.with_clip_rect(owner);
+        label.label(
+            owner.left_center(),
+            Align2::LEFT_CENTER,
+            ph::BEZIER_CURVE,
+            13.,
+            ink,
+        );
+        label.label(
+            owner.left_center() + vec2(17., 0.),
+            Align2::LEFT_CENTER,
+            self.owner,
+            12.,
+            ink,
+        );
+        if over_owner && header.clicked() && app.gesture.is_none() {
+            app.editor.playlist.selected.clear();
+            app.select_track(self.track);
+            app.show_pane(Pane::Mixer);
+            app.editor.playlist.automation.reveal = true;
+        }
+        let name_y = if let Some(source) = &self.param.source {
+            p.label(
+                pos2(title.left(), h.top() + 26.),
+                Align2::LEFT_CENTER,
+                source,
+                11.,
+                QUIET,
+            );
+            h.top() + 41.
+        } else {
+            h.top() + 33.
+        };
+        p.bold(
+            pos2(title.left(), name_y),
+            Align2::LEFT_CENTER,
+            &self.param.name,
+            13.,
+            WHITE,
+        );
+        if over_owner {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            app.hint(format!(
+                "Show {} in the Mixer   Drag to reorder",
+                self.owner
+            ));
+        } else if ui.rect_contains_pointer(title) {
             let source = self.param.source.as_deref().unwrap_or("Mixer");
-            app.hint(format!("{source} · {}", self.param.name));
+            app.hint(format!(
+                "{} · {source} · {}   Right-click for menu",
+                self.owner, self.param.name
+            ));
         }
         if empty
             && self
                 .button(
                     app,
                     ui,
-                    rect(h.right() - 27., self.action_top(), 23., 24.),
+                    rect(h.right() - 27., h.top() + 1., 23., 20.),
                     "automation-remove",
                     ph::X,
                     "Close this empty lane",
@@ -788,20 +746,21 @@ impl Band<'_> {
         lane: &Lane,
         stepped: bool,
         compatible: bool,
+        saved: bool,
     ) -> Option<Shortcut> {
-        let present = !lane.points.is_empty();
-        if !present && !compatible {
+        let present = !lane.points.is_empty() || !lane.clips.is_empty();
+        if !saved && !compatible {
             return None;
         }
         let slot = rect(
             self.header.right() - 48.,
-            if present {
-                self.action_top()
+            if saved {
+                self.header.top() + 1.
             } else {
-                self.header.top() + 46.
+                self.header.top() + 51.
             },
             45.,
-            24.,
+            20.,
         );
         let more = self.button(
             app,
@@ -809,7 +768,7 @@ impl Band<'_> {
             slot,
             "automation-more",
             &format!("Edit  {}", ph::CARET_DOWN),
-            "Curve shape, copy, paste and delete",
+            "Set the curve shape or edit all clips on this track",
         );
         let mut cmd = None;
         popup(app, ui, &more, |app, ui| {
@@ -831,21 +790,21 @@ impl Band<'_> {
             for (id, text, shortcut, key, enabled) in [
                 (
                     "automation-copy",
-                    "Copy points",
+                    "Copy all clips",
                     "Ctrl+C",
                     Shortcut::Copy,
                     present,
                 ),
                 (
                     "automation-cut",
-                    "Cut points",
+                    "Cut all clips",
                     "Ctrl+X",
                     Shortcut::Cut,
                     present,
                 ),
                 (
                     "automation-paste",
-                    "Paste points",
+                    "Replace clips from clipboard",
                     "Ctrl+V",
                     Shortcut::Paste,
                     compatible,
@@ -855,7 +814,7 @@ impl Band<'_> {
                     "Delete automation",
                     "Ctrl+Del",
                     Shortcut::Clear,
-                    present,
+                    saved,
                 ),
             ] {
                 if key == Shortcut::Clear {
@@ -871,6 +830,133 @@ impl Band<'_> {
         cmd
     }
 
+    fn clips(
+        &self,
+        app: &mut Studio,
+        ui: &mut Ui,
+        s: &Song,
+        key: &Target<'_>,
+        lane: &Lane,
+        color: Color32,
+    ) {
+        let v = self.view;
+        let mut area = self.area;
+        area.min.y += 1. + HEAD;
+        area.max.y -= 1.;
+        let panel = &app.editor.playlist.automation;
+        let drag = panel
+            .drag
+            .as_ref()
+            .filter(|_| panel.active(self.track, self.parameter));
+        let at = drag.map(|drag| drag.press).or_else(|| {
+            ui.input(|i| {
+                i.pointer
+                    .press_origin()
+                    .or_else(|| i.pointer.interact_pos())
+            })
+        });
+        let hit = at.filter(|p| self.curve_input && self.area.contains(*p) && v.grid.contains(*p));
+        let plot = area.shrink2(vec2(0., 5.));
+        let tick = hit.map(|p| v.tick(p.x));
+        let clips = lane.clips(s.meter.bar());
+        let under = if let Some(drag) = drag {
+            drag.clip.clone()
+        } else {
+            hit.and_then(|p| {
+                let t = v.tick(p.x);
+                let inside = clips
+                    .iter()
+                    .find(|c| c.tick as f64 <= t && t < (c.tick + c.length) as f64);
+                let end_point = clips.iter().find(|c| {
+                    let end = c.tick + c.length;
+                    (v.x(end as f64) - p.x).abs() < 5.
+                        && c.source
+                            .points
+                            .binary_search_by_key(&(c.offset + c.length), |p| p.0)
+                            .is_ok_and(|i| (key.y(plot, c.source.points[i].1) - p.y).abs() <= 7.)
+                });
+                end_point.or(inside).map(|c| c.id.clone())
+            })
+        };
+        self.probe(app, "automation-plot-top", plot.center_top());
+        self.probe(app, "automation-plot-bottom", plot.center_bottom());
+        let mut gap = [0, u64::MAX];
+        for clip in clips.iter() {
+            let bounds = [clip.tick, clip.tick + clip.length];
+            if let Some(t) = tick {
+                if bounds[1] as f64 <= t {
+                    gap[0] = bounds[1];
+                }
+                if bounds[0] as f64 > t {
+                    gap[1] = gap[1].min(bounds[0]);
+                }
+            }
+            let span = Rect::from_x_y_ranges(
+                v.x(bounds[0] as f64)..=v.x(bounds[1] as f64),
+                area.y_range(),
+            );
+            let visible = span.intersect(area);
+            if !visible.is_positive() {
+                continue;
+            }
+            let graph = Graph {
+                view: v,
+                area: visible,
+                key,
+                color: if clip.mute { QUIET } else { color },
+                base: self.param.base,
+                clip: Some(clip),
+                bounds,
+                lane,
+            };
+            let mut part = clip.visible_lane(lane.mode);
+            part.bypass = clip.mute || lane.bypass;
+            graph.show(
+                app,
+                ui,
+                s,
+                &part,
+                self.grid,
+                under.as_ref() == Some(&clip.id),
+            );
+        }
+        if under.is_none() && hit.is_some() && gap[0] < gap[1] {
+            let mut visible = area;
+            visible.min.x = visible.min.x.max(v.x(gap[0] as f64));
+            visible.max.x = visible.max.x.min(v.x(gap[1] as f64));
+            let graph = Graph {
+                view: v,
+                area: visible,
+                key,
+                color,
+                base: self.param.base,
+                clip: None,
+                bounds: gap,
+                lane,
+            };
+            graph.show(
+                app,
+                ui,
+                s,
+                &Lane {
+                    mode: lane.mode,
+                    ..Lane::default()
+                },
+                self.grid,
+                true,
+            );
+        } else if clips.is_empty() {
+            let tip = "Click to place a clip · Drag to draw a ramp";
+            ui.painter().label(
+                area.left_center() + vec2(14., -5.),
+                Align2::LEFT_CENTER,
+                tip,
+                12.,
+                QUIET,
+            );
+        }
+    }
+
     fn show(&self, app: &mut Studio, ui: &mut Ui, s: &Song, d: &Pages, shortcut: Option<Shortcut>) {
         let p = ui.painter().clone();
         let head = self.header;
@@ -883,6 +969,11 @@ impl Band<'_> {
         let param = self.param;
         let ink = blend(self.color, WHITE, 0.14);
         let body = Rect::from_min_max(head.min + vec2(STRIP_WIDTH, 0.), head.max);
+        p.block(
+            rect(head.left(), head.top(), STRIP_WIDTH, head.height()),
+            1,
+            self.color,
+        );
         p.block(
             body,
             0,
@@ -898,19 +989,52 @@ impl Band<'_> {
             mode: param.mode(),
             ..Lane::default()
         };
-        let stored = d
-            .playlist
-            .automation
-            .get(self.track)
-            .and_then(|m| m.get(self.parameter))
-            .unwrap_or(&empty);
-        let preview = app
-            .automation_samples(self.track, self.parameter)
-            .filter(|points| !points.is_empty())
-            .map(|points| param.record(Some(stored), points));
+        let standalone = self.track.is_empty();
+        let stored = if standalone {
+            &d.playlist.curves[self.parameter].lane
+        } else {
+            d.playlist
+                .automation
+                .get(self.track)
+                .and_then(|m| m.get(self.parameter))
+                .unwrap_or(&empty)
+        };
+        let preview = if standalone {
+            app.curve_preview(d, self.parameter)
+        } else {
+            app.automation_samples(self.track, self.parameter)
+                .filter(|points| !points.is_empty())
+                .map(|points| param.record(Some(stored), points))
+        };
         let lane = preview.as_ref().unwrap_or(stored);
-        let present = !lane.points.is_empty();
-        self.title(app, ui, !present);
+        let present = !lane.points.is_empty() || !lane.clips.is_empty();
+        let row_id = format!("{}/{}", self.track, self.parameter);
+        let saved = ac::row_lane(d, &row_id).is_some();
+        let header = ui.interact(
+            head.intersect(ui.clip_rect()),
+            ui.id().with("automation-header"),
+            Sense::click_and_drag(),
+        );
+        self.probe(app, "automation-header", head.center());
+        if saved {
+            if header.drag_started_by(PointerButton::Primary) {
+                app.editor.playlist.header_drag = Some(row_id.clone());
+            }
+            header.context_menu(|ui| {
+                if ui.button("Delete automation").clicked() {
+                    key.delete(app);
+                    ui.close_menu();
+                }
+                app.playlist_row_menu(ui, d, &row_id);
+            });
+        } else if header.hovered() {
+            app.hint("Place a clip to save this automation track");
+        }
+        if standalone {
+            app.curve_header(ui, d, self.parameter, head, ink);
+        } else {
+            self.title(app, ui, &header, !saved);
+        }
 
         let compatible = app
             .editor
@@ -920,7 +1044,7 @@ impl Band<'_> {
             .as_ref()
             .is_some_and(|(source, _)| source.compatible(param));
         let mut cmd = self
-            .actions(app, ui, lane, stepped, compatible)
+            .actions(app, ui, lane, stepped, compatible, saved)
             .or(shortcut.filter(|_| focused));
         let recording = preview.is_some();
         let color = if recording {
@@ -931,11 +1055,17 @@ impl Band<'_> {
             ink
         };
         let x = head.left() + 10.;
-        let y = head.top() + 46.;
+        let y = head.top() + 51.;
         let mut value = rect(
             x,
             y,
-            head.right() - if !present && compatible { 49. } else { 10. } - x,
+            head.right()
+                - if !standalone && !present && compatible {
+                    49.
+                } else {
+                    10.
+                }
+                - x,
             24.,
         );
         let level = lane
@@ -977,7 +1107,15 @@ impl Band<'_> {
             }
             value.min.x = r.right() + 8.;
         }
-        let label = if recording {
+        let label = if standalone && d.playlist.curves[self.parameter].targets.is_empty() {
+            if present {
+                format!("{} · Unlinked", key.label(level))
+            } else {
+                "Unlinked".into()
+            }
+        } else if standalone && !present {
+            "No points".into()
+        } else if recording {
             format!("Recording · {}", key.label(level))
         } else {
             key.label(level)
@@ -995,12 +1133,11 @@ impl Band<'_> {
                     if cmd == Some(Shortcut::Bypass) {
                         next.bypass = !next.bypass;
                     } else {
-                        next.mode = if next.mode == Mode::Step {
+                        next.set_mode(if next.mode == Mode::Step {
                             Mode::Linear
                         } else {
                             Mode::Step
-                        };
-                        next.bends.clear();
+                        });
                     }
                     key.save(app, &next);
                 }
@@ -1011,29 +1148,27 @@ impl Band<'_> {
                         }
                     }
                 }
-                Some(Shortcut::Cut | Shortcut::Copy | Shortcut::Clear) if present => {
-                    if cmd != Some(Shortcut::Clear) {
-                        app.editor.playlist.automation.copied = Some((param.clone(), lane.clone()));
-                        app.status = "Automation copied".into();
-                    }
-                    if cmd != Some(Shortcut::Copy) {
-                        if cmd == Some(Shortcut::Cut) {
-                            if let Some(lanes) =
-                                app.editor.playlist.automation.tracks.get_mut(self.track)
-                            {
-                                lanes.drafts.insert(self.parameter.into());
-                            }
+                Some(Shortcut::Clear) if saved => {
+                    key.delete(app);
+                    app.editor.playlist.automation.selected = None;
+                }
+                Some(Shortcut::Cut | Shortcut::Copy) if present => {
+                    app.editor.playlist.automation.copied = Some((param.clone(), lane.clone()));
+                    app.status = "Automation copied".into();
+                    if cmd == Some(Shortcut::Cut) {
+                        if !standalone {
+                            app.editor.playlist.automation.drafts.insert(row_id);
                         }
                         key.save(app, &empty);
                         app.editor.playlist.automation.selected = None;
                     }
                 }
                 Some(Shortcut::Delete) => {
-                    if let Some(tick) = app.editor.playlist.automation.selected.take() {
-                        let mut next = lane.clone();
-                        next.remove(tick);
-                        if next != *lane {
-                            key.save(app, &next);
+                    if let Some((id, tick)) = app.editor.playlist.automation.selected.take() {
+                        if let Some(clip) = lane.clips(s.meter.bar()).iter().find(|c| c.id == id) {
+                            let mut source = clip.visible_lane(lane.mode);
+                            source.remove(tick);
+                            key.save_points(app, lane, s.meter.bar(), Some(clip), source);
                         }
                     }
                 }
@@ -1041,17 +1176,7 @@ impl Band<'_> {
             }
         }
         self.probe(app, "automation-grid", self.area.center());
-        let graph = Graph {
-            view: self.view,
-            area: self.area,
-            key: &key,
-            color,
-            base: param.base,
-        };
-
-        self.probe(app, "automation-plot-top", graph.plot().center_top());
-        self.probe(app, "automation-plot-bottom", graph.plot().center_bottom());
-        graph.show(app, ui, s, lane);
+        self.clips(app, ui, s, &key, lane, color);
         p.block(
             rect(body.left(), body.top(), self.area.right() - body.left(), 1.),
             0,
@@ -1088,6 +1213,9 @@ fn popup(app: &mut Studio, ui: &Ui, response: &Response, show: impl FnOnce(&mut 
 }
 
 struct Graph<'a> {
+    clip: Option<&'a AutomationClip>,
+    lane: &'a Lane,
+    bounds: [u64; 2],
     view: &'a View,
     area: Rect,
     key: &'a Target<'a>,
@@ -1097,7 +1225,7 @@ struct Graph<'a> {
 
 impl Graph<'_> {
     fn plot(&self) -> Rect {
-        self.area.shrink2(vec2(0., 8.))
+        self.area.shrink2(vec2(0., 5.))
     }
 
     fn pos(&self, (tick, value): (u64, f64)) -> Pos2 {
@@ -1106,9 +1234,22 @@ impl Graph<'_> {
 
     fn point(&self, at: Pos2, unit: Option<u64>, alt: bool) -> (u64, f64) {
         (
-            nearest(self.view.tick(at.x), unit),
+            nearest(self.view.tick(at.x), unit).clamp(self.bounds[0], self.bounds[1]),
             self.key.value(self.plot(), at.y, alt),
         )
+    }
+
+    /// Cropping may interpolate an endpoint where there is no editable point.
+    fn authored(&self, tick: u64) -> bool {
+        let Some(c) = self.clip else { return true };
+        if !self.bounds.contains(&tick) {
+            return true;
+        }
+        let local = c.offset + (tick - c.tick);
+        c.source
+            .points
+            .binary_search_by_key(&local, |p| p.0)
+            .is_ok()
     }
 
     fn hit(&self, lane: &Lane, at: Pos2) -> Option<usize> {
@@ -1120,6 +1261,7 @@ impl Graph<'_> {
             .enumerate()
             .skip(start)
             .take_while(|(_, p)| p.0 <= hi)
+            .filter(|(_, p)| self.authored(p.0))
             .map(|(i, p)| (i, self.pos(*p).distance(at)))
             .filter(|(_, distance)| *distance <= 7.)
             .min_by(|a, b| a.1.total_cmp(&b.1))
@@ -1136,12 +1278,15 @@ impl Graph<'_> {
         ((y - at.y).abs() <= 6.).then_some(i - 1)
     }
 
-    fn show(&self, app: &mut Studio, ui: &mut Ui, s: &Song, lane: &Lane) {
-        let response = ui.interact(
-            self.area.intersect(ui.clip_rect()),
-            ui.id().with("automation-grid"),
-            Sense::click_and_drag(),
-        );
+    fn show(
+        &self,
+        app: &mut Studio,
+        ui: &mut Ui,
+        s: &Song,
+        lane: &Lane,
+        response: &Response,
+        interactive: bool,
+    ) {
         let (pointer, pressed, released, mods) = ui.input(|i| {
             (
                 i.pointer.interact_pos(),
@@ -1157,14 +1302,16 @@ impl Graph<'_> {
         let mut hover = None;
         let mut edit = None;
         let mut bending = false;
-        let drawing = app.editor.playlist.automation.draw;
+        let drawing = app.editor.playlist.tool == Tool::Paint;
         let selected = |app: &Studio| {
             app.editor
                 .playlist
                 .automation
                 .active(self.key.track, self.key.parameter)
         };
-        if !app.editing_paused()
+        if interactive
+            && !app.editing_paused()
+            && !app.editor.playlist.automation.hidden
             && !app.suppressed
             && !app.reloading
             && !app.pages.needs_refresh
@@ -1176,16 +1323,24 @@ impl Graph<'_> {
                     let mut next = lane.clone();
                     next.remove(lane.points[i].0);
                     app.editor.playlist.automation.selected = None;
-                    self.key.save(app, &next);
+                    self.key
+                        .save_points(app, self.lane, s.meter.bar(), self.clip, next);
                 }
             } else if let Some(at) = pointer {
                 if pressed && response.is_pointer_button_down_on() {
                     app.editor.playlist.selected.clear();
-                    app.select_track(self.key.track);
+                    if !self.key.track.is_empty() {
+                        app.select_track(self.key.track);
+                    }
                     let panel = &mut app.editor.playlist.automation;
                     panel.focus(self.key.track, self.key.parameter);
                     let kind = if drawing {
                         DragKind::Paint(lane.clone(), None)
+                    } else if self.clip.is_none() {
+                        let mut point = self.point(at, unit, alt);
+                        point.0 = floor(self.view.tick(at.x), unit)
+                            .clamp(self.bounds[0], self.bounds[1] - 1);
+                        DragKind::New(point)
                     } else if let Some(i) = segment.filter(|_| hit.is_none()) {
                         if alt
                             && lane.mode == Mode::Linear
@@ -1202,6 +1357,7 @@ impl Graph<'_> {
                     };
                     panel.drag = Some(PointDrag {
                         press: at,
+                        clip: self.clip.map(|c| c.id.clone()),
                         kind,
                         before: lane.clone(),
                     });
@@ -1218,6 +1374,15 @@ impl Graph<'_> {
                         let mut select = None;
                         let dy = if mods.shift { delta.y * 0.15 } else { delta.y };
                         match &mut drag.kind {
+                            DragKind::New(first) => {
+                                next.set(first.0, first.1);
+                                if delta.x.abs() < STILL {
+                                    point = *first;
+                                } else {
+                                    next.set(point.0, point.1);
+                                }
+                                select = Some(point.0);
+                            }
                             DragKind::Point(index) => {
                                 if let Some(i) = *index {
                                     let old = lane.points[i];
@@ -1279,12 +1444,22 @@ impl Graph<'_> {
                                 }
                             }
                             DragKind::Paint(painted, last) => {
-                                point.0 = floor(self.view.tick(at.x), unit);
+                                point.0 = floor(self.view.tick(at.x), unit).clamp(
+                                    self.bounds[0],
+                                    self.bounds[1] - u64::from(self.clip.is_none()),
+                                );
                                 if *last != Some(point) {
                                     painted.paint(last.unwrap_or(point), point, unit);
                                     *last = Some(point);
                                 }
                                 next = painted.clone();
+                                next.points
+                                    .retain(|p| p.0 >= self.bounds[0] && p.0 <= self.bounds[1]);
+                                next.bends.retain(|t, _| {
+                                    next.points
+                                        .last()
+                                        .is_some_and(|p| *t >= self.bounds[0] && *t < p.0)
+                                });
                                 if self.key.control.mode() == Mode::Step {
                                     for p in &mut next.points {
                                         p.1 = p.1.round();
@@ -1296,9 +1471,21 @@ impl Graph<'_> {
                         hover = Some(point);
                         if released {
                             panel.cancel();
-                            panel.selected = select;
+                            panel.selected = select.map(|t| {
+                                (
+                                    self.clip
+                                        .map_or_else(|| self.lane.next_clip_id(), |c| c.id.clone()),
+                                    t,
+                                )
+                            });
                             if next != *lane {
-                                self.key.save(app, &next);
+                                self.key.save_points(
+                                    app,
+                                    self.lane,
+                                    s.meter.bar(),
+                                    self.clip,
+                                    next.clone(),
+                                );
                             }
                         }
                         edit = Some(next);
@@ -1307,7 +1494,10 @@ impl Graph<'_> {
                 if hover.is_none() && response.hovered() {
                     let mut point = self.point(at, unit, alt);
                     if drawing {
-                        point.0 = floor(self.view.tick(at.x), unit);
+                        point.0 = floor(self.view.tick(at.x), unit).clamp(
+                            self.bounds[0],
+                            self.bounds[1] - u64::from(self.clip.is_none()),
+                        );
                     } else if let Some(i) = hit {
                         point = lane.points[i];
                     } else if segment.is_some() {
@@ -1318,10 +1508,43 @@ impl Graph<'_> {
                 }
             }
         }
-        let p = ui.painter().with_clip_rect(self.area);
-        p.block(self.area, 0, Color32::from_black_alpha(60));
         let lane = edit.as_ref().unwrap_or(lane);
-        let highlighted = selected(app) || response.hovered();
+        let mut draw_area = self.area;
+        if self.clip.is_none() {
+            let Some(mut point) = hover else { return };
+            if edit.is_none() {
+                if let Some(at) = pointer {
+                    point.0 =
+                        floor(self.view.tick(at.x), unit).clamp(self.bounds[0], self.bounds[1] - 1);
+                }
+            }
+            let first = lane.points.first().copied().unwrap_or(point);
+            let last = lane.points.last().copied().unwrap_or(point);
+            let end = if first.0 == last.0 {
+                first.0.saturating_add(s.meter.bar())
+            } else {
+                last.0
+            };
+            draw_area.min.x = draw_area.min.x.max(self.view.x(first.0 as f64));
+            draw_area.max.x = draw_area.max.x.min(self.view.x(end as f64));
+            let ghost = ui.painter().with_clip_rect(self.view.grid);
+            let mut outline = draw_area;
+            outline.min.y -= HEAD;
+            ghost.block(outline, 2, self.color.gamma_multiply(0.12));
+            ghost.outline(outline, 2, self.color.gamma_multiply(0.85));
+            if edit.is_none() {
+                let y = self.pos(point).y;
+                ghost.rule(
+                    pos2(draw_area.left(), y),
+                    pos2(draw_area.right(), y),
+                    self.color,
+                );
+                app.hint("Click to place an automation clip · Drag to draw a ramp");
+                return;
+            }
+        }
+        let p = ui.painter().with_clip_rect(draw_area);
+        let highlighted = interactive || selected(app);
         if !lane.points.is_empty() {
             let y = self.key.y(self.plot(), self.key.neutral());
             p.rule(
@@ -1330,27 +1553,19 @@ impl Graph<'_> {
                 WHITE.gamma_multiply(0.12),
             );
         }
-        self.curve(&p, lane, highlighted);
-        if highlighted && lane.points.is_empty() && hover.is_none() && self.area.width() >= 230. {
-            let tip = if drawing {
-                "Drag on the grid to draw a curve"
-            } else {
-                "Click the grid to add your first point"
-            };
-            let badge = Rect::from_center_size(self.area.center(), vec2(220., 27.));
-            p.block(badge, 5, HEADER);
-            p.label(badge.center(), Align2::CENTER_CENTER, tip, 12.5, WHITE);
-        }
+        self.curve(&p, lane, highlighted, draw_area);
         if selected(app) {
-            if let Some(tick) = app.editor.playlist.automation.selected {
-                if let Ok(i) = lane.points.binary_search_by_key(&tick, |p| p.0) {
-                    p.circle_filled(self.pos(lane.points[i]), 3., WHITE);
+            if let Some((id, tick)) = &app.editor.playlist.automation.selected {
+                if self.clip.is_some_and(|c| c.id == *id) {
+                    if let Ok(i) = lane.points.binary_search_by_key(tick, |p| p.0) {
+                        p.circle_filled(self.pos(lane.points[i]), 3., WHITE);
+                    }
                 }
             }
         }
         if let Some(point) = hover {
             let tip = if drawing {
-                "Draw · Alt for freehand"
+                "Paint · Alt for freehand"
             } else if bending {
                 "Bend · Alt+double-click to straighten"
             } else if hit.is_some() {
@@ -1376,8 +1591,9 @@ impl Graph<'_> {
             p.circle_filled(at, 4., WHITE);
             p.circle_stroke(at, 6., Stroke::new(1_f32, self.color));
             let label = self.key.label(point.1);
+            let p = ui.painter().with_clip_rect(self.view.grid);
             let w = (label.chars().count() as f32 * 7. + 14.).max(50.);
-            let left = (at.x + 10.).min(self.area.right() - w);
+            let left = (at.x + 10.).min(self.view.grid.right() - w);
             let y = if at.y < self.area.top() + 28. {
                 at.y + 9.
             } else {
@@ -1389,10 +1605,10 @@ impl Graph<'_> {
         }
     }
 
-    fn curve(&self, p: &Painter, lane: &Lane, highlighted: bool) {
+    fn curve(&self, p: &Painter, lane: &Lane, highlighted: bool, area: Rect) {
         let v = self.view;
-        let start = v.tick(self.area.left()) as u64;
-        let end = v.tick(self.area.right()).ceil() as u64;
+        let start = v.tick(area.left()) as u64;
+        let end = v.tick(area.right()).ceil() as u64;
         if lane.points.is_empty() {
             let y = self.key.y(self.plot(), self.base);
             p.extend(Shape::dashed_line(
@@ -1454,10 +1670,13 @@ impl Graph<'_> {
         }
         let width: f32 = if highlighted { 2. } else { 1.6 };
         p.add(Shape::line(line, Stroke::new(width, color)));
+        let mut handles = p.clone();
+        handles.set_clip_rect(area.expand2(vec2(5., 0.)).intersect(self.view.grid));
+        let p = &handles;
         let mut last_x = f32::NEG_INFINITY;
         for &point in visible {
             let pos = self.pos(point);
-            if pos.x - last_x >= 5. {
+            if pos.x - last_x >= 5. && self.authored(point.0) {
                 if highlighted {
                     p.circle(pos, 3.4, GRID, Stroke::new(1.6_f32, color));
                 } else {

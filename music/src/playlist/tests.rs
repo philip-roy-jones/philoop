@@ -731,6 +731,7 @@ fn track_fields_change_one_at_a_time_and_refuse_loops() -> Result<()> {
             json!({"path":["tracks","kick","position"],"value":0}),
             json!({"path":["tracks","keys","output"],"value":"drums"}),
             json!({"path":["tracks","keys","position"],"value":1}),
+            json!({"path":["playlist","order"],"value":["keys","sub","kick","loop"]}),
         ]
     );
     assert_eq!(
@@ -1487,6 +1488,547 @@ fn to(output: &str) -> TrackChange {
     TrackChange {
         output: Some(output.into()),
         ..Default::default()
+    }
+}
+
+fn clip_rows(score: &Value) -> Result<Vec<String>> {
+    Ok(Playlist::read(score)?.playlist_order(&track_tree(score)?))
+}
+
+#[test]
+fn playlist_moves_include_automation_and_ignore_mixer_folds() -> Result<()> {
+    let mut score = nested();
+    score["tracks"]["drums"]["folded"] = json!(true);
+    score["tracks"]["vox"] = json!({"kind":"audio","name":"Vox","position":4});
+    score["playlist"]["automation"]["drums"]["gain"] = json!({"points":[[0,0.5]]});
+    let list = Playlist::read(&score)?;
+    assert_eq!(
+        clip_rows(&score)?,
+        ["keys", "kick", "snare", "pad", "vox", "drums/gain"]
+    );
+    for id in ["drums", "verb", "backing", "master", "missing"] {
+        assert!(list.move_playlist_track_edits(&score, id, 0).is_err());
+    }
+    assert!(list
+        .move_playlist_track_edits(&score, "kick", 1)?
+        .is_empty());
+    let edits = list.move_playlist_track_edits(&score, "vox", 2)?;
+    assert_eq!(edits.len(), 1);
+    assert!(crate::score::visual(&edits[0]));
+    let next = applied(&score, &edits)?;
+    assert_eq!(
+        clip_rows(&next)?,
+        ["keys", "kick", "vox", "snare", "pad", "drums/gain"]
+    );
+    assert_eq!(next["tracks"], score["tracks"]);
+    assert_eq!(
+        next["playlist"]["automation"],
+        score["playlist"]["automation"]
+    );
+    let list = Playlist::read(&next)?;
+    let edits = list.move_playlist_track_edits(&next, "vox", 4)?;
+    assert_eq!(applied(&next, &edits)?, score);
+    Ok(())
+}
+
+#[test]
+fn legacy_source_order_and_draft_curves_resolve_to_one_row_each() -> Result<()> {
+    let mut score = studio();
+    score["playlist"]["order"] = json!(["loop", "keys", "kick", "sub"]);
+    score["playlist"]["automation"] = json!({
+        "drums":{"pan":{"points":[[0,0.1]]}},
+        "keys":{"pan":{"points":[[0,0.0]]}},
+        "backing":{"gain":{"points":[[0,1.0]]}}
+    });
+    load(&score)?;
+    let list = Playlist::read(&score)?;
+    let initial = clip_rows(&score)?;
+    assert_eq!(
+        initial,
+        [
+            "loop",
+            "keys",
+            "keys/pan",
+            "kick",
+            "sub",
+            "drums/pan",
+            "backing/gain"
+        ]
+    );
+    let drafts = BTreeSet::from(["keys/gain".into(), "keys/pan".into()]);
+    let rows = list.playlist_order_with_drafts(&initial, &drafts);
+    score["playlist"]["automation"]["keys"]["gain"] = json!({"points":[[0,0.5]]});
+    assert_eq!(rows, clip_rows(&score)?);
+    let list = Playlist::read(&score)?;
+    let edits = list.move_playlist_track_edits(&score, "backing/gain", 1)?;
+    let moved = applied(&score, &edits)?;
+    assert_eq!(
+        clip_rows(&moved)?,
+        [
+            "loop",
+            "backing/gain",
+            "keys",
+            "keys/gain",
+            "keys/pan",
+            "kick",
+            "sub",
+            "drums/pan"
+        ]
+    );
+    assert_eq!(moved["tracks"], score["tracks"]);
+    assert_eq!(
+        moved["playlist"]["automation"],
+        score["playlist"]["automation"]
+    );
+    Ok(())
+}
+
+#[test]
+fn legacy_group_metadata_keeps_all_rows_visible_and_independently_movable() -> Result<()> {
+    let mut score = studio();
+    score["playlist"]["automation"]["drums"]["gain"] = json!({"points":[[0,0.8]]});
+    score["playlist"]["order"] = json!(["kick", "drums/gain", "loop", "keys", "sub"]);
+    score["playlist"]["grouped"] = json!(["drums/gain", "loop"]);
+    score["playlist"]["collapsed"] = json!(["kick"]);
+    load(&score)?;
+    let list = Playlist::read(&score)?;
+    assert_eq!(
+        clip_rows(&score)?,
+        ["kick", "drums/gain", "loop", "keys", "sub"]
+    );
+    let serialized = serde_json::to_value(&list)?;
+    assert!(serialized.get("grouped").is_none());
+    assert!(serialized.get("collapsed").is_none());
+    assert_eq!(serialized["order"], score["playlist"]["order"]);
+
+    let moved = applied(&score, &list.move_playlist_track_edits(&score, "kick", 3)?)?;
+    assert_eq!(
+        clip_rows(&moved)?,
+        ["drums/gain", "loop", "keys", "kick", "sub"]
+    );
+    let list = Playlist::read(&moved)?;
+    let moved = applied(
+        &moved,
+        &list.move_playlist_track_edits(&moved, "drums/gain", 1)?,
+    )?;
+    assert_eq!(
+        clip_rows(&moved)?,
+        ["loop", "drums/gain", "keys", "kick", "sub"]
+    );
+    assert_eq!(moved["tracks"], score["tracks"]);
+    assert_eq!(
+        moved["playlist"]["automation"],
+        score["playlist"]["automation"]
+    );
+    assert_eq!(applied(&moved, &crate::difference(&moved, &score))?, score);
+    let list = Playlist::read(&moved)?;
+    let removed = applied(
+        &moved,
+        &list.automation_edits(&moved, "drums", "gain", None)?,
+    )?;
+    assert_eq!(clip_rows(&removed)?, ["loop", "keys", "kick", "sub"]);
+    score["playlist"]["unrecognized"] = json!(true);
+    assert!(Playlist::read(&score).is_err());
+    Ok(())
+}
+
+fn link(score: &Value, track: &str, key: &str) -> Result<Value> {
+    let control = crate::parameter::resolve(score, master_key(track), key)?.unwrap();
+    applied(
+        score,
+        &Playlist::read(score)?.link_curve_edits(score, "1", track, key, Some(&control))?,
+    )
+}
+
+#[test]
+fn linked_automation_clips_map_once_and_keep_editable_sources_when_cloned() -> Result<()> {
+    let mut song = studio();
+    let original_length = load(&song)?.frames;
+    song["playlist"]["curves"]["1"]["lane"] = json!({"clips":[
+        {"id":"1","tick":960,"length":960,"source":{"points":[[0,0.0],[480,1.0]]}},
+        {"id":"2","tick":3840,"length":7680,"source":{"points":[[0,0.5]]}}
+    ]});
+    let song = link(
+        &link(&link(&song, "master", "pan")?, "drums", "gain")?,
+        "kick",
+        "mute",
+    )?;
+    let live = load(&song)?;
+    assert_eq!(live.authored(), song);
+    assert_eq!(live.frames, original_length);
+    let pan = &live.automation["backing"]["pan"];
+    assert!(pan.clips.is_empty());
+    let frame = |tick| frame(&song, 48000, tick).unwrap();
+    assert_eq!(pan.value(frame(1200)), Some(0.0));
+    assert_eq!(pan.value(frame(3000)), Some(1.0));
+    assert_eq!(pan.value(frame(3840)), Some(0.0));
+    let mute = &live.automation["kick"]["mute"];
+    assert_eq!(mute.value(frame(1200)), Some(0.0));
+    assert_eq!(mute.value(frame(1440)), Some(1.0));
+    let list = Playlist::read(&song)?;
+    let (id, edits) = list.clone_track_edits(&song, "drums", None, None)?;
+    let cloned = applied(&song, &edits)?;
+    let mapped = &Playlist::read(&cloned)?.automation[&id]["gain"];
+    assert_eq!(mapped.clips.len(), 2);
+    assert_eq!(mapped.clips[0].source.points[1], (480, MAX_VOLUME));
+    assert_eq!(mapped.value(1440), Some(MAX_VOLUME));
+    assert_eq!(cloned["playlist"]["curves"], song["playlist"]["curves"]);
+    Ok(())
+}
+
+#[test]
+fn muted_and_empty_automation_rows_keep_their_assignments_without_driving_controls() -> Result<()> {
+    let mut song = studio();
+    song["playlist"]["automation"] = json!({
+        "backing":{"tempo":{"points":[]}},
+        "drums":{"pan":{"clips":[{"id":"1","mute":true,"tick":0,"length":960,
+            "source":{"points":[[0,0.0],[1920,0.5]]}}]}}
+    });
+    song["playlist"]["curves"]["1"]["lane"] =
+        song["playlist"]["automation"]["drums"]["pan"].clone();
+    let mut song = link(&song, "master", "gain")?;
+    assert!(load(&song)?.automation.is_empty());
+    assert!(crate::time::automated_tempo(&song)?.is_none());
+    let rows = clip_rows(&song)?;
+    for row in ["backing/tempo", "drums/pan", "/1"] {
+        assert!(rows.iter().any(|id| id == row));
+    }
+    let mut bad = song.clone();
+    bad["playlist"]["curves"]["1"]["lane"]["clips"][0]["source"]["points"][1][1] = json!(1.1);
+    assert!(load(&bad).is_err());
+    song["playlist"]["automation"]["drums"]["pan"]["clips"][0]["source"]["points"][1][1] =
+        json!(1.1);
+    assert!(load(&song).is_err());
+    Ok(())
+}
+
+#[test]
+fn song_time_edits_shift_automation_clip_bounds_and_preserve_trimmed_points() -> Result<()> {
+    let mut song = studio();
+    let lane = json!({"clips":[{"id":"1","tick":960,"length":960,"offset":240,
+        "source":{"points":[[0,0.0],[960,1.0],[1920,0.0]]}}]});
+    song["playlist"]["automation"]["drums"]["pan"] = lane.clone();
+    song["playlist"]["curves"]["1"]["lane"] = lane;
+    let list = Playlist::read(&song)?;
+    let shifted = applied(&song, &list.automation_time_edits(0, 480, true)?)?;
+    let next = Playlist::read(&shifted)?;
+    let pan = &next.automation["drums"]["pan"];
+    assert_eq!(pan, &next.curves["1"].lane);
+    assert_eq!(pan.clips[0].tick, 1440);
+    assert_eq!(pan.clips[0].offset, 240);
+    assert_eq!(pan.clips[0].source.points.len(), 3);
+    assert_eq!(pan.value(1440), Some(0.25));
+    let restored = applied(&shifted, &next.automation_time_edits(0, 480, false)?)?;
+    assert_eq!(Playlist::read(&restored)?, list);
+    let removed = applied(&song, &list.automation_time_edits(960, 1920, false)?)?;
+    assert!(load(&removed)?.automation.is_empty());
+    assert_eq!(clip_rows(&removed)?, clip_rows(&song)?);
+    Ok(())
+}
+
+#[test]
+fn tempo_automation_clips_hold_in_gaps_and_fall_back_to_the_authored_map_when_muted() -> Result<()>
+{
+    let mut song = studio();
+    song["tempo"] = json!([[0, 100]]);
+    song["playlist"]["automation"]["backing"]["tempo"] = json!({
+        "mode":"step","clips":[
+            {"id":"1","tick":0,"length":960,"source":{"points":[[0,120]]}},
+            {"id":"2","tick":1920,"length":960,"source":{"points":[[0,60]]}}
+        ]
+    });
+    assert_eq!(frame(&song, 48000, 2880)?, 96000);
+    for clip in song["playlist"]["automation"]["backing"]["tempo"]["clips"]
+        .as_array_mut()
+        .unwrap()
+    {
+        clip["mute"] = json!(true);
+    }
+    assert!(crate::time::automated_tempo(&song)?.is_none());
+    assert!(load(&song)?.automation.is_empty());
+    assert_eq!(frame(&song, 48000, 2880)?, 86400);
+    Ok(())
+}
+
+#[test]
+fn free_curve_can_be_drawn_before_linking_and_controls_multiple_ranges() -> Result<()> {
+    let original = studio();
+    let list = Playlist::read(&original)?;
+    assert_eq!(list.next_curve_id(), "1");
+    let empty = applied(&original, &list.add_curve_edits(&original, "1")?)?;
+    let list = Playlist::read(&empty)?;
+    assert_eq!(list.next_curve_id(), "2");
+    assert_eq!(clip_rows(&empty)?, ["keys", "sub", "kick", "loop", "/1"]);
+    assert!(load(&link(&empty, "master", "pan")?)?.automation.is_empty());
+    let lane: Lane = serde_json::from_value(
+        json!({"points":[[0,0.0],[960,0.5],[1920,1.0]],"bends":{"0":0.35}}),
+    )?;
+    let drawn = applied(&empty, &list.curve_edits(&empty, "1", Some(&lane))?)?;
+    assert!(load(&drawn)?.automation.is_empty());
+    let linked = link(
+        &link(&link(&drawn, "master", "pan")?, "drums", "gain")?,
+        "kick",
+        "mute",
+    )?;
+    assert_eq!(clip_rows(&linked)?, clip_rows(&empty)?);
+    assert_eq!(linked["tracks"], original["tracks"]);
+    assert!(linked["playlist"].get("automation").is_none());
+    let list = Playlist::read(&linked)?;
+    assert_eq!(list.linked_curve("master", "pan"), Some("1"));
+    let mapped = list.linked_lanes(&linked)?;
+    assert_eq!(
+        mapped["backing"]["pan"].points,
+        [(0, -1.), (960, 0.), (1920, 1.)]
+    );
+    assert_eq!(mapped["drums"]["gain"].points[2].1, MAX_VOLUME);
+    assert_eq!(mapped["drums"]["gain"].bends, lane.bends);
+    assert_eq!(mapped["kick"]["mute"].mode, crate::automation::Mode::Step);
+    assert!(mapped["kick"]["mute"].bends.is_empty());
+    assert_eq!(
+        load(&linked)?.automation["backing"]["pan"].points[1],
+        (24000, 0.)
+    );
+    let unlinked = applied(
+        &linked,
+        &list.link_curve_edits(&linked, "1", "master", "pan", None)?,
+    )?;
+    assert_eq!(Playlist::read(&unlinked)?.curves["1"].lane, lane);
+    assert!(!load(&unlinked)?.automation.contains_key("backing"));
+    let moved = applied(&linked, &list.move_playlist_track_edits(&linked, "/1", 0)?)?;
+    assert_eq!(clip_rows(&moved)?[0], "/1");
+    let removed = applied(
+        &moved,
+        &Playlist::read(&moved)?.curve_edits(&moved, "1", None)?,
+    )?;
+    assert_eq!(removed, original);
+    assert_eq!(
+        applied(&removed, &crate::difference(&removed, &moved))?,
+        moved
+    );
+    Ok(())
+}
+
+#[test]
+fn free_curve_links_do_not_steal_existing_automation_and_follow_targets() -> Result<()> {
+    let mut song = studio();
+    song["playlist"]["curves"] =
+        json!({"1":{"lane":{"points":[[0,0.1],[960,0.9]]}},"2":{"lane":{"points":[]}}});
+    song["tracks"]["keys"]["sends"] = json!({"drums":0.5});
+    song["playlist"]["automation"]["keys"]["pan"] = json!({"points":[[0,-0.5]]});
+    assert!(link(&song, "keys", "pan").is_err());
+    let song = link(&link(&song, "keys", "send:drums")?, "drums", "gain")?;
+    let list = Playlist::read(&song)?;
+    let gain = crate::parameter::resolve(&song, "drums", "gain")?.unwrap();
+    assert!(list
+        .link_curve_edits(&song, "2", "drums", "gain", Some(&gain))
+        .is_err());
+    assert!(list
+        .automation_edits(&song, "drums", "gain", Some(&list.curves["1"].lane))
+        .is_err());
+    let shifted = applied(&song, &list.automation_time_edits(480, 960, true)?)?;
+    assert_eq!(
+        Playlist::read(&shifted)?.curves["1"]
+            .lane
+            .points
+            .last()
+            .unwrap()
+            .0,
+        1440
+    );
+    let no_send = applied(
+        &song,
+        &send_edits(&song, "keys", "drums", None, None, true)?,
+    )?;
+    assert_eq!(Playlist::read(&no_send)?.curves["1"].targets.len(), 1);
+    let no_bus = applied(&song, &list.delete_track_edits(&song, "drums")?)?;
+    assert!(Playlist::read(&no_bus)?.curves["1"].targets.is_empty());
+    assert_eq!(
+        Playlist::read(&no_bus)?.curves["1"].lane,
+        list.curves["1"].lane
+    );
+    let mut bad = song.clone();
+    bad["playlist"]["curves"]["1"]["lane"]["points"] = json!([[0, 1.1]]);
+    assert!(load(&bad).is_err());
+    Ok(())
+}
+
+#[test]
+fn free_curve_follows_effect_routes_and_drives_the_same_tempo_clock() -> Result<()> {
+    let mut song = studio();
+    song["playlist"]["curves"] = json!({"1":{"lane":{"points":[[0,0.5]]}}});
+    song["tracks"]["loop"]["effects"] = json!(["warm"]);
+    song["effects"] = json!({"warm":crate::arrange::silence()});
+    let song = link(&link(&song, "loop", "slot/warm/mix")?, "master", "tempo")?;
+    assert_eq!(crate::time::automated_tempo(&song)?.unwrap()[0][1], 266.0);
+    let parked = applied(
+        &song,
+        &Playlist::read(&song)?.route_effect("loop", &["warm".into()], "warm", false)?,
+    )?;
+    let moved = applied(
+        &parked,
+        &Playlist::read(&parked)?.route_effect("kick", &[], "warm", true)?,
+    )?;
+    assert_eq!(
+        Playlist::read(&moved)?.linked_curve("kick", "slot/warm/mix"),
+        Some("1")
+    );
+    let removed = applied(
+        &moved,
+        &Playlist::read(&moved)?.remove_effect_slot_edits(&moved, "kick", 0)?,
+    )?;
+    assert_eq!(Playlist::read(&removed)?.curves["1"].targets.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn moving_an_effect_preserves_its_automation_row_and_removing_it_cleans_up() -> Result<()> {
+    let mut song = studio();
+    song["tracks"]["loop"]["effects"] = json!(["warm"]);
+    song["effects"] = json!({"warm":crate::arrange::silence()});
+    song["playlist"]["automation"]["loop"]["slot/warm/mix"] = json!({"points":[[0,0.5]]});
+    song["playlist"]["order"] = json!(["keys", "loop/slot/warm/mix", "kick", "sub", "loop"]);
+    let park = Playlist::read(&song)?.route_effect("loop", &["warm".into()], "warm", false)?;
+    let parked = applied(&song, &park)?;
+    let change = Playlist::read(&parked)?.route_effect("kick", &[], "warm", true)?;
+    let moved = applied(&parked, &change)?;
+    assert_eq!(clip_rows(&moved)?[1], "kick/slot/warm/mix");
+    let edits = Playlist::read(&moved)?.remove_effect_slot_edits(&moved, "kick", 0)?;
+    let removed = applied(&moved, &edits)?;
+    assert_eq!(clip_rows(&removed)?, ["keys", "kick", "sub", "loop"]);
+    Ok(())
+}
+
+#[test]
+fn deleting_a_bus_cleans_up_its_automation_and_dependent_send_rows() -> Result<()> {
+    let mut song = studio();
+    song["tracks"]["keys"]["sends"] = json!({"drums":0.5});
+    song["playlist"]["automation"]["keys"]["send:drums"] = json!({"points":[[0,0.5]]});
+    song["playlist"]["automation"]["drums"]["gain"] = json!({"points":[[0,0.7]]});
+    song["playlist"]["order"] = json!([
+        "drums/gain",
+        "keys/send:drums",
+        "keys",
+        "kick",
+        "sub",
+        "loop"
+    ]);
+    load(&song)?;
+    let list = Playlist::read(&song)?;
+    let gone = applied(&song, &list.delete_track_edits(&song, "drums")?)?;
+    assert_eq!(clip_rows(&gone)?, ["keys", "kick", "sub", "loop"]);
+    for edit in [
+        send_edits(&song, "keys", "drums", None, None, true)?,
+        list.track_reset_edits(&song, "keys")?,
+    ] {
+        let next = applied(&song, &edit)?;
+        assert_eq!(
+            clip_rows(&next)?,
+            ["drums/gain", "keys", "kick", "sub", "loop"]
+        );
+        assert!(!clip_rows(&next)?.contains(&"keys/send:drums".into()));
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_automation_row_ids_are_refused() {
+    let mut song = studio();
+    song["playlist"]["automation"]["keys"]["pan"] = json!({"points":[[0,0.0]]});
+    for suffix in [
+        vec!["keys/pan", "keys/pan"],
+        vec!["keys/gain"],
+        vec!["drums"],
+        vec!["sub/pan"],
+    ] {
+        song["playlist"]["order"] = json!(["keys", "sub", "kick", "loop"]
+            .into_iter()
+            .chain(suffix)
+            .collect::<Vec<_>>());
+        assert!(load(&song).is_err());
+    }
+}
+
+#[test]
+fn playlist_order_survives_mixer_edits_with_and_without_a_saved_order() -> Result<()> {
+    let original = nested();
+    let moved = Playlist::read(&original)?.move_playlist_track_edits(&original, "snare", 0)?;
+    for score in [original.clone(), applied(&original, &moved)?] {
+        let list = Playlist::read(&score)?;
+        let before = clip_rows(&score)?;
+        for edits in [
+            list.track_edits(&score, "keys", &to("drums"))?,
+            list.track_reset_edits(&score, "kick")?,
+            list.group_tracks_edits(&score, &["keys".into(), "pad".into()], None, None)?
+                .1,
+            move_track_edits(&score, "drums", usize::MAX)?,
+            move_track_edits(&score, "pad", 2)?,
+            list.clone_track_edits(&score, "drums", None, None)?.1,
+            list.delete_track_edits(&score, "drums")?,
+        ] {
+            let next = applied(&score, &edits)?;
+            assert_eq!(clip_rows(&next)?, before);
+            assert_eq!(applied(&next, &crate::difference(&next, &score))?, score);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn deleting_a_moved_clone_restores_implicit_source_order() -> Result<()> {
+    let score = nested();
+    let (id, clone) = Playlist::read(&score)?.clone_track_edits(&score, "pad", None, None)?;
+    let copied = applied(&score, &clone)?;
+    let moved = applied(&copied, &move_track_edits(&copied, &id, 0)?)?;
+    assert!(moved["playlist"]["order"].is_array());
+    let deleted = applied(
+        &moved,
+        &Playlist::read(&moved)?.delete_track_edits(&moved, &id)?,
+    )?;
+    assert_eq!(deleted["playlist"], score["playlist"]);
+    Ok(())
+}
+
+#[test]
+fn playlist_appends_new_sources_inserts_copies_and_prunes_deleted_rows() -> Result<()> {
+    let score = nested();
+    let list = Playlist::read(&score)?;
+    let (_, add) = list.add_track_edits(
+        &score,
+        Some("vox"),
+        "Vox",
+        NewTrack::Audio,
+        Some(0),
+        Some("drums"),
+    )?;
+    let added = applied(&score, &add)?;
+    assert_eq!(clip_rows(&added)?, ["keys", "kick", "snare", "pad", "vox"]);
+    let (_, copy) = Playlist::read(&added)?.clone_track_edits(&added, "snare", None, None)?;
+    let cloned = applied(&added, &copy)?;
+    assert_eq!(
+        clip_rows(&cloned)?,
+        ["keys", "kick", "snare", "snare-2", "pad", "vox"]
+    );
+    let delete = Playlist::read(&cloned)?.delete_track_edits(&cloned, "kick")?;
+    assert_eq!(
+        clip_rows(&applied(&cloned, &delete)?)?,
+        ["keys", "snare", "snare-2", "pad", "vox"]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_saved_playlist_order_requires_exactly_the_instrument_and_audio_tracks() {
+    let mut score = studio();
+    for order in [
+        json!(["keys", "sub", "loop"]),
+        json!(["keys", "sub", "loop", "loop"]),
+        json!(["keys", "sub", "kick", "missing"]),
+        json!(["keys", "sub", "kick", "drums"]),
+        json!(["keys", "sub", "kick", "loop", "backing"]),
+        Value::Null,
+    ] {
+        score["playlist"]["order"] = order;
+        assert!(load(&score).is_err());
     }
 }
 

@@ -759,6 +759,58 @@ fn mixer_automation_is_audible_bypassable_and_reversible() -> Result<()> {
 }
 
 #[test]
+fn editing_direct_automation_clips_preserves_manual_settings_and_empty_rows() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut desk, song) = song(dir.path())?;
+    let before = bars(&desk, &song, 1)?;
+    assert!(loud(&before));
+    let silent_lane = act(
+        &mut desk,
+        json!({"op":"automation","track":"master","parameter":"gain","lane":{
+            "clips":[{"id":"1","tick":0,"length":1920,"source":{"points":[[0,0.0]]}}]
+        }}),
+        &song,
+    )?;
+    assert!(silent(&bars(&desk, &silent_lane, 1)?));
+    let edit = |edit: Value| json!({"op":"automation_clip","track":"master/gain","edit":edit});
+    let muted = act(
+        &mut desk,
+        edit(json!({"action":"mute","id":"1","mute":true})),
+        &silent_lane,
+    )?;
+    assert!(close(&bars(&desk, &muted, 1)?, &before));
+    let restored = reverse(&mut desk, &muted, &muted)?;
+    assert_eq!(restored["digest"], silent_lane["digest"]);
+    let linked = run(
+        &mut desk,
+        &restored,
+        json!([
+            edit(json!({"action":"duplicate","id":"1","new_id":"2","tick":1920,"linked":true})),
+            edit(json!({"action":"source","id":"2","source":{"points":[[0,1.0]]}}))
+        ]),
+    )?;
+    assert!(close(&bars(&desk, &linked, 1)?, &before));
+    let clips = &linked["score"]["playlist"]["automation"]["backing"]["gain"]["clips"];
+    assert_eq!(clips[1]["source"], clips[0]["source"]);
+    assert_eq!(clips[0]["source"]["points"][0][1], 1.0);
+    let empty = run(
+        &mut desk,
+        &linked,
+        json!([
+            edit(json!({"action":"delete","id":"2"})),
+            edit(json!({"action":"delete","id":"1"}))
+        ]),
+    )?;
+    assert_eq!(
+        empty["score"]["playlist"]["automation"]["backing"]["gain"]["points"],
+        json!([])
+    );
+    assert_eq!(empty["score"]["tracks"], song["score"]["tracks"]);
+    assert!(close(&bars(&desk, &empty, 1)?, &before));
+    Ok(())
+}
+
+#[test]
 fn mixer_automation_bends_are_audible_and_undoable() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (mut desk, v) = song(dir.path())?;
@@ -893,7 +945,6 @@ fn invalid_mixer_automation_is_rejected_atomically() -> Result<()> {
     let (mut desk, v) = song(dir.path())?;
     for (track, parameter, points) in [
         ("absent", "gain", json!([[0, 1]])),
-        ("keys", "gain", json!([])),
         ("keys", "gain", json!([[0, 1], [0, 0]])),
         ("keys", "gain", json!([[1, 0], [0, 1]])),
         ("keys", "gain", json!([[0, 2]])),
@@ -922,6 +973,11 @@ fn invalid_mixer_automation_is_rejected_atomically() -> Result<()> {
     }
     for cmd in [
         json!({"op":"automation","track":"keys","parameter":"gain"}),
+        json!({"op":"automation","track":"keys","parameter":"gain","lane":{}}),
+        json!({"op":"automation","track":"keys","parameter":"gain","lane":{"clips":[],"points":[]}}),
+        json!({"op":"automation","track":"keys","parameter":"gain","lane":{"clips":[
+            {"id":"1","tick":0,"length":960,"mute":true,"source":{"points":[[0,-1.0]]}}
+        ]}}),
         json!({"op":"automation","track":"keys","parameter":"gain","lane":{"points":[[0,1]]},"remove":true}),
         json!({"op":"automation","track":"keys","parameter":"gain","lane":{"points":[[0,1]],"mode":"hold"}}),
         json!({"op":"automation","track":"keys","parameter":"gain","lane":{"points":[[0,1],[960,0]],"bends":{"0":1.1}}}),
@@ -2407,6 +2463,62 @@ fn native_rate_wav_and_aiff_load_like_fl_studio_without_import_resampling() -> R
 
     assert_eq!(std::fs::read(&wav44)?, wav44_before);
     assert_eq!(std::fs::read(&aiff44)?, aiff44_before);
+    Ok(())
+}
+
+#[test]
+fn standalone_curve_links_resolve_plugin_parameters_and_follow_replaced_samples() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("targets.phlp");
+    let mut desk = Desk::default();
+    let source = desk.request(&json!({"op":"describe"}), false)?["pact_language"]
+        ["example_instrument"]
+        .clone();
+    let start = desk.request(&json!({"op":"new","path":path}), false)?;
+    let sample = dir.path().join("quiet.wav");
+    std::fs::write(&sample, fixture::wav(&[[0.25; 2]; 2400])?)?;
+    let linked = run(
+        &mut desk,
+        &start,
+        json!([
+            {"op":"load_sample","track":"sampler","file":sample},
+            {"op":"add_track","kind":"instrument","id":"synth","pact_source":source},
+            {"op":"add_automation","id":"4"},
+            {"op":"link_automation","id":"4","track":"sampler","parameter":"sampler/normalize"},
+            {"op":"link_automation","id":"4","track":"synth","parameter":"instrument/filter/cutoff"}
+        ]),
+    )?;
+    let catalog = desk.request(&json!({"op":"parameters","track":"synth"}), false)?;
+    let cutoff = &catalog["parameters"]["instrument/filter/cutoff"];
+    assert_eq!(cutoff["linked_curve"], "4");
+    assert!(cutoff["lane"].is_null());
+    assert_eq!(
+        linked["score"]["playlist"]["samplers"]["sampler"]["normalize_gain"],
+        4.
+    );
+    let next = dir.path().join("quieter.wav");
+    std::fs::write(&next, fixture::wav(&[[0.125; 2]; 2400])?)?;
+    let active = run(
+        &mut desk,
+        &linked,
+        json!([
+            {"op":"automation_curve","id":"4","lane":{"points":[[0,1.0]]}},
+            {"op":"load_sample","track":"sampler","file":next}
+        ]),
+    )?;
+    assert_eq!(
+        active["score"]["playlist"]["samplers"]["sampler"]["normalize_gain"],
+        8.
+    );
+    for (track, key, mode) in [
+        ("sampler", "sampler/normalize", "step"),
+        ("synth", "instrument/filter/cutoff", "linear"),
+    ] {
+        let catalog = desk.request(&json!({"op":"parameters","track":track}), false)?;
+        let control = &catalog["parameters"][key];
+        assert_eq!(control["linked_curve"], "4");
+        assert_eq!(control["lane"]["mode"], mode);
+    }
     Ok(())
 }
 

@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+mod clips;
+pub use clips::{AutomationClip, ClipEdit, ClipSource};
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
@@ -13,18 +16,15 @@ pub enum Mode {
     Step,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Lane {
-    /// Strictly increasing ticks and absolute mixer values.
+    /// Playback in song ticks. Derived from clips when placements exist.
     pub points: Vec<(u64, f64)>,
     /// Optional exponential bend by starting tick. Zero is a straight segment.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub bends: BTreeMap<u64, f64>,
-    #[serde(default)]
     pub mode: Mode,
-    #[serde(default)]
     pub bypass: bool,
+    pub clips: Vec<AutomationClip>,
 }
 
 fn passes(points: &[(u64, f64)]) -> impl Iterator<Item = &[(u64, f64)]> {
@@ -175,6 +175,10 @@ impl Lane {
     /// keeps the preceding pass outside its range. A first recording keeps
     /// the manual value before the punch and in gaps, then holds its last point.
     pub fn record(&mut self, initial: f64, points: &[(u64, f64)]) {
+        if !self.clips.is_empty() {
+            self.record_clips(initial, points);
+            return;
+        }
         let Some(last) = points.iter().map(|p| p.0).max() else {
             return;
         };
@@ -209,6 +213,9 @@ impl Lane {
         let span = stop
             .checked_sub(start)
             .context("Reversed automation range")?;
+        if !self.clips.is_empty() && span > 0 {
+            return self.edit_clip_time(start, stop, insert);
+        }
         let at = self.points.partition_point(|p| p.0 < start);
         if span == 0 || at == self.points.len() {
             return Ok(None);
@@ -264,9 +271,8 @@ impl Lane {
         Ok((next != *self).then_some(next))
     }
 
-    pub(crate) fn validate(&self, score: &Value, track: &str, parameter: &str) -> Result<()> {
-        let target = crate::parameter::resolve(score, track, parameter)?;
-        ensure!(!self.points.is_empty(), "An automation lane needs points");
+    pub(crate) fn validate_shape(&self) -> Result<()> {
+        self.validate_clips()?;
         ensure!(
             self.points.windows(2).all(|pair| pair[0].0 < pair[1].0),
             "Automation ticks must be strictly increasing"
@@ -275,7 +281,12 @@ impl Lane {
             &self.points,
             self.mode == Mode::Linear,
             &self.bends,
-        )?;
+        )
+    }
+
+    pub(crate) fn validate(&self, score: &Value, track: &str, parameter: &str) -> Result<()> {
+        let target = crate::parameter::resolve(score, track, parameter)?;
+        self.validate_shape()?;
         if let Some(control) = target {
             let (min, max) = (control.spec.min, control.spec.max);
             ensure!(
@@ -283,7 +294,7 @@ impl Lane {
                 "{parameter} requires step automation"
             );
             ensure!(
-                self.points.iter().all(|p| control.validate_value(p.1)),
+                self.all_points().all(|p| control.validate_value(p.1)),
                 "Automation for {track} {parameter} needs values from {min} to {max}"
             );
         }
@@ -429,6 +440,7 @@ mod tests {
             bends: BTreeMap::new(),
             mode: Mode::Step,
             bypass: true,
+            ..Lane::default()
         };
         lane.write(&[]);
         assert!(lane.bypass);
@@ -475,6 +487,7 @@ mod tests {
                 bends: BTreeMap::new(),
                 mode,
                 bypass: true,
+                ..Lane::default()
             };
             let mut lane = original.clone();
             lane.record(0.5, &[]);
