@@ -25,9 +25,10 @@ pub struct HostConfig {
     pub max_table_elements: usize,
     /// Epoch ticker resolution in milliseconds.
     pub epoch_tick_ms: u64,
-    /// Maximum wall time for a single `pact_process` block before epoch-trapping.
+    /// Default wall time limit for a single `pact_process` block, including live playback.
     pub process_timeout_ms: u64,
-    /// Maximum wall time for control-plane calls (`describe`, `init`, `state`, `tool`).
+    /// Wall time limit for control calls. Unpaced renders can opt into this
+    /// budget with [`PactInstance::use_background_deadline`].
     pub control_timeout_ms: u64,
 }
 
@@ -124,7 +125,7 @@ impl PactEngine {
     pub fn new(config: HostConfig) -> Result<Self> {
         let mut wt_cfg = Config::new();
         wt_cfg.cranelift_opt_level(OptLevel::Speed);
-        wt_cfg.cranelift_nan_canonicalization(true);
+        wt_cfg.cranelift_nan_canonicalization(false);
         wt_cfg.wasm_simd(true);
         wt_cfg.wasm_multi_value(true);
         wt_cfg.epoch_interruption(true);

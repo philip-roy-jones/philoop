@@ -28,16 +28,20 @@ path = "../benches/iteration.rs"
 name = "session_latency"
 path = "../benches/session_latency.rs"
 
+[[example]]
+name = "pact_performance"
+path = "../benches/pact/main.rs"
+test = true
+
 [features]
 default = ["devices"]
 preserve-order = ["serde_json/preserve_order"]
 devices = ["dep:cpal", "dep:audio_thread_priority"]
+device-bench = ["devices"]
 
 [dependencies]
-oac-spec.workspace = true
 pact-spec.workspace = true
 pact-host.workspace = true
-pact-lang.workspace = true
 base64 = "0.22"
 anyhow = "1"
 bytemuck = "1"

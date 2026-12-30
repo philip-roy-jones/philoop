@@ -378,6 +378,7 @@ enum Misbehavior {
     OutOfBoundsRead,
     MemoryBomb,
     EmitNan,
+    DivideChannels,
 }
 
 fn build_adversarial_wasm(kind: Misbehavior) -> Vec<u8> {
@@ -532,6 +533,20 @@ fn build_adversarial_wasm(kind: Misbehavior) -> Vec<u8> {
             f.instruction(&I::LocalGet(1));
             f.instruction(&f32c(f32::NAN));
             f.instruction(&I::F32Store(mem(0, 2)));
+            f.instruction(&I::I32Const(0));
+        }
+        Misbehavior::DivideChannels => {
+            // EXTERNAL: For a one-frame stereo block the two samples are adjacent.
+            f.instruction(&I::LocalGet(1));
+            f.instruction(&f32c(0.5));
+            f.instruction(&I::F32Store(mem(0, 2)));
+            f.instruction(&I::LocalGet(1));
+            f.instruction(&I::LocalGet(0));
+            f.instruction(&I::F32Load(mem(0, 2)));
+            f.instruction(&I::LocalGet(0));
+            f.instruction(&I::F32Load(mem(4, 2)));
+            f.instruction(&I::F32Div);
+            f.instruction(&I::F32Store(mem(4, 2)));
             f.instruction(&I::I32Const(0));
         }
     }
@@ -910,7 +925,7 @@ fn stereo_effect_params_math_telemetry_state_tool_and_determinism() -> Result<()
     let wasm = build_stereo_effect_wasm(&manifest);
     assert!(wasm.len() < 2048, "unexpected wasm size {}", wasm.len());
     let bundle = PluginBundle::from_wasm(manifest, &wasm).unwrap();
-    assert!(bundle.ui.is_none());
+    assert!(bundle.editor.is_none());
 
     let engine = PactEngine::new(HostConfig::default())?;
     let compiled = engine.compile_bundle(&bundle)?;
@@ -1167,4 +1182,136 @@ fn sandbox_contains_oob_trap_memory_bomb_and_nan_output() -> Result<()> {
     assert!(ol.iter().all(|&s| s == 0.0));
     assert!(or.iter().all(|&s| s == 0.0));
     Ok(())
+}
+
+#[test]
+fn non_finite_wasm_arithmetic_faults_and_silences_both_channels() -> Result<()> {
+    let engine = PactEngine::new(HostConfig::default())?;
+    let core = engine.compile(&build_adversarial_wasm(Misbehavior::DivideChannels))?;
+    for numerator in [0., 1., -1.] {
+        let mut inst = core.instantiate(48_000., 1, None, None)?;
+        let mut left = [0.];
+        let mut right = [0.];
+        let mut divide = |denominator: f32, l: &mut [f32], r: &mut [f32]| {
+            inst.process(
+                &[&[numerator], &[denominator]],
+                &mut [l, r],
+                1,
+                &[],
+                &Transport::default(),
+            )
+        };
+        divide(2., &mut left, &mut right)?;
+        assert_eq!([left[0], right[0]], [0.5, numerator / 2.]);
+        let err = divide(0., &mut left, &mut right).unwrap_err();
+        assert!(err.to_string().contains("non-finite"), "{err:#}");
+        assert_eq!([left[0], right[0]], [0., 0.]);
+        assert!(inst.fault().is_some());
+    }
+    Ok(())
+}
+
+#[test]
+fn interleaved_effect_matches_planar_audio_and_rejects_invalid_blocks() -> Result<()> {
+    let engine = PactEngine::new(HostConfig::default())?;
+    let bundle = serde_json::from_slice(include_bytes!("../../../tests/fixtures/pact/gain.pact"))?;
+    let core = engine.compile_bundle(&bundle)?;
+    let mut planar = core.instantiate(48000., 7, None, None)?;
+    let mut stereo = core.instantiate(48000., 7, None, None)?;
+    let transport = Transport::default();
+    stereo.process_stereo(&mut [], &[], &transport)?;
+    let mut frames = [
+        [0., -0.],
+        [-0., 0.],
+        [f32::MIN_POSITIVE, -f32::MIN_POSITIVE],
+        [0.5, -0.25],
+        [0.25, 0.75],
+        [-0.5, -0.125],
+        [1., -1.],
+    ];
+    let left = frames.map(|f| f[0]);
+    let right = frames.map(|f| f[1]);
+    let (mut l, mut r) = ([0.; 7], [0.; 7]);
+    planar.process(
+        &[&left, &right],
+        &mut [&mut l, &mut r],
+        frames.len(),
+        &[],
+        &transport,
+    )?;
+    stereo.process_stereo(&mut frames, &[], &transport)?;
+    for (i, frame) in frames.into_iter().enumerate() {
+        assert_eq!(frame.map(f32::to_bits), [l[i], r[i]].map(f32::to_bits));
+    }
+    let mut too_long = [[1.; 2]; 8];
+    assert!(stereo
+        .process_stereo(&mut too_long, &[], &transport)
+        .is_err());
+    assert_eq!(too_long, [[0.; 2]; 8]);
+    assert!(stereo.fault().is_none());
+    let mut faulty = engine
+        .compile(&build_adversarial_wasm(Misbehavior::DivideChannels))?
+        .instantiate(48000., 1, None, None)?;
+    let mut block = [[1., 0.]];
+    let err = faulty
+        .process_stereo(&mut block, &[], &transport)
+        .unwrap_err();
+    assert!(err.to_string().contains("non-finite"), "{err:#}");
+    assert_eq!(block, [[0.; 2]]);
+    assert!(faulty.fault().is_some());
+    Ok(())
+}
+
+#[test]
+fn invalid_block_silences_only_the_requested_output() -> Result<()> {
+    let engine = PactEngine::new(HostConfig::default())?;
+    let bundle = serde_json::from_slice(include_bytes!("../../../tests/fixtures/pact/gain.pact"))?;
+    let mut inst = engine
+        .compile_bundle(&bundle)?
+        .instantiate(48000., 8, None, None)?;
+    let mut left = [1.; 7];
+    let mut right = [1.; 3];
+    let input = [1.; 8];
+    let result = inst.process(
+        &[&input, &input],
+        &mut [&mut left, &mut right],
+        5,
+        &[],
+        &Transport::default(),
+    );
+    assert!(result.is_err());
+    assert_eq!(left, [0., 0., 0., 0., 0., 1., 1.]);
+    assert_eq!(right, [0.; 3]);
+    assert!(inst.fault().is_none());
+    Ok(())
+}
+
+#[test]
+fn flush_only_subnormal_output_samples() {
+    let engine = PactEngine::new(HostConfig::default()).unwrap();
+    let bundle =
+        serde_json::from_slice(include_bytes!("../../../tests/fixtures/pact/gain.pact")).unwrap();
+    let core = engine.compile_bundle(&bundle).unwrap();
+    let input = [
+        1.0,
+        2. * f32::MIN_POSITIVE,
+        f32::MIN_POSITIVE,
+        -f32::MIN_POSITIVE,
+        0.,
+    ];
+    for size in [1, 5] {
+        let mut inst = core.instantiate(48000., 5, None, None).unwrap();
+        let mut output = [0.; 5];
+        for (src, dst) in input.chunks(size).zip(output.chunks_mut(size)) {
+            inst.process(
+                &[src, src],
+                &mut [dst, &mut [0.; 5]],
+                size,
+                &[],
+                &Transport::default(),
+            )
+            .unwrap();
+        }
+        assert_eq!(output, [0.5, f32::MIN_POSITIVE, 0., 0., 0.]);
+    }
 }

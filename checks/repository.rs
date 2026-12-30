@@ -3,13 +3,7 @@ use anyhow::{ensure, Context, Result};
 use regex::Regex;
 use std::{borrow::Cow, fs, io::ErrorKind, path::Path, sync::LazyLock};
 
-const MARKDOWN_ALLOWLIST: &[&str] = &[
-    "AGENTS.md",
-    "PHILOSOPHY.md",
-    "README.md",
-    "oac/SPEC.md",
-    "pact/SPEC.md",
-];
+const MARKDOWN_ALLOWLIST: &[&str] = &["AGENTS.md", "PHILOSOPHY.md", "README.md", "pact/SPEC.md"];
 static MARKDOWN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\.(md|markdown|mdx|mdown|mdwn|mkd|mkdn|mkdown)$").unwrap());
 
@@ -149,12 +143,12 @@ pub fn check() -> Result<()> {
         .split_terminator('\0')
         .chain(untracked_sources(&untracked))
     {
-        check_path(name)?;
         let path = Path::new(name);
         let metadata = match fs::symlink_metadata(path) {
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
             result => result.with_context(|| format!("inspect {name}"))?,
         };
+        check_path(name)?;
         ensure!(metadata.is_file(), "Expected a regular file at {name}");
         let bytes = fs::read(path).with_context(|| format!("read {name}"))?;
         check_source(name, &bytes)?;
@@ -185,7 +179,6 @@ mod tests {
             "AGENTS.md",
             "PHILOSOPHY.md",
             "README.md",
-            "oac/SPEC.md",
             "pact/SPEC.md",
             "app/src/assistant/markdown.rs",
             "README.md.bak",
@@ -196,7 +189,7 @@ mod tests {
             "ARCHITECTURE.md",
             "readme.md",
             "agent/README.md",
-            "docs/oac/SPEC.md",
+            "docs/pact/SPEC.md",
             "notes/plan.MD",
             ".github/pull_request_template.Md",
             "docs/new guide.Markdown",

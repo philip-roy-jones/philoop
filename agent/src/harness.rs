@@ -620,8 +620,23 @@ fn review(desk: &Desk, mut request: Value, path_only: bool) -> Result<Review> {
     let cwd = adapter.path(root);
     let agent_host = adapter.path(&host);
     let cli_folder = adapter.path(&folder);
-    data["listening"] = json!({"server":server,"tool":"listen","rate":v["rate"],"max_windows":64,"max_seconds":15,"philoop_agent":agent_host,
-        "workflow":"Verify the approved .phlp song file independently in the working directory. Use philoop_agent JSON lines on stdin with op describe (for Playlist ops, PACT DSP syntax, pact_ui monolithic faceplate schema, and oac_view_schema for plugin_view) and op open with the absolute path. Check token and digest, call listen before editing. Other sessions may edit the same song. On a conflict, inspect and listen to the latest revision. Reapply independent edits with the current token. Ask before replacing another writer's work. You can synthesize portable PACT instruments and effects with pact_compile, add_track with kind instrument or instrument (pact_source + optional pact_ui bespoke monolithic faceplate + optional pact_theme modular OAC style), and add_effect. Use OAC (plugin_inspect, plugin_set, plugin_tool) to control plugins headlessly, and use plugin_view only when surfacing a temporary focused agent micro-UI for the musician (which automatically opens in the foreground styled with the plugin's modular theme). Preserve IDs. Repeat listen on the new revision and compare audio. Explain the changes and controls. Never use a device or send other files."});
+    let workflow = concat!(
+        "Verify the approved .phlp song file independently in the working directory. ",
+        "Use philoop_agent JSON lines on stdin with op describe for Playlist operations, the PACT ABI and pact.editor. ",
+        "Use op open with the absolute path. Check token and digest, then call listen before editing. ",
+        "Other sessions may edit the same song. On a conflict, inspect and listen to the latest revision. ",
+        "Reapply independent edits with the current token. Ask before replacing another writer's work. ",
+        "Use pact_pack with absolute wasm_file and out paths and optional editor_dir to package compiled PACT WebAssembly and a local web editor into a new .pact file. ",
+        "Each web editor needs index.html and agent-view.js. ",
+        "Add instruments and effects with add_track (kind instrument), instrument or add_effect using pact_file. ",
+        "Use plugin_inspect, plugin_set and plugin_tool to control plugins headlessly. ",
+        "For a plugin with has_editor, use plugin_view with a title and a selection of manifest controls or clear:true for the full editor. ",
+        "Preserve IDs. Repeat listen on the new revision and compare audio. Explain the changes and controls. Never use a device or send other files."
+    );
+    data["listening"] = json!({
+        "server":server,"tool":"listen","rate":v["rate"],"max_windows":64,
+        "max_seconds":15,"philoop_agent":agent_host,"workflow":workflow
+    });
     adapter
         .audio
         .describe(&mut data["listening"], &mut scope, &cli_folder);

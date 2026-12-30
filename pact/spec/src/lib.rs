@@ -1,25 +1,24 @@
 //! PACT (Portable Audio Core Technology) ABI v1 specification, packed
 //! real-time event codec, and portable `.pact` bundle format.
-//!
-//! PACT natively implements OAC (`oac-spec`) and re-exports its manifest,
-//! view, and theme types for convenience.
 pub mod abi;
+mod agent_view;
 pub mod bundle;
 pub mod events;
+pub mod manifest;
 pub mod preset;
-pub mod ui;
 
 pub use abi::ABI_VERSION;
-pub use bundle::{BundleAsset, CoreRef, PluginBundle};
+pub use agent_view::{AgentControl, AgentView};
+pub use bundle::{
+    BundleAsset, CoreRef, EditorFiles, PluginBundle, WebEditor, MAX_EDITOR_BYTES, MAX_EDITOR_FILES,
+    MAX_EDITOR_PATH,
+};
 pub use events::{
     track_flags, transport_flags, Event, EventKind, NoteExpression, TrackInfo, TrackKind,
     TrackLocation, Transport, EVENT_SIZE,
 };
-pub use oac_spec::{
-    self as oac, manifest, theme, view, BusSpec, CapStyle, Capabilities, ControlKind, ControlSize,
-    ControlSkin, Emphasis, LayoutKind, Manifest, Palette, ParamCurve, ParamKind, ParamSpec,
-    PluginCategory, TelemetryKind, TelemetrySpec, ThemeSpec, ToolSpec, ViewNode, ViewSpec,
-    VisualizerKind,
+pub use manifest::{
+    BusSpec, Capabilities, Manifest, ParamCurve, ParamKind, ParamSpec, PluginCategory,
+    TelemetryKind, TelemetrySpec, ToolSpec, MAX_CHANNELS, MAX_TELEMETRY_FLOATS,
 };
 pub use preset::{Preset, PresetFile, MAX_PRESETS, MAX_PRESET_BYTES, PRESET_FORMAT};
-pub use ui::{DisplayKind, FaceplateHeader, FaceplateNode, FaceplateSpec, KnobStyle};

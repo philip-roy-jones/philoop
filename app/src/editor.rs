@@ -8,6 +8,7 @@ mod browser;
 mod instrument;
 mod mixer;
 mod parameter;
+pub(crate) mod webview;
 use parameter::EqField;
 pub(crate) use parameter::{Control, Gesture, Parameter, Ride, TypeValue};
 mod playlist;
@@ -168,7 +169,7 @@ pub(crate) struct State {
     playlist: playlist::State,
     roll: roll::State,
     mixer: mixer::State,
-    plugins: plugin_ui::State,
+    pub(crate) plugins: plugin_ui::State,
 }
 
 impl Default for State {
@@ -750,32 +751,6 @@ impl Studio {
         }
         if type_value_gone {
             self.editor.type_value = None;
-        }
-    }
-
-    pub(crate) fn follow_agent_views(&mut self, previous: &Song, next: &Song) {
-        let (Some(prev), Some(curr)) = (previous.pages.as_ref(), next.pages.as_ref()) else {
-            return;
-        };
-        for collection in ["instruments", "effects"] {
-            let Some(plugins) = curr.score[collection].as_object() else {
-                continue;
-            };
-            for (id, spec) in plugins {
-                let view = &spec["view"];
-                if spec["op"] != "pact"
-                    || !view.is_object()
-                    || view == &prev.score[collection][id]["view"]
-                {
-                    continue;
-                }
-                if collection == "instruments" {
-                    self.select_track(id);
-                    self.open_window(Win::Instrument(id.clone()));
-                } else {
-                    self.open_window(Win::Effect(id.clone()));
-                }
-            }
         }
     }
 

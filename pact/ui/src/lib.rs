@@ -1,8 +1,7 @@
-//! Portable egui editor for PACT. Each plugin window owns one PresetEditor.
+//! Portable egui preset controls for PACT. Each plugin window owns one PresetEditor.
 //! Use show_session to drive a PACT session directly or show to route actions
 //! through a host's project history.
 mod dialogs;
-mod faceplate;
 mod header;
 mod plugin;
 mod surface;
@@ -12,8 +11,6 @@ pub use surface::EditorSurface;
 use anyhow::Result;
 use dialogs::Prompt;
 use egui::{Pos2, Ui};
-pub use faceplate::render_faceplate_body;
-pub use oac_ui::ResolvedTheme;
 pub use pact_host::{
     library::PresetEntry,
     presets::{PresetAction, PresetInfo, PresetSelection, PresetSession},
@@ -104,27 +101,6 @@ pub struct PresetEditor {
 }
 
 impl PresetEditor {
-    /// Draw the plugin's branding and meter together with its preset controls.
-    /// This header stays visible while the rest of the faceplate scrolls.
-    pub fn show_header(
-        &mut self,
-        ui: &mut Ui,
-        theme: &ResolvedTheme,
-        header: Option<(&pact_host::spec::FaceplateHeader, &[f32])>,
-        selection: Option<&PresetSelection>,
-        host: &mut impl PresetHost,
-    ) -> Result<Option<PresetAction>> {
-        if self.prompt.is_none() {
-            if let Some((title, meter)) = header {
-                let spacing = ui.spacing().item_spacing.y;
-                ui.spacing_mut().item_spacing.y = 0.;
-                faceplate::render_title(ui, title, meter, theme);
-                ui.spacing_mut().item_spacing.y = spacing;
-            }
-        }
-        self.show(ui, theme, selection, host)
-    }
-
     pub fn is_open(&self) -> bool {
         self.prompt.is_some()
     }
@@ -149,13 +125,11 @@ impl PresetEditor {
         Ok(entries)
     }
 
-    /// Paint the themed preset controls at the top of a plugin's UI and
-    /// return an action for the host to apply. Each instance needs a distinct
-    /// egui ID scope. The plugin's faceplate or custom view can follow below.
+    /// Draw preset controls and return an action for the host to apply.
+    /// Each instance needs a distinct egui ID scope.
     pub fn show(
         &mut self,
         ui: &mut Ui,
-        theme: &ResolvedTheme,
         selection: Option<&PresetSelection>,
         host: &mut impl PresetHost,
     ) -> Result<Option<PresetAction>> {
@@ -164,7 +138,7 @@ impl PresetEditor {
             if let Prompt::Browse(browser) = &mut prompt {
                 browser.set_entries(self.catalog(host)?);
             }
-            let (action, dismissed) = prompt.show(ui, theme, host, active);
+            let (action, dismissed) = prompt.show(ui, host, active);
             if matches!(action, Some(PresetAction::Save { .. })) {
                 self.invalidate();
             }
@@ -173,7 +147,7 @@ impl PresetEditor {
             }
             return Ok(action);
         }
-        let pressed = header::show(ui, theme, selection, host);
+        let pressed = header::show(ui, selection, host);
         match pressed {
             Some(header::Button::Reset) => return Ok(Some(PresetAction::LoadId("default".into()))),
             Some(header::Button::Save) => self.prompt = Some(Prompt::save()),
@@ -201,32 +175,27 @@ impl PresetEditor {
     pub fn show_session(
         &mut self,
         ui: &mut Ui,
-        theme: &ResolvedTheme,
         session: &mut PresetSession<'_>,
     ) -> Result<Option<PresetEntry>> {
         let selection = session.selection().cloned();
-        let bundle = session.bundle();
-        let header = bundle
-            .ui
-            .as_ref()
-            .and_then(|ui| ui.header.as_ref())
-            .filter(|_| !self.is_open());
-        let meter = header
-            .and_then(|h| h.meter.as_deref())
-            .and_then(|key| bundle.manifest.telemetry.iter().find(|m| m.key == key))
-            .map(|m| session.instance().read_telemetry(m.id))
-            .transpose()?
-            .unwrap_or_default();
-        self.show_header(
-            ui,
-            theme,
-            header.map(|h| (h, meter.as_slice())),
-            selection.as_ref(),
-            session,
-        )?
-        .map(|action| session.perform(action))
-        .transpose()
+        self.show(ui, selection.as_ref(), session)?
+            .map(|action| session.perform(action))
+            .transpose()
     }
+}
+
+mod palette {
+    use egui::Color32;
+
+    pub const BACKGROUND: Color32 = Color32::from_rgb(0x27, 0x2d, 0x31);
+    pub const PANEL: Color32 = Color32::from_rgb(0x34, 0x3c, 0x42);
+    pub const SCREEN: Color32 = Color32::from_rgb(0x19, 0x1e, 0x21);
+    pub const BORDER: Color32 = Color32::from_rgb(0x50, 0x5b, 0x61);
+    pub const MUTED: Color32 = Color32::from_rgb(0x99, 0xa3, 0xa9);
+    pub const TEXT: Color32 = Color32::from_rgb(0xdd, 0xe3, 0xe6);
+    pub const ACCENT: Color32 = Color32::from_rgb(0xff, 0xc3, 0x76);
+    pub const MODIFIED: Color32 = Color32::from_rgb(0x8d, 0xff, 0x7d);
+    pub const WARN: Color32 = Color32::from_rgb(0xff, 0x97, 0x79);
 }
 
 #[cfg(test)]

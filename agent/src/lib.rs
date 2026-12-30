@@ -487,7 +487,7 @@ impl Desk {
         let target = || -> Result<PathBuf> { editable(Path::new(field(cmd, "path")?)) };
         match op {
             "describe" => return mcp::describe_request(cmd),
-            "pact_compile" => return pact::compile_op(cmd),
+            "pact_pack" => return pact::pack_op(cmd),
             "list_presets" if cmd.get("pact_file").is_some() => {
                 ensure!(
                     ["track", "effect", "token"]

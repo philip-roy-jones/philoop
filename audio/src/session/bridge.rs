@@ -39,6 +39,8 @@ pub(super) struct Link {
     ptr: *mut Shared,
     busy: AtomicBool,
     lead: AtomicUsize,
+    #[cfg(feature = "device-bench")]
+    render_ns: std::sync::OnceLock<Box<[AtomicU64]>>,
     #[cfg(test)]
     settled: [AtomicU64; 2],
     #[cfg(test)]
@@ -53,6 +55,25 @@ pub(super) struct Link {
 //   the final local Arc drops. Neither process ever stores a pointer there.
 unsafe impl Send for Link {}
 unsafe impl Sync for Link {}
+
+#[cfg(feature = "device-bench")]
+impl Stop {
+    /// Largest callback request in frames and the first 8192 active render times.
+    /// These are producer measurements. The device can consume several blocks at once.
+    pub fn device_timings(&self) -> Option<(u64, Vec<u64>)> {
+        let link = self.0.link.get()?;
+        let frames = link.data().size.load(SeqCst);
+        let times = link
+            .render_ns
+            .get()?
+            .iter()
+            .map(|ns| ns.load(std::sync::atomic::Ordering::Relaxed))
+            .take_while(|&ns| ns > 0)
+            .collect();
+        Some((frames, times))
+    }
+}
+
 impl Link {
     fn data(&self) -> &Shared {
         unsafe { &*self.ptr }
@@ -127,6 +148,8 @@ impl Link {
                 ptr,
                 busy: AtomicBool::new(false),
                 lead: AtomicUsize::new(0),
+                #[cfg(feature = "device-bench")]
+                render_ns: Default::default(),
                 #[cfg(test)]
                 settled: Default::default(),
                 #[cfg(test)]
@@ -195,6 +218,8 @@ impl Link {
                 owner: create,
                 busy: AtomicBool::new(false),
                 lead: AtomicUsize::new(0),
+                #[cfg(feature = "device-bench")]
+                render_ns: Default::default(),
                 #[cfg(test)]
                 settled: Default::default(),
                 #[cfg(test)]
@@ -480,6 +505,18 @@ fn start_with(
         .name("philoop-output".into())
         .spawn(move || {
             let _guard = scopeguard::guard((), |_| feedback.failed.store(true, SeqCst));
+            #[cfg(feature = "device-bench")]
+            let mut samples = {
+                let times = lease.render_ns.get_or_init(|| {
+                    std::iter::repeat_with(AtomicU64::default)
+                        .take(8192)
+                        .collect()
+                });
+                for ns in times {
+                    ns.store(0, std::sync::atomic::Ordering::Relaxed);
+                }
+                times.iter()
+            };
             let promoted = promote(block, rate);
             let d = lease.data();
             let mut last = 0;
@@ -597,10 +634,14 @@ fn start_with(
                     }
                     tail = available.min(block);
                     enqueue(d, e.state.epoch, &buf[..tail]);
-                    e.state.max_process_ns = e
-                        .state
-                        .max_process_ns
-                        .max(begin.elapsed().as_nanos() as u64);
+                    let elapsed = begin.elapsed().as_nanos() as u64;
+                    e.state.max_process_ns = e.state.max_process_ns.max(elapsed);
+                    #[cfg(feature = "device-bench")]
+                    if e.state.playing {
+                        if let Some(ns) = samples.next() {
+                            ns.store(elapsed.max(1), std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
                     replies.push_back((e.state, e.started, e.played_epoch));
                     heard.render(&mut e, block);
                 } else {

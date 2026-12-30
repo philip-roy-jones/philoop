@@ -1,6 +1,5 @@
-use super::{PresetAction, PresetEntry, PresetFileChoice, PresetHost, PresetInfo, ResolvedTheme};
+use super::{palette, PresetAction, PresetEntry, PresetFileChoice, PresetHost, PresetInfo};
 use egui::*;
-use oac_ui::theme::blend;
 use std::{
     collections::BTreeSet,
     path::PathBuf,
@@ -96,14 +95,14 @@ fn initial_focus(ui: &Ui, id: Id, focused: &mut bool) {
     }
 }
 
-fn style(ui: &mut Ui, theme: &ResolvedTheme) {
+fn style(ui: &mut Ui) {
     let visual = ui.visuals_mut();
-    visual.override_text_color = Some(theme.text);
-    visual.extreme_bg_color = theme.screen;
-    visual.panel_fill = theme.panel;
-    visual.window_fill = theme.panel;
-    visual.selection.bg_fill = blend(theme.screen, theme.accent, 0.35);
-    visual.selection.stroke = Stroke::new(1_f32, theme.accent);
+    visual.override_text_color = Some(palette::TEXT);
+    visual.extreme_bg_color = palette::SCREEN;
+    visual.panel_fill = palette::PANEL;
+    visual.window_fill = palette::PANEL;
+    visual.selection.bg_fill = palette::SCREEN.lerp_to_gamma(palette::ACCENT, 0.35);
+    visual.selection.stroke = Stroke::new(1_f32, palette::ACCENT);
     for (widget, tint) in [
         (&mut visual.widgets.noninteractive, 0.),
         (&mut visual.widgets.inactive, 0.05),
@@ -111,14 +110,14 @@ fn style(ui: &mut Ui, theme: &ResolvedTheme) {
         (&mut visual.widgets.active, 0.28),
         (&mut visual.widgets.open, 0.24),
     ] {
-        widget.fg_stroke.color = theme.text;
+        widget.fg_stroke.color = palette::TEXT;
         widget.bg_stroke.color = if tint >= 0.18 {
-            theme.accent
+            palette::ACCENT
         } else {
-            theme.border
+            palette::BORDER
         };
-        widget.bg_fill = blend(theme.screen, theme.accent, tint);
-        widget.weak_bg_fill = blend(theme.background, theme.accent, tint);
+        widget.bg_fill = palette::SCREEN.lerp_to_gamma(palette::ACCENT, tint);
+        widget.weak_bg_fill = palette::BACKGROUND.lerp_to_gamma(palette::ACCENT, tint);
     }
     ui.spacing_mut().item_spacing = vec2(7., 6.);
     ui.spacing_mut().button_padding = vec2(9., 4.);
@@ -144,7 +143,6 @@ impl Prompt {
     pub(super) fn show(
         &mut self,
         parent: &mut Ui,
-        theme: &ResolvedTheme,
         host: &mut impl PresetHost,
         active: &str,
     ) -> (Option<PresetAction>, bool) {
@@ -168,8 +166,8 @@ impl Prompt {
                 .layout(Layout::top_down(Align::Min)),
         );
         panel.set_clip_rect(bounds.intersect(parent.clip_rect()));
-        panel.painter().rect_filled(bounds, 0, theme.background);
-        style(&mut panel, theme);
+        panel.painter().rect_filled(bounds, 0, palette::BACKGROUND);
+        style(&mut panel);
         let waiting = self.waiting();
         let close = panel
             .horizontal(|ui| {
@@ -182,7 +180,7 @@ impl Prompt {
                     RichText::new(heading)
                         .size(15.)
                         .strong()
-                        .color(theme.accent),
+                        .color(palette::ACCENT),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let button =
@@ -206,8 +204,8 @@ impl Prompt {
             .min_scrolled_height(1.)
             .auto_shrink([false, false])
             .show(&mut panel, |ui| match self {
-                Self::Browse(browser) => browser.show(ui, host, theme, active, &mut keys),
-                Self::Save(form) => form.show(ui, host, theme, &mut keys),
+                Self::Browse(browser) => browser.show(ui, host, active, &mut keys),
+                Self::Save(form) => form.show(ui, host, &mut keys),
                 Self::Problem(message) => {
                     ui.label(message.as_str());
                     None
@@ -237,7 +235,6 @@ impl Browser {
         &mut self,
         ui: &mut Ui,
         host: &mut impl PresetHost,
-        theme: &ResolvedTheme,
         active: &str,
         keys: &mut Keys,
     ) -> Option<PresetAction> {
@@ -353,12 +350,12 @@ impl Browser {
                     text.append(
                         &entry.name,
                         0.,
-                        TextFormat::simple(FontId::proportional(14.), theme.text),
+                        TextFormat::simple(FontId::proportional(14.), palette::TEXT),
                     );
                     text.append(
                         &detail,
                         12.,
-                        TextFormat::simple(FontId::proportional(12.), theme.muted),
+                        TextFormat::simple(FontId::proportional(12.), palette::MUTED),
                     );
                     let button = ui.add(
                         Button::new(text)
@@ -413,7 +410,6 @@ impl SaveForm {
         &mut self,
         ui: &mut Ui,
         host: &mut impl PresetHost,
-        theme: &ResolvedTheme,
         keys: &mut Keys,
     ) -> Option<PresetAction> {
         for (label, key, value, hint) in [
@@ -428,7 +424,7 @@ impl SaveForm {
                 "Optional",
             ),
         ] {
-            ui.label(RichText::new(label).color(theme.muted).size(12.));
+            ui.label(RichText::new(label).color(palette::MUTED).size(12.));
             let id = ui.make_persistent_id(key);
             if key == "name" {
                 initial_focus(ui, id, &mut self.focused);
@@ -448,7 +444,10 @@ impl SaveForm {
         let valid = !self.name.trim().is_empty();
         let waiting = self.export.is_some();
         if self.conflict {
-            ui.colored_label(theme.warn, "This file already exists. Choose a new name.");
+            ui.colored_label(
+                palette::WARN,
+                "This file already exists. Choose a new name.",
+            );
         }
         ui.add_space((ui.available_height() - 44.).max(0.));
         ui.separator();
@@ -471,8 +470,8 @@ impl SaveForm {
                 let save = ui.add_enabled(
                     valid && !waiting,
                     Button::new(RichText::new(label).strong())
-                        .fill(blend(theme.panel, theme.accent, 0.26))
-                        .stroke(Stroke::new(1_f32, theme.accent)),
+                        .fill(palette::PANEL.lerp_to_gamma(palette::ACCENT, 0.26))
+                        .stroke(Stroke::new(1_f32, palette::ACCENT)),
                 );
                 keys.control(&save);
                 host.probe("save-confirm", save.rect.center());

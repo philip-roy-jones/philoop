@@ -1,34 +1,39 @@
 use anyhow::Result;
 use philoop_agent::Desk;
+use philoop_engine::pact;
 use serde_json::{json, Value};
 use std::{fs, path::Path};
 
-const SYNTH: &str = r#"
-plugin "Reed" { id: "org.pact.test.reed", kind: instrument, voices: 2 }
-param level: pct = 0.5 (0.0..1.0)
-param tone: pct = 0.25 (0.0..1.0)
-voice {
-    let phase: f32 = 0.0;
-    fn render(note: Note) -> (f32, f32) {
-        phase = wrap(phase + note.hz * inv_sample_rate);
-        let y = lerp(sine(phase), tri(phase), tone) * level * note.velocity;
-        (y, y)
-    }
-}
-tool "soften" ("Reduce level") { level = level * 0.5; }
-"#;
+const SYNTH: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../tests/fixtures/pact/acid-sub.pact"
+);
+const FX: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../tests/fixtures/pact/gain.pact"
+);
 
-const FX: &str = r#"
-plugin "Trim" { id: "org.pact.test.trim", kind: effect }
-param gain: pct = 0.5 (0.0..1.0)
-fn process(l: f32, r: f32) -> (f32, f32) { (l * gain, r * gain) }
-"#;
+fn pack_request(root: &Path) -> Result<Value> {
+    let wasm = root.join("acid.wasm");
+    fs::write(
+        &wasm,
+        pact::load_bundle(Path::new(SYNTH))?.decode_wasm().unwrap(),
+    )?;
+    let editor = root.join("editor");
+    fs::create_dir(&editor)?;
+    fs::write(editor.join("index.html"), "<body>Acid Sub</body>")?;
+    fs::write(
+        editor.join("agent-view.js"),
+        "window.pact.onAgentView(view => { document.title = view?.title ?? 'Acid Sub' })",
+    )?;
+    Ok(json!({"op":"pact_pack","wasm_file":wasm,"editor_dir":editor,"out":root.join("acid.pact")}))
+}
 
 fn bank() -> Value {
     json!([
         {"id":"wood","name":"Wood","bank":"Winds","author":"Ari","description":"Warm reed",
-         "tags":["Mellow","Solo"],"params":{"level":0.25,"tone":0.75}},
-        {"id":"glass","name":"Glass","bank":"Keys","params":{"level":0.875}}
+         "tags":["Mellow","Solo"],"params":{"tone/drive":8.0,"filter/res":0.75,"filter/cutoff":500.0,"env/release":60.0}},
+        {"id":"glass","name":"Glass","bank":"Keys","params":{"tone/drive":0.875}}
     ])
 }
 
@@ -40,10 +45,14 @@ struct Song {
 impl Song {
     fn new(root: &Path) -> Result<Self> {
         let mut desk = Desk::default();
+        let mut command = pack_request(root)?;
+        let presets = bank();
+        command["pact_presets"] = json!([presets[0]]);
+        let packed = desk.request(&command, false)?;
         let view = desk.request(&json!({"op":"new","path":root.join("song.phlp")}), false)?;
         let mut song = Self { desk, view };
         song.edit(json!({"op":"add_track","kind":"instrument","id":"lead",
-            "pact_source":SYNTH,"pact_presets":bank()}))?;
+            "pact_file":packed["path"],"pact_presets":[presets[1]]}))?;
         Ok(song)
     }
 
@@ -94,28 +103,24 @@ impl Song {
 #[test]
 fn standalone_discovery_uses_bundle_data_without_opening_or_executing_the_plugin() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let file = dir.path().join("reed.pact");
-    let source = format!(
-        r#"{SYNTH}
-        preset "silk" ("Silk", bank: "Winds", tags: ["gentle"]) {{ tone = 0.125; }}
-    "#
-    );
     let mut desk = Desk::default();
-    let mut compiled = desk.request(
-        &json!({"op":"pact_compile","source":source,"pact_presets":bank()}),
-        false,
-    )?;
-    let bundle = &mut compiled["bundle"];
+    let mut command = pack_request(dir.path())?;
+    command["pact_presets"] = bank();
+    let mut packed = desk.request(&command, false)?;
+    let file = Path::new(packed["path"].as_str().unwrap()).to_path_buf();
+    let bundle = &mut packed["bundle"];
+    assert_eq!(bundle["presets"], bank());
+    assert!(bundle["editor"].is_object());
     bundle["wasm_b64"] = json!("AQID");
-    bundle["wasm_sha256"] = json!(philoop_engine::pact::spec::bundle::sha256_hex(&[1, 2, 3]));
+    bundle["wasm_sha256"] = json!(pact::spec::bundle::sha256_hex(&[1, 2, 3]));
     fs::write(&file, serde_json::to_vec(bundle)?)?;
-    let command = json!({"op":"list_presets","pact_file":file,"library_dir":dir.path(),"query":"gentle winds"});
+    let command = json!({"op":"list_presets","pact_file":file,"library_dir":dir.path(),"query":"mellow winds"});
     let result = desk.request(&command, false)?;
-    assert_eq!(result["plugin_id"], "org.pact.test.reed");
+    assert_eq!(result["plugin_id"], "org.pact.test.acid-sub");
     assert_eq!(result["presets"].as_array().unwrap().len(), 1);
-    assert_eq!(result["presets"][0]["id"], "factory:silk");
-    assert!(philoop_engine::pact::load_bundle(&file).is_err());
-    bundle["presets"][0]["params"]["tone"] = json!(2.0);
+    assert_eq!(result["presets"][0]["id"], "factory:wood");
+    assert!(pact::load_bundle(&file).is_err());
+    bundle["presets"][0]["params"]["filter/res"] = json!(2.0);
     fs::write(&file, serde_json::to_vec(bundle)?)?;
     assert!(desk.request(&command, false).is_err());
     Ok(())
@@ -126,6 +131,9 @@ fn factory_programs_are_searchable_and_always_start_from_defaults() -> Result<()
     let dir = tempfile::tempdir()?;
     let library = dir.path().join("library");
     let mut song = Song::new(dir.path())?;
+    let guide = song.desk.request(&json!({"op":"describe"}), false)?;
+    assert_eq!(guide["formats"]["pact"], "pact.bundle/2");
+    assert_eq!(guide["formats"]["preset"], "pact.preset/1");
     for op in [
         "list_presets",
         "save_preset",
@@ -137,13 +145,20 @@ fn factory_programs_are_searchable_and_always_start_from_defaults() -> Result<()
             .request(&json!({"op":"describe","operation":op}), false)?;
         assert!(help["summary"].is_string());
     }
-    let compiled = song.desk.request(
-        &json!({"op":"pact_compile","source":SYNTH,"pact_presets":bank()}),
-        false,
-    )?;
-    assert_eq!(compiled["bundle"]["presets"][0]["id"], "wood");
+    let help = song
+        .desk
+        .request(&json!({"op":"describe","operation":"pact_pack"}), false)?;
+    assert!(help["fields"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("pact_presets")));
+    assert!(help["pact_presets"].is_string());
+    assert!(help["example_presets"].is_array());
     let list = json!({"op":"list_presets","track":"lead","library_dir":library});
     let catalog = song.request(list.clone())?;
+    let source = pact::bundle_metadata(&dir.path().join("acid.pact"))?;
+    assert_eq!(source.presets.len(), 1);
+    assert_eq!(source.presets[0].id, "wood");
     let ids: Vec<_> = catalog["presets"]
         .as_array()
         .unwrap()
@@ -171,12 +186,15 @@ fn factory_programs_are_searchable_and_always_start_from_defaults() -> Result<()
     let token = song.view["token"].clone();
     song.load("factory:wood")?;
     assert_eq!(song.view["token"], token);
-    song.edit(json!({"op":"plugin_tool","track":"lead","tool":"soften"}))?;
+    song.edit(json!({"op":"plugin_tool","track":"lead","tool":"brighten"}))?;
     assert_eq!(song.lead()["preset"]["modified"], true);
     song.load("factory:glass")?;
-    assert_eq!(song.lead()["params"], json!({"level":0.875,"tone":0.25}));
+    assert_eq!(
+        song.lead()["params"],
+        json!({"tone/drive":0.875,"filter/res":0.25,"filter/cutoff":500.0,"env/release":60.0})
+    );
     assert_eq!(song.lead()["preset"]["modified"], false);
-    song.edit(json!({"op":"plugin_set","track":"lead","params":{"tone":1.0}}))?;
+    song.edit(json!({"op":"plugin_set","track":"lead","params":{"filter/res":0.625}}))?;
     let current = song.request(list)?;
     assert_eq!(current["preset"]["id"], "factory:glass");
     assert_eq!(current["preset"]["modified"], true);
@@ -191,15 +209,15 @@ fn audition_preserves_automation_pins_and_views_and_undo_restores_the_sound() ->
     let mut song = Song::new(dir.path())?;
     song.note()?;
     song.edit(
-        json!({"op":"automation","track":"lead","parameter":"instrument/tone",
+        json!({"op":"automation","track":"lead","parameter":"instrument/filter/res",
         "lane":{"points":[[0,0.25],[960,0.75]]}}),
     )?;
     song.edit(
         json!({"op":"arrange","edits":[{"path":["playlist","panels","lead"],
-        "value":{"name":"Lead","pins":["level"]}}]}),
+        "value":{"name":"Lead","pins":["tone/drive"]}}]}),
     )?;
     song.edit(json!({"op":"plugin_view","track":"lead","view":{
-        "id":"trim","title":"Trim","root":{"node":"control","kind":"knob","param":"level"}}}))?;
+        "title":"Drive","controls":[{"param":"tone/drive"}]}}))?;
     let before = song.view.clone();
     let original = song.preview()?;
     assert!(original.iter().any(|frame| frame[0].abs() > 0.01));
@@ -230,7 +248,9 @@ fn lightweight_preset_round_trips_and_song_travels_without_the_library() -> Resu
     let library = dir.path().join("library");
     let mut song = Song::new(dir.path())?;
     song.note()?;
-    song.edit(json!({"op":"plugin_set","track":"lead","params":{"level":0.75,"tone":1.0}}))?;
+    song.edit(
+        json!({"op":"plugin_set","track":"lead","params":{"tone/drive":0.75,"filter/res":0.625}}),
+    )?;
     let expected = song.preview()?;
     let saved = song.request(json!({"op":"save_preset","track":"lead","name":"Copper",
         "library_dir":library,"bank":"Metals","author":"Ari","tags":["Tuned"]}))?;
@@ -278,7 +298,6 @@ fn lightweight_preset_round_trips_and_song_travels_without_the_library() -> Resu
 #[test]
 fn a_plugin_and_two_different_desktop_homes_use_one_pact_library() -> Result<()> {
     use philoop_engine::pact::{
-        self,
         library::PresetLibrary,
         presets::{PresetAction, PresetSession},
     };
@@ -326,7 +345,7 @@ fn a_plugin_and_two_different_desktop_homes_use_one_pact_library() -> Result<()>
         plugin.instance().writable_params()?,
         *song.lead()["params"].as_object().unwrap()
     );
-    plugin.set_param("tone", 0.125)?;
+    plugin.set_param("filter/res", 0.125)?;
     let second = plugin.perform(PresetAction::Save {
         info: pact::presets::PresetInfo {
             name: "Ash".into(),
@@ -345,7 +364,7 @@ fn a_plugin_and_two_different_desktop_homes_use_one_pact_library() -> Result<()>
         json!({"op":"load_preset","track":"lead","id":second.id}),
     )?;
     assert_eq!(
-        loaded["score"]["instruments"]["lead"]["params"]["tone"],
+        loaded["score"]["instruments"]["lead"]["params"]["filter/res"],
         0.125
     );
     Ok(())
@@ -370,7 +389,7 @@ fn repeated_names_get_distinct_ids_and_explicit_overwrite_preserves_identity() -
         "id":preset["id"],"library_dir":library})
     };
     song.edit(recall(&first))?;
-    assert_eq!(song.lead()["params"]["level"], 0.5);
+    assert_eq!(song.lead()["params"]["tone/drive"], 2.0);
     song.load("factory:wood")?;
     let mut replace = save;
     replace["overwrite"] = json!(true);
@@ -378,9 +397,9 @@ fn repeated_names_get_distinct_ids_and_explicit_overwrite_preserves_identity() -
     assert_eq!(changed["id"], first["id"]);
     assert_eq!(changed["path"], first["path"]);
     song.edit(recall(&second))?;
-    assert_eq!(song.lead()["params"]["level"], 0.875);
+    assert_eq!(song.lead()["params"]["tone/drive"], 0.875);
     song.edit(recall(&first))?;
-    assert_eq!(song.lead()["params"]["level"], 0.25);
+    assert_eq!(song.lead()["params"]["tone/drive"], 8.0);
     Ok(())
 }
 
@@ -391,7 +410,7 @@ fn effects_switch_programs_in_place_and_share_user_sounds_between_instances() ->
     song.note()?;
     let presets = json!([{"id":"soft","name":"Soft","params":{"gain":0.125}}]);
     song.edit(json!({"op":"add_effect","track":"lead","slot":1,
-        "pact_source":FX,"pact_presets":presets}))?;
+        "pact_file":FX,"pact_presets":presets}))?;
     let first = song.view["id"].clone();
     song.edit(json!({"op":"automation","track":"lead","parameter":format!("effect/{}/gain", first.as_str().unwrap()),
         "lane":{"points":[[0,1.0],[960,0.0]]}}))?;
@@ -402,7 +421,7 @@ fn effects_switch_programs_in_place_and_share_user_sounds_between_instances() ->
     song.request(json!({"op":"save_preset","effect":first,"name":"Quiet","path":path}))?;
     song.edit(json!({"op":"add_effect","track":"lead","slot":2,"kind":"gain"}))?;
     song.edit(json!({"op":"replace_effect","track":"lead","slot":2,
-        "pact_source":FX,"pact_presets":presets}))?;
+        "pact_file":FX,"pact_presets":presets}))?;
     let second = song.view["id"].as_str().unwrap().to_owned();
     let draft = song.audition(json!({"effect":second,"path":path}))?;
     song.edit(json!({"op":"load_preset","effect":second,"path":path}))?;
@@ -426,6 +445,12 @@ fn effects_switch_programs_in_place_and_share_user_sounds_between_instances() ->
 fn invalid_preset_requests_are_atomic_and_reject_changed_cores() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut song = Song::new(dir.path())?;
+    let mut bad = json!({"op":"pact_pack","wasm_file":dir.path().join("acid.wasm"),
+        "out":dir.path().join("bad.pact"),"pact_presets":[bank()[0],bank()[0]]});
+    assert!(song.desk.request(&bad, false).is_err());
+    bad["pact_presets"] = json!([{"id":"bad","name":"Unknown","params":{"no-param":1.0}}]);
+    assert!(song.desk.request(&bad, false).is_err());
+    assert!(!dir.path().join("bad.pact").exists());
     let path = dir.path().join("saved.pactpreset");
     let save = json!({"op":"save_preset","track":"lead","name":"Lead","path":path});
     song.request(save.clone())?;
@@ -433,7 +458,7 @@ fn invalid_preset_requests_are_atomic_and_reject_changed_cores() -> Result<()> {
     let missing = dir.path().join("missing");
     let invalid = dir.path().join("invalid.pactpreset");
     let mut file: Value = serde_json::from_slice(&original)?;
-    file["preset"]["params"]["tone"] = json!(2.0);
+    file["preset"]["params"]["filter/res"] = json!(2.0);
     fs::write(&invalid, serde_json::to_vec(&file)?)?;
     for cmd in [
         save,
@@ -445,8 +470,11 @@ fn invalid_preset_requests_are_atomic_and_reject_changed_cores() -> Result<()> {
         json!({"op":"load_preset","track":"lead","id":"factory:absent"}),
         json!({"op":"load_preset","track":"lead","id":"default","path":path}),
         json!({"op":"load_preset","track":"lead","effect":"other","id":"default"}),
-        json!({"op":"instrument","track":"lead","pact_source":SYNTH,"pact_presets":[bank()[0],bank()[0]]}),
-        json!({"op":"instrument","track":"lead","pact_source":SYNTH,"pact_presets":[
+        json!({"op":"add_track","kind":"instrument","pact_presets":bank()}),
+        json!({"op":"add_effect","track":"lead","kind":"gain","pact_presets":bank()}),
+        json!({"op":"instrument","track":"lead","pact_file":dir.path().join("acid.pact"),"pact_presets":[bank()[0]]}),
+        json!({"op":"instrument","track":"lead","pact_file":SYNTH,"pact_presets":[bank()[0],bank()[0]]}),
+        json!({"op":"instrument","track":"lead","pact_file":SYNTH,"pact_presets":[
             {"id":"bad","name":"Unknown control","params":{"missing":0.1}}]}),
     ] {
         assert!(song.request(cmd.clone()).is_err(), "{cmd}");
@@ -454,10 +482,13 @@ fn invalid_preset_requests_are_atomic_and_reject_changed_cores() -> Result<()> {
     assert!(!missing.exists());
     assert_eq!(fs::read(&path)?, original);
     let before = song.view["token"].clone();
-    let changed = SYNTH.replace("level * note.velocity", "level * 0.5 * note.velocity");
-    song.edit(
-        json!({"op":"instrument","track":"lead","pact_source":changed,"pact_presets":bank()}),
-    )?;
+    let bundle = pact::load_bundle(Path::new(SYNTH))?;
+    let mut wasm = bundle.decode_wasm().unwrap();
+    wasm.extend_from_slice(b"\x00\x02\x01x");
+    let changed = pact::spec::PluginBundle::from_wasm(bundle.manifest, &wasm).unwrap();
+    let file = dir.path().join("changed.pact");
+    fs::write(&file, serde_json::to_vec(&changed)?)?;
+    song.edit(json!({"op":"instrument","track":"lead","pact_file":file,"pact_presets":bank()}))?;
     assert!(song
         .request(json!({"op":"load_preset","track":"lead","path":path}))
         .is_err());

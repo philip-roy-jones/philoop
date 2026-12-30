@@ -522,6 +522,8 @@ mod audio_note;
 mod browser;
 #[path = "../../checks/confirmation.rs"]
 mod confirmation;
+#[cfg(feature = "device-bench")]
+mod device;
 mod editing;
 mod editor;
 mod instrument;

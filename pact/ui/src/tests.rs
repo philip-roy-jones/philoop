@@ -56,7 +56,6 @@ impl PresetHost for MemoryBank {
 #[derive(Default)]
 struct Window {
     ctx: Context,
-    theme: ResolvedTheme,
     editor: PresetEditor,
     bank: MemoryBank,
     selection: Option<PresetSelection>,
@@ -87,12 +86,7 @@ impl Window {
             let mut ui = host.new_child(UiBuilder::new().max_rect(bounds));
             let action = self
                 .editor
-                .show(
-                    &mut ui,
-                    &self.theme,
-                    self.selection.as_ref(),
-                    &mut self.bank,
-                )
+                .show(&mut ui, self.selection.as_ref(), &mut self.bank)
                 .unwrap();
             result = action.or_else(|| result.take());
             if open && self.editor.is_open() {

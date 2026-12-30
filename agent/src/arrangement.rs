@@ -664,10 +664,7 @@ pub(crate) fn fields(op: &str) -> Option<&'static [&'static str]> {
         "add_track" => &[
             "kind",
             "file",
-            "pact_source",
             "pact_file",
-            "pact_ui",
-            "pact_theme",
             "pact_presets",
             "params",
             "state",
@@ -708,10 +705,7 @@ pub(crate) fn fields(op: &str) -> Option<&'static [&'static str]> {
         "instrument" => &[
             "track",
             "file",
-            "pact_source",
             "pact_file",
-            "pact_ui",
-            "pact_theme",
             "pact_presets",
             "params",
             "state",
@@ -744,10 +738,7 @@ pub(crate) fn fields(op: &str) -> Option<&'static [&'static str]> {
         "add_effect" => &[
             "track",
             "kind",
-            "pact_source",
             "pact_file",
-            "pact_ui",
-            "pact_theme",
             "pact_presets",
             "params",
             "state",
@@ -757,17 +748,14 @@ pub(crate) fn fields(op: &str) -> Option<&'static [&'static str]> {
             "track",
             "slot",
             "kind",
-            "pact_source",
             "pact_file",
-            "pact_ui",
-            "pact_theme",
             "pact_presets",
             "params",
             "state",
         ],
         "plugin_set" => &["track", "effect", "params", "state"],
         "plugin_tool" => &["track", "effect", "tool", "arguments"],
-        "plugin_view" => &["track", "effect", "clear", "view"],
+        "plugin_view" => &["track", "effect", "view", "clear"],
         "load_preset" => &["track", "effect", "id", "path", "library_dir"],
         "preview_preset" => &[
             "track",
@@ -1118,16 +1106,7 @@ fn take_name(score: &Value, title: &str) -> String {
         .unwrap()
 }
 
-const INSTRUMENT_FIELDS: [&str; 8] = [
-    "file",
-    "pact_source",
-    "pact_file",
-    "pact_ui",
-    "pact_theme",
-    "pact_presets",
-    "params",
-    "state",
-];
+const INSTRUMENT_FIELDS: [&str; 5] = ["file", "pact_file", "pact_presets", "params", "state"];
 
 struct Sound {
     instrument: Instrument,
@@ -1182,20 +1161,14 @@ impl Desk {
     fn sound(&self, view: &Value, cmd: &Value, root: &Path, rate: u64) -> Result<Sound> {
         let score = &view["score"];
         let file = opt::<PathBuf>(cmd, "file")?;
-        let pact_source = opt::<String>(cmd, "pact_source")?;
-        let pact_file = opt::<PathBuf>(cmd, "pact_file")?;
-        if pact_source.is_some() || pact_file.is_some() {
-            ensure!(
-                file.is_none(),
-                "Provide either file (Sampler) or pact_source/pact_file"
-            );
+        if let Some(pact_file) = opt::<PathBuf>(cmd, "pact_file")? {
+            ensure!(file.is_none(), "Provide either file (Sampler) or pact_file");
             let staged = crate::pact::stage_bundle(
                 root,
                 &view["files"],
                 &self.folders(root),
-                pact_source.as_deref(),
-                pact_file.as_deref(),
-                cmd,
+                &pact_file,
+                cmd.get("pact_presets"),
             )?;
             crate::pact::ensure_instrument(&staged.bundle)?;
             let spec = crate::pact::node_spec(
@@ -1256,22 +1229,19 @@ impl Desk {
         cmd: &Value,
         root: &Path,
     ) -> Result<Option<(crate::pact::StagedBundle, Value)>> {
-        let source = opt::<String>(cmd, "pact_source")?;
-        let file = opt::<PathBuf>(cmd, "pact_file")?;
-        if source.is_none() && file.is_none() {
+        let Some(file) = opt::<PathBuf>(cmd, "pact_file")? else {
             ensure!(
                 cmd.get("pact_presets").is_none(),
                 "pact_presets requires a PACT effect"
             );
             return Ok(None);
-        }
+        };
         let staged = crate::pact::stage_bundle(
             root,
             &view["files"],
             &self.folders(root),
-            source.as_deref(),
-            file.as_deref(),
-            cmd,
+            &file,
+            cmd.get("pact_presets"),
         )?;
         crate::pact::ensure_effect(&staged.bundle)?;
         let spec = crate::pact::node_spec(

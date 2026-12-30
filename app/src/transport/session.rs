@@ -82,6 +82,7 @@ pub struct Update {
     pub external: bool,
     pub reset: bool,
     pub error: Option<String>,
+    pub playback_error: Option<(u64, String)>,
     pub notice: Option<(u64, String)>,
     pub playback_epoch: Option<u64>,
     pub output_lost: Option<u64>,
@@ -90,6 +91,7 @@ pub struct Update {
     pub confirmed: Vec<String>,
     pub drafts: Value,
     pub levels: Option<philoop_music::Levels>,
+    pub feedback: philoop_music::PluginFeedback,
 }
 
 impl Control {
@@ -188,6 +190,15 @@ impl Control {
     #[cfg(test)]
     pub fn block_for_test(&self, block: impl FnOnce() + Send + 'static) {
         self.on_worker(Box::new(move |_, _| block()));
+    }
+    #[cfg(test)]
+    pub fn queue_for_test(
+        &mut self,
+        before: impl FnOnce(&mut Session) + Send + 'static,
+        input: Value,
+    ) {
+        self.on_worker(Box::new(move |worker, _| before(&mut worker.session)));
+        self.send(input).unwrap();
     }
     #[cfg(test)]
     pub fn before_start_for_test(&self, block: impl FnOnce() + Send + 'static) {
@@ -412,6 +423,17 @@ impl Worker {
             self.retry_later(update);
             return;
         }
+        if receipt["engine"]["failed"] == true {
+            self.route = None;
+            update.playback_error = Some((
+                self.stop.epoch(),
+                receipt["error"]
+                    .as_str()
+                    .unwrap_or("Playback failed.")
+                    .into(),
+            ));
+            return;
+        }
         match receipt["kind"].as_str() {
             Some("saved") => {
                 if let Some(id) = receipt["operation"].as_str() {
@@ -460,6 +482,7 @@ impl Worker {
             let active = self.route.is_some();
             if active {
                 update.levels = Some(self.session.levels());
+                update.feedback = self.session.plugin_feedback();
             }
             let pending = update.status["pending"] != 0;
             if !emit(update) {

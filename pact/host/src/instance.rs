@@ -392,6 +392,13 @@ impl PactInstance {
         self.render_mode
     }
 
+    /// A background renderer can be descheduled while the epoch clock keeps
+    /// ticking. Give it the bounded control-call budget without changing the
+    /// render mode observed by the guest.
+    pub fn use_background_deadline(&mut self) {
+        self.process_ticks = self.process_ticks.max(self.control_ticks);
+    }
+
     /// Tell the core about the track it is on: when it opens and whenever
     /// anything about the track changes, between blocks. The record is
     /// only valid during the call. A core without `pact_set_track_info` is
@@ -440,6 +447,11 @@ impl PactInstance {
 
     pub fn max_block(&self) -> u32 {
         self.max_block
+    }
+
+    /// Whether the core observes the block's song position via `pact_set_transport`.
+    pub fn receives_transport(&self) -> bool {
+        self.fn_set_transport.is_some()
     }
 
     pub fn input_channels(&self) -> u32 {
@@ -499,10 +511,23 @@ impl PactInstance {
         events: &[Event],
         transport: &Transport,
     ) -> Result<()> {
-        for ch in outputs.iter_mut() {
-            let n = frames.min(ch.len());
-            ch[..n].fill(0.0);
+        let result = self.process_inner(inputs, outputs, frames, events, transport);
+        if result.is_err() {
+            for ch in outputs {
+                let n = frames.min(ch.len());
+                ch[..n].fill(0.0);
+            }
         }
+        result
+    }
+
+    fn validate_block(
+        &self,
+        inputs: usize,
+        outputs: usize,
+        frames: usize,
+        events: &[Event],
+    ) -> Result<()> {
         if let Some(reason) = &self.fault {
             bail!("PACT instance faulted: {reason}");
         }
@@ -512,22 +537,96 @@ impl PactInstance {
             self.max_block
         );
         ensure!(
-            inputs.len() == self.in_channels as usize,
-            "expected {} input channels, got {}",
+            inputs == self.in_channels as usize,
+            "expected {} input channels, got {inputs}",
             self.in_channels,
-            inputs.len()
         );
         ensure!(
-            outputs.len() == self.out_channels as usize,
-            "expected {} output channels, got {}",
+            outputs == self.out_channels as usize,
+            "expected {} output channels, got {outputs}",
             self.out_channels,
-            outputs.len()
         );
         ensure!(
             events.len() <= MAX_EVENTS_PER_BLOCK,
             "event count {} exceeds limit {MAX_EVENTS_PER_BLOCK}",
             events.len()
         );
+        Ok(())
+    }
+
+    /// Process an interleaved stereo effect in place. Convert directly between
+    /// mixer frames and the guest's two planes, silencing the block on error.
+    pub fn process_stereo(
+        &mut self,
+        audio: &mut [[f32; 2]],
+        events: &[Event],
+        transport: &Transport,
+    ) -> Result<()> {
+        let result = self.process_stereo_inner(audio, events, transport);
+        if result.is_err() {
+            audio.fill([0.; 2]);
+        }
+        result
+    }
+
+    fn process_stereo_inner(
+        &mut self,
+        audio: &mut [[f32; 2]],
+        events: &[Event],
+        transport: &Transport,
+    ) -> Result<()> {
+        let frames = audio.len();
+        self.validate_block(2, 2, frames, events)?;
+        if frames == 0 {
+            return Ok(());
+        }
+        let stride = frames * 4;
+        let start = self.arena.in_ptr as usize;
+        let data = self.memory.data_mut(&mut self.store);
+        let (left, right) = data[start..start + 2 * stride].split_at_mut(stride);
+        let left = left.as_chunks_mut::<4>().0;
+        let right = right.as_chunks_mut::<4>().0;
+        for (i, &[l, r]) in audio.iter().enumerate() {
+            left[i] = l.to_le_bytes();
+            right[i] = r.to_le_bytes();
+        }
+
+        self.run_guest(frames, events, transport)?;
+        let start = self.arena.out_ptr as usize;
+        let data = self.memory.data(&self.store);
+        let (left, right) = data[start..start + 2 * stride].split_at(stride);
+        let left = left.as_chunks::<4>().0;
+        let right = right.as_chunks::<4>().0;
+        let mut invalid = false;
+        for (i, frame) in audio.iter_mut().enumerate() {
+            let l = output_sample(left[i]);
+            let r = output_sample(right[i]);
+            invalid |= !l.is_finite() | !r.is_finite();
+            *frame = [l, r];
+        }
+        if invalid {
+            for channel in 0..2 {
+                if let Some(s) = audio
+                    .iter()
+                    .map(|frame| frame[channel])
+                    .find(|s| !s.is_finite())
+                {
+                    return self.non_finite_output(s);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn process_inner(
+        &mut self,
+        inputs: &[&[f32]],
+        outputs: &mut [&mut [f32]],
+        frames: usize,
+        events: &[Event],
+        transport: &Transport,
+    ) -> Result<()> {
+        self.validate_block(inputs.len(), outputs.len(), frames, events)?;
         if frames == 0 {
             return Ok(());
         }
@@ -544,7 +643,6 @@ impl PactInstance {
             );
         }
 
-        let mut written = 0;
         {
             let data = self.memory.data_mut(&mut self.store);
             let stride = frames * 4;
@@ -560,6 +658,33 @@ impl PactInstance {
                     *dst = sample.to_le_bytes();
                 }
             }
+        }
+        self.run_guest(frames, events, transport)?;
+        let data = self.memory.data(&self.store);
+        let stride = frames * 4;
+        for (c, slice) in outputs.iter_mut().enumerate() {
+            let start = self.arena.out_ptr as usize + c * stride;
+            if let Some(s) = copy_output(&mut slice[..frames], &data[start..start + stride]) {
+                return self.non_finite_output(s);
+            }
+        }
+        Ok(())
+    }
+
+    #[cold]
+    fn non_finite_output(&mut self, s: f32) -> Result<()> {
+        let msg = format!(
+            "PACT {} emitted non-finite audio sample ({s})",
+            self.manifest.id
+        );
+        self.fault = Some(msg.clone());
+        bail!("{msg}");
+    }
+
+    fn run_guest(&mut self, frames: usize, events: &[Event], transport: &Transport) -> Result<()> {
+        let mut written = 0;
+        if !events.is_empty() {
+            let data = self.memory.data_mut(&mut self.store);
             for ev in events {
                 if let Event::ParamChange { id, .. } = ev {
                     if self.writable_ids.binary_search(id).is_err() {
@@ -610,37 +735,15 @@ impl PactInstance {
             )
             .map_err(|e| self.record_trap("pact_process", e))?;
         if status < 0 {
-            let err = status_message("pact_process", status);
+            let err = format!(
+                "PACT {}: {}",
+                self.manifest.id,
+                status_message("pact_process", status)
+            );
             self.fault = Some(err.clone());
             bail!("{err}");
         }
 
-        let data = self.memory.data(&self.store);
-        let stride = frames * 4;
-        let mut non_finite = None;
-        'copy: for (c, slice) in outputs.iter_mut().enumerate() {
-            let start = self.arena.out_ptr as usize + c * stride;
-            let bytes = &data[start..start + frames * 4];
-            for (dst, &raw) in slice[..frames].iter_mut().zip(bytes.as_chunks::<4>().0) {
-                let s = f32::from_le_bytes(raw);
-                if !s.is_finite() {
-                    non_finite = Some(s);
-                    break 'copy;
-                }
-                *dst = if s.is_subnormal() { 0.0 } else { s };
-            }
-        }
-        if let Some(s) = non_finite {
-            for ch in outputs.iter_mut() {
-                ch[..frames].fill(0.0);
-            }
-            let msg = format!(
-                "PACT {} emitted non-finite audio sample ({s})",
-                self.manifest.id
-            );
-            self.fault = Some(msg.clone());
-            bail!("{msg}");
-        }
         Ok(())
     }
 
@@ -868,31 +971,59 @@ impl PactInstance {
 
     /// Read live numeric telemetry (meters, curves, scopes, active voices).
     pub fn read_telemetry(&mut self, id: u32) -> Result<Vec<f32>> {
-        let spec = self
+        let index = self
             .manifest
             .telemetry
             .iter()
-            .find(|t| t.id == id)
-            .with_context(|| format!("unknown telemetry id {id}"))?
-            .clone();
-        let Some(read_fn) = self.fn_read_telemetry.clone() else {
-            return Ok(vec![0.0; spec.len as usize]);
-        };
-        let cap = (spec.len as usize).min(MAX_TELEMETRY_FLOATS) as u32;
-        self.ensure_ctrl_cap(cap * 4)?;
-        self.store.set_epoch_deadline(self.control_ticks);
-        let count = read_fn
-            .call(&mut self.store, (id, self.arena.ctrl_ptr, cap))
-            .map_err(|e| self.record_trap("pact_read_telemetry", e))?;
-        check_status("pact_read_telemetry", count)?;
-        let n = (count as usize).min(cap as usize);
-        let bytes = read_guest(&self.store, &self.memory, self.arena.ctrl_ptr, n * 4)?;
-        let mut out = Vec::with_capacity(n);
-        for &chunk in bytes.as_chunks::<4>().0 {
-            let v = f32::from_le_bytes(chunk);
-            out.push(if v.is_finite() { v } else { 0.0 });
+            .position(|t| t.id == id)
+            .with_context(|| format!("unknown telemetry id {id}"))?;
+        let mut out = vec![0.; self.manifest.telemetry[index].len as usize];
+        if self.fn_read_telemetry.is_some() {
+            let count = self
+                .read_stream(index, &mut out, self.control_ticks)
+                .map_err(|e| self.record_trap("pact_read_telemetry", e))?;
+            check_status("pact_read_telemetry", count)?;
+            out.truncate(count as usize);
         }
         Ok(out)
+    }
+
+    /// Best-effort read between blocks by index in the instance manifest.
+    /// An optional display failure retires that stream without latching
+    /// an audio fault. Use the watchdog even for short meter reads.
+    pub fn read_telemetry_into(&mut self, index: usize, out: &mut [f32]) -> Option<usize> {
+        let n = self
+            .read_stream(index, out, self.process_ticks.min(2))
+            .ok()?;
+        usize::try_from(n).ok()
+    }
+
+    fn read_stream(&mut self, index: usize, out: &mut [f32], ticks: u64) -> wasmtime::Result<i32> {
+        let Some(read) = self.fn_read_telemetry.as_ref() else {
+            return Ok(ERR_UNSUPPORTED);
+        };
+        let Some(spec) = self.manifest.telemetry.get(index) else {
+            return Ok(ERR_NOT_FOUND);
+        };
+        let cap = out.len().min(spec.len as usize).min(MAX_TELEMETRY_FLOATS);
+        if cap == 0 || cap * 4 > self.arena.ctrl_cap as usize {
+            return Ok(ERR_BUFFER_TOO_SMALL);
+        }
+        self.store.set_epoch_deadline(ticks);
+        let count = read.call(&mut self.store, (spec.id, self.arena.ctrl_ptr, cap as u32))?;
+        if count <= 0 {
+            return Ok(count);
+        }
+        if count as usize > cap {
+            return Ok(ERR_INVALID_ARG);
+        }
+        let start = self.arena.ctrl_ptr as usize;
+        let bytes = &self.memory.data(&self.store)[start..start + count as usize * 4];
+        for (sample, &chunk) in out.iter_mut().zip(bytes.as_chunks::<4>().0) {
+            let v = f32::from_le_bytes(chunk);
+            *sample = if v.is_finite() { v } else { 0.0 };
+        }
+        Ok(count)
     }
 
     /// Invoke an AI-native semantic tool exposed by this plugin.
@@ -1022,6 +1153,55 @@ impl PactInstance {
         self.fault = Some(msg.clone());
         anyhow::anyhow!(msg)
     }
+}
+
+/// Preserve both signed zeros and flush only subnormals.
+fn output_sample(raw: [u8; 4]) -> f32 {
+    let s = f32::from_le_bytes(raw);
+    if s.is_subnormal() {
+        0.0
+    } else {
+        s
+    }
+}
+
+/// Aggregate invalid samples so the common path can vectorize, then locate the first fault on error.
+fn copy_output(dst: &mut [f32], bytes: &[u8]) -> Option<f32> {
+    debug_assert_eq!(bytes.len(), std::mem::size_of_val(dst));
+    let mut invalid = false;
+    for (sample, &raw) in dst.iter_mut().zip(bytes.as_chunks::<4>().0) {
+        *sample = output_sample(raw);
+        invalid |= !sample.is_finite();
+    }
+    if invalid {
+        return dst.iter().copied().find(|s| !s.is_finite());
+    }
+    None
+}
+
+#[test]
+fn output_copy_preserves_normal_samples_and_signed_zero_and_reports_first_fault() {
+    let samples = [
+        0.,
+        -0.,
+        f32::MIN_POSITIVE,
+        -f32::MIN_POSITIVE,
+        f32::from_bits(1),
+        f32::from_bits(0x807f_ffff),
+        f32::MAX,
+        f32::MIN,
+        1.5,
+    ];
+    let mut bytes: Vec<_> = samples.into_iter().flat_map(f32::to_le_bytes).collect();
+    let mut out = [1.; 9];
+    assert!(copy_output(&mut out, &bytes).is_none());
+    let mut expected = samples;
+    expected[4..6].fill(0.);
+    assert_eq!(out.map(f32::to_bits), expected.map(f32::to_bits));
+    bytes[32..].copy_from_slice(&f32::NAN.to_le_bytes());
+    assert!(copy_output(&mut out, &bytes).unwrap().is_nan());
+    bytes[4..8].copy_from_slice(&f32::NEG_INFINITY.to_le_bytes());
+    assert_eq!(copy_output(&mut out, &bytes), Some(f32::NEG_INFINITY));
 }
 
 fn grow_to(store: &mut Store<SandboxState>, memory: &Memory, end_bytes: usize) -> Result<()> {
@@ -1163,12 +1343,80 @@ fn status_message(op: &str, code: i32) -> String {
         ERR_UNSUPPORTED => "unsupported operation",
         _ => "plugin error",
     };
-    format!("OpenPlug {op} failed ({code}: {label})")
+    format!("{op} failed ({code}: {label})")
 }
 
 fn check_status(op: &str, code: i32) -> Result<()> {
     if code < 0 {
-        bail!("{}", status_message(op, code));
+        bail!("PACT {}", status_message(op, code));
+    }
+    Ok(())
+}
+
+#[test]
+fn background_render_survives_a_scheduling_gap_but_still_has_a_deadline() -> Result<()> {
+    let bundle =
+        serde_json::from_slice(include_bytes!("../../../tests/fixtures/pact/acid-sub.pact"))?;
+    let config = crate::HostConfig::default();
+    let engine = crate::PactEngine::new(config)?;
+    let core = engine.compile_bundle(&bundle)?;
+    let mut plugin = core.instantiate(48_000., 128, None, None)?;
+    let process_after_gap = |plugin: &mut PactInstance, ticks: u64| -> Result<()> {
+        let clock = core.engine.clone();
+        let advance = wasmtime::Func::wrap(&mut plugin.store, move |_: u32, _: u32| {
+            for _ in 0..ticks {
+                clock.increment_epoch();
+            }
+        });
+        plugin.fn_set_transport = Some(advance.typed(&plugin.store).unwrap());
+        plugin.process(
+            &[],
+            &mut [&mut [0.; 128], &mut [0.; 128]],
+            128,
+            &[],
+            &Transport::default(),
+        )
+    };
+    let gap = config.process_ticks() + 1;
+    let live = process_after_gap(&mut plugin, gap).unwrap_err();
+    assert!(live.to_string().contains("timed out"), "{live:#}");
+    plugin.reset()?;
+    plugin.use_background_deadline();
+    process_after_gap(&mut plugin, gap)?;
+    assert_eq!(plugin.render_mode(), pact_spec::abi::RENDER_REALTIME);
+    let runaway = process_after_gap(&mut plugin, config.control_ticks() + 1).unwrap_err();
+    assert!(runaway.to_string().contains("timed out"), "{runaway:#}");
+    Ok(())
+}
+
+#[test]
+fn a_broken_optional_display_does_not_latch_an_audio_fault() -> Result<()> {
+    let bundle =
+        serde_json::from_slice(include_bytes!("../../../tests/fixtures/pact/acid-sub.pact"))?;
+    let engine = crate::PactEngine::new(crate::HostConfig::default())?;
+    let core = engine.compile_bundle(&bundle)?;
+    let mut plugin = core.instantiate(48_000., 128, None, None)?;
+    for trap in [false, true] {
+        let faulty = wasmtime::Func::wrap(
+            &mut plugin.store,
+            move |_: u32, _: u32, _: u32| -> wasmtime::Result<i32> {
+                if trap {
+                    Err(wasmtime::Trap::UnreachableCodeReached.into())
+                } else {
+                    Ok(i32::MAX)
+                }
+            },
+        );
+        plugin.fn_read_telemetry = Some(faulty.typed(&plugin.store).unwrap());
+        assert_eq!(plugin.read_telemetry_into(0, &mut [0.; 2]), None);
+        assert!(plugin.fault().is_none());
+        plugin.process(
+            &[],
+            &mut [&mut [0.; 32], &mut [0.; 32]],
+            32,
+            &[],
+            &Transport::default(),
+        )?;
     }
     Ok(())
 }

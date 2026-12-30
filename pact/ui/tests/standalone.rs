@@ -14,17 +14,14 @@ use pact_ui::PluginEditor;
 use serde_json::json;
 
 fn plugin() -> PluginBundle {
-    pact_lang::compile(
-        r#"
-        plugin "Glass" { id: "org.pact.test.glass", kind: effect }
-        param gain: pct = 0.5 (0.0..1.0)
-        preset "soft" ("Soft", bank: "Levels") { gain = 0.25; }
-        preset "full" ("Full", bank: "Levels") { gain = 1.0; }
-        fn process(l: f32, r: f32) -> (f32, f32) { (l * gain, r * gain) }
-    "#,
-    )
-    .unwrap()
-    .bundle
+    let mut bundle: PluginBundle =
+        serde_json::from_slice(include_bytes!("../../../tests/fixtures/pact/gain.pact")).unwrap();
+    bundle.presets = serde_json::from_value(json!([
+        {"id":"soft","name":"Soft","bank":"Levels","params":{"gain":0.25}},
+        {"id":"full","name":"Full","bank":"Levels","params":{"gain":1.0}}
+    ]))
+    .unwrap();
+    bundle
 }
 
 fn sample(session: &mut PresetSession<'_>) -> Result<f32> {
@@ -115,15 +112,14 @@ fn submit(ctx: &Context, plugin: &mut PluginEditor<'_>, text: &str) -> String {
 }
 
 #[test]
-fn plugin_editor_controls_the_processor_with_and_without_a_custom_faceplate() -> Result<()> {
+fn presets_control_the_processor_with_and_without_a_bundled_web_editor() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let engine = PactEngine::new(Default::default())?;
     let mut bundle = plugin();
-    for custom in [false, true] {
-        if custom {
-            bundle.ui = Some(serde_json::from_value(json!({
-                "width":380,"body":{"type":"knob","param":"gain","radius":24}
-            }))?);
+    assert!(bundle.editor.is_some());
+    for web_editor in [true, false] {
+        if !web_editor {
+            bundle.editor = None;
         }
         let session = PresetSession::with_library(
             &engine,
@@ -143,13 +139,10 @@ fn plugin_editor_controls_the_processor_with_and_without_a_custom_faceplate() ->
 }
 
 #[test]
-fn browser_save_and_failure_replace_the_faceplate_inside_the_editor() -> Result<()> {
+fn browser_save_and_failure_stay_inside_the_preset_editor() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let engine = PactEngine::new(Default::default())?;
-    let mut bundle = plugin();
-    bundle.ui = Some(serde_json::from_value(json!({
-        "width":380, "body":{"type":"text", "text":"Glass amplifier"}
-    }))?);
+    let bundle = plugin();
     let session = PresetSession::with_library(
         &engine,
         &bundle,
@@ -159,22 +152,22 @@ fn browser_save_and_failure_replace_the_faceplate_inside_the_editor() -> Result<
     )?;
     let mut editor = PluginEditor::new(session);
     let ctx = Context::default();
-    assert!(frame(&ctx, &mut editor, vec![]).contains("Glass amplifier"));
+    assert!(frame(&ctx, &mut editor, vec![]).contains("Choose preset"));
     let browser = click_header(&ctx, &mut editor, 300.);
-    assert!(browser.contains("Browse presets") && !browser.contains("Glass amplifier"));
+    assert!(browser.contains("Browse presets") && !browser.contains("Choose preset"));
     assert_eq!(
         browser.contains("Open file"),
         cfg!(feature = "native-files")
     );
-    assert!(submit(&ctx, &mut editor, "soft").contains("Glass amplifier"));
+    assert!(submit(&ctx, &mut editor, "soft").contains("Soft"));
     assert_eq!(sample(editor.session())?, 0.25);
 
     std::fs::write(temp.path().join(&bundle.wasm_sha256), b"occupied")?;
     let form = click_header(&ctx, &mut editor, 51.);
-    assert!(form.contains("Save preset") && !form.contains("Glass amplifier"));
+    assert!(form.contains("Save preset") && !form.contains("Soft"));
     assert_eq!(form.contains("Export"), cfg!(feature = "native-files"));
     let error = submit(&ctx, &mut editor, "Velvet");
-    assert!(error.contains("Preset unavailable") && !error.contains("Glass amplifier"));
+    assert!(error.contains("Preset unavailable") && !error.contains("Soft"));
     assert!(error.contains("Expected a PACT preset directory"));
     assert_eq!(editor.session().selection().unwrap().name, "Soft");
     assert_eq!(sample(editor.session())?, 0.25);

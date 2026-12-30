@@ -54,16 +54,24 @@ impl PresetFiles for Desktop<'_> {
 
 impl Studio {
     pub(crate) fn plugin_problem(&mut self, win: &Win, message: String) {
-        if let Some(editor) = self.editor.plugins.editors.get_mut(win) {
+        if let Some(editor) = self
+            .editor
+            .plugins
+            .preset_panels
+            .get_mut(win)
+            .filter(|_| self.editor.windows.is_visible(win))
+        {
             editor.presets.report_error(message);
-            self.ctx.request_repaint();
+        } else {
+            self.status = message;
         }
+        self.ctx.request_repaint();
     }
 
     pub(in crate::editor) fn retain_plugin_editors(&mut self) {
         let windows = &self.editor.windows;
         let pages = self.song.as_ref().and_then(|s| s.pages.as_ref());
-        self.editor.plugins.editors.retain(|win, editor| {
+        self.editor.plugins.preset_panels.retain(|win, editor| {
             windows.is_visible(win)
                 && pages.is_some_and(|d| {
                     let spec = match win {
@@ -76,22 +84,19 @@ impl Studio {
     }
 
     pub(crate) fn refresh_presets(&mut self) {
-        for editor in self.editor.plugins.editors.values_mut() {
+        for editor in self.editor.plugins.preset_panels.values_mut() {
             editor.presets.invalidate();
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn plugin_header(
         &mut self,
         ui: &mut Ui,
         target: Target<'_>,
         spec: &Value,
         root: &Path,
-        theme: &ResolvedTheme,
         mut body: Rect,
-        header: Option<(&pact::spec::FaceplateHeader, &[f32])>,
-    ) -> Rect {
+    ) -> Option<Rect> {
         #[cfg(test)]
         let override_dir = self.plugin_library_dir();
         #[cfg(not(test))]
@@ -111,7 +116,7 @@ impl Studio {
         let editor = &mut self
             .editor
             .plugins
-            .editors
+            .preset_panels
             .get_mut(&target.window())
             .expect("mounted plugin editor")
             .presets;
@@ -122,9 +127,10 @@ impl Studio {
                 .layout(Layout::top_down(Align::Min)),
         );
         panel.set_clip_rect(ui.clip_rect().intersect(body));
-        let result =
-            editor.show_header(&mut panel, theme, header, selection.as_ref(), &mut desktop);
+        let was_open = editor.is_open();
+        let result = editor.show(&mut panel, selection.as_ref(), &mut desktop);
         body.set_top(panel.min_rect().bottom());
+        let body = (!was_open && !editor.is_open()).then_some(body);
         let action = match result {
             Ok(Some(action)) => action,
             Ok(None) => return body,

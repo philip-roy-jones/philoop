@@ -1,16 +1,21 @@
 use crate::{arrangement::key, field, hash, song_file};
 use anyhow::{bail, ensure, Context, Result};
 use philoop_engine::{
-    oac,
     pact::{
-        self, lang,
-        spec::{FaceplateSpec, PluginBundle, PluginCategory, ThemeSpec, ViewSpec},
+        self,
+        spec::{
+            AgentView, PluginBundle, PluginCategory, WebEditor, MAX_EDITOR_BYTES, MAX_EDITOR_FILES,
+            MAX_EDITOR_PATH,
+        },
     },
+    plugin_ui::manifest_from_plugin,
 };
 use serde_json::{json, Value};
 use std::{
-    io::Write,
-    path::{Path, PathBuf},
+    collections::BTreeMap,
+    fs,
+    io::{Read, Write},
+    path::{Component, Path, PathBuf},
 };
 
 mod presets;
@@ -18,77 +23,154 @@ pub use pact::library::{read_preset, PresetEntry};
 pub(crate) use presets::{catalog_response, list_presets, load_preset_edits, save_preset};
 pub use presets::{preset_catalog, preset_command};
 
-fn configure_bundle(
-    bundle: &mut PluginBundle,
-    raw_ui: Option<&Value>,
-    raw_theme: Option<&Value>,
-    presets: Option<&Value>,
-) -> Result<()> {
+fn editor_metadata(path: &Path) -> Result<fs::Metadata> {
+    let meta = fs::symlink_metadata(path)?;
+    ensure!(!meta.is_symlink(), "Links are not allowed in a PACT editor");
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // EXTERNAL: Windows directory junctions are reparse points, but need not be symlinks.
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        ensure!(
+            meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+            "Reparse points are not allowed in a PACT editor"
+        );
+    }
+    Ok(meta)
+}
+
+fn pack_editor(root: &Path) -> Result<WebEditor> {
+    ensure!(
+        root.is_absolute() && !root.components().any(|c| c == Component::ParentDir),
+        "Expected an absolute editor_dir path without '..'"
+    );
+    ensure!(
+        editor_metadata(root)?.is_dir(),
+        "Expected editor_dir to be a directory"
+    );
+    let root = root.canonicalize()?;
+    let mut dirs = vec![(root.clone(), String::new())];
+    let mut files = BTreeMap::new();
+    let mut remaining = MAX_EDITOR_BYTES;
+    let mut directory_count = 0;
+    while let Some((dir, prefix)) = dirs.pop() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_str().context("Expected a UTF-8 editor filename")?;
+            let key = format!("{prefix}{name}");
+            ensure!(key.len() <= MAX_EDITOR_PATH, "Editor path is too long");
+            let path = entry.path();
+            let meta = editor_metadata(&path)?;
+            ensure!(
+                path.canonicalize()?.starts_with(&root),
+                "Editor path escapes editor_dir"
+            );
+            if meta.is_dir() {
+                directory_count += 1;
+                ensure!(
+                    directory_count <= MAX_EDITOR_FILES,
+                    "Too many editor directories"
+                );
+                dirs.push((path, format!("{key}/")));
+                continue;
+            }
+            ensure!(meta.is_file(), "Expected regular editor file {key}");
+            ensure!(files.len() < MAX_EDITOR_FILES, "Too many editor files");
+            ensure!(
+                meta.len() <= remaining as u64,
+                "Editor exceeds {MAX_EDITOR_BYTES} bytes"
+            );
+            let mut bytes = Vec::new();
+            fs::File::open(path)?
+                .take(remaining as u64 + 1)
+                .read_to_end(&mut bytes)?;
+            remaining = remaining
+                .checked_sub(bytes.len())
+                .context("Editor exceeds size limit")?;
+            files.insert(key, bytes);
+        }
+    }
+    WebEditor::from_files(files).map_err(anyhow::Error::msg)
+}
+
+pub(crate) const PACK_FIELDS: &[&str] = &["wasm_file", "out", "editor_dir", "pact_presets"];
+
+fn append_presets(bundle: &mut PluginBundle, presets: Option<&Value>) -> Result<()> {
     if let Some(raw) = presets {
         let bank = serde_json::from_value::<Vec<_>>(raw.clone()).context("Invalid pact_presets")?;
         bundle.presets.extend(bank);
+        pact::shared_engine()?.compile_bundle(bundle)?;
     }
-    if let Some(raw) = raw_theme.filter(|v| !v.is_null()) {
-        let mut theme: ThemeSpec = serde_json::from_value(raw.clone())
-            .context("Invalid modular OAC ThemeSpec (pact_theme)")?;
-        if theme.id == "oac.default" {
-            theme.id = format!("{}.theme", bundle.manifest.id);
-        }
-        if theme.name == "OAC Neutral Dark" {
-            theme.name = bundle.manifest.name.clone();
-        }
-        theme
-            .validate()
-            .map_err(|e| anyhow::anyhow!("Invalid modular OAC ThemeSpec (pact_theme): {e}"))?;
-        bundle.theme = theme;
-    }
-    if let Some(raw) = raw_ui.filter(|v| !v.is_null()) {
-        let fp: FaceplateSpec = serde_json::from_value(raw.clone())
-            .context("Invalid PACT monolithic faceplate (pact_ui)")?;
-        fp.validate(&bundle.manifest)
-            .map_err(|e| anyhow::anyhow!("Invalid PACT monolithic faceplate: {e}"))?;
-        fp.merge_control_skins(&mut bundle.theme);
-        bundle.ui = Some(fp);
-    }
-    bundle
-        .theme
-        .validate()
-        .map_err(|e| anyhow::anyhow!("Invalid bundle theme: {e}"))?;
     Ok(())
 }
 
-/// Compile PACT DSP source with zero external toolchains.
-/// Accepts optional `pact_ui` (monolithic `FaceplateSpec`) and `pact_theme`
-/// (explicit modular OAC `ThemeSpec`) to embed inside the portable `.pact`
-/// bundle. Returns `{ok: true, manifest, theme, has_monolithic_ui, wasm_bytes,
-/// wasm_sha256, bundle}` on success or `{ok: false, diagnostics: [...]}` on
-/// compiler errors so agents can self-correct in one pass.
-pub fn compile_op(cmd: &Value) -> Result<Value> {
-    let source = field(cmd, "source")?;
-    match lang::compile(source) {
-        Ok(mut out) => {
-            configure_bundle(
-                &mut out.bundle,
-                cmd.get("pact_ui").or_else(|| cmd.get("ui")),
-                cmd.get("pact_theme").or_else(|| cmd.get("theme")),
-                cmd.get("pact_presets"),
-            )?;
-            let _ = pact::shared_engine()?.compile_bundle(&out.bundle)?;
-            Ok(json!({
-                "ok": true,
-                "manifest": out.manifest,
-                "theme": out.bundle.theme,
-                "has_monolithic_ui": out.bundle.ui.is_some(),
-                "wasm_bytes": out.wasm.len(),
-                "wasm_sha256": out.bundle.wasm_sha256,
-                "bundle": out.bundle,
-            }))
-        }
-        Err(diag) => Ok(json!({
-            "ok": false,
-            "diagnostics": diag.diagnostics,
-        })),
+fn bundle_bytes(bundle: &PluginBundle) -> Result<Vec<u8>> {
+    let bytes = serde_json::to_vec(bundle)?;
+    ensure!(
+        bytes.len() <= pact::MAX_BUNDLE_BYTES,
+        "PACT bundle exceeds {} byte limit",
+        pact::MAX_BUNDLE_BYTES
+    );
+    Ok(bytes)
+}
+
+/// Package a precompiled core using its own ABI-validated manifest.
+pub fn pack_op(cmd: &Value) -> Result<Value> {
+    for k in cmd.as_object().into_iter().flat_map(|m| m.keys()) {
+        ensure!(
+            k == "op" || PACK_FIELDS.contains(&k.as_str()),
+            "Unexpected field {k} for pact_pack. It takes {}.",
+            PACK_FIELDS.join(", ")
+        );
     }
+    let path = Path::new(field(cmd, "wasm_file")?);
+    ensure!(path.is_absolute(), "Expected an absolute wasm_file path");
+    let out = cmd
+        .get("out")
+        .map(|_| field(cmd, "out").map(Path::new))
+        .transpose()?;
+    if let Some(dest) = out {
+        ensure!(
+            dest.is_absolute()
+                && dest
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("pact")),
+            "Expected an absolute .pact path for out"
+        );
+        philoop_engine::batch::project::editable(dest)?;
+    }
+
+    let mut wasm = Vec::new();
+    std::fs::File::open(path)
+        .with_context(|| format!("Could not open {}", path.display()))?
+        .take(pact::spec::abi::MAX_WASM_BYTES as u64 + 1)
+        .read_to_end(&mut wasm)?;
+    let core = pact::shared_engine()?.compile(&wasm)?;
+    let inst = core.instantiate(48_000.0, 128, None, None)?;
+    let mut bundle =
+        PluginBundle::from_wasm(inst.manifest().clone(), &wasm).map_err(anyhow::Error::msg)?;
+    if cmd.get("editor_dir").is_some() {
+        bundle.editor = Some(
+            pack_editor(Path::new(field(cmd, "editor_dir")?)).context("Invalid PACT editor_dir")?,
+        );
+    }
+
+    append_presets(&mut bundle, cmd.get("pact_presets"))?;
+    let bytes = bundle_bytes(&bundle)?;
+    if let Some(dest) = out {
+        crate::fresh(dest, &bytes)
+            .with_context(|| format!("Could not create a new bundle at {}", dest.display()))?;
+    }
+    Ok(json!({
+        "ok": true,
+        "path": out,
+        "manifest": bundle.manifest,
+        "has_editor": bundle.editor.is_some(),
+        "wasm_bytes": wasm.len(),
+        "wasm_sha256": bundle.wasm_sha256,
+        "bundle": bundle,
+    }))
 }
 
 pub struct StagedBundle {
@@ -98,45 +180,18 @@ pub struct StagedBundle {
     pub pin: String,
 }
 
-/// Compile inline `source` or load/verify `file`, optionally attach a bespoke
-/// monolithic `pact_ui` faceplate and/or modular OAC `pact_theme`, serialize
-/// the `.pact` bundle, and choose a deduplicated `Plugins/<slug>.pact` path.
+/// Stage an imported bundle at a deduplicated `Plugins/<slug>.pact` path.
 pub fn stage_bundle(
     root: &Path,
     files: &Value,
     folders: &[&Path],
-    source: Option<&str>,
-    file: Option<&Path>,
-    cmd: &Value,
+    file: &Path,
+    presets: Option<&Value>,
 ) -> Result<StagedBundle> {
-    ensure!(
-        source.is_some() ^ file.is_some(),
-        "Provide either pact_source or pact_file"
-    );
-    let mut bundle = if let Some(src) = source {
-        match lang::compile(src) {
-            Ok(out) => out.bundle,
-            Err(diag) => {
-                bail!("PACT compile failed:\n{diag}");
-            }
-        }
-    } else {
-        pact::load_bundle(file.unwrap())?
-    };
-    configure_bundle(
-        &mut bundle,
-        cmd.get("pact_ui"),
-        cmd.get("pact_theme"),
-        cmd.get("pact_presets"),
-    )?;
+    let mut bundle = pact::load_bundle(file)?;
+    append_presets(&mut bundle, presets)?;
 
-    pact::shared_engine()?.compile_bundle(&bundle)?;
-
-    let bytes = serde_json::to_vec(&bundle)?;
-    ensure!(
-        bytes.len() <= pact::MAX_BUNDLE_BYTES,
-        "PACT bundle too large"
-    );
+    let bytes = bundle_bytes(&bundle)?;
     let mut temp = song_file(root)?;
     temp.write_all(&bytes)?;
     temp.as_file().sync_all()?;
@@ -208,12 +263,11 @@ pub fn node_spec(
 }
 
 fn resolve_target<'a>(score: &'a Value, cmd: &Value) -> Result<(&'static str, String, &'a Value)> {
-    ensure!(
-        cmd.get("track").is_some() ^ cmd.get("effect").is_some(),
-        "Specify either track or effect"
-    );
-    let track = cmd.get("track").and_then(Value::as_str);
-    let effect = cmd.get("effect").and_then(Value::as_str);
+    let track = cmd.get("track").map(|_| field(cmd, "track")).transpose()?;
+    let effect = cmd
+        .get("effect")
+        .map(|_| field(cmd, "effect"))
+        .transpose()?;
     match (track, effect) {
         (Some(id), None) => {
             let spec = score["instruments"]
@@ -265,22 +319,16 @@ fn load_verified_bundle(root: &Path, view: &Value, spec: &Value) -> Result<Plugi
     pact::load_pinned(&full, expected)
 }
 
-/// Inspect any PACT instrument (by its track) or effect in the open song OR
-/// probe a local CLAP/VST3 plugin path, returning a unified OAC inspection
-/// document.
+/// Inspect a PACT instance in the song or probe a local CLAP/VST3 plugin.
 pub fn inspect_op(root: Option<&Path>, view: Option<&Value>, cmd: &Value) -> Result<Value> {
     if let Some(raw_path) = cmd.get("plugin_path").and_then(Value::as_str) {
         let index = cmd.get("index").and_then(Value::as_u64).unwrap_or(0) as u32;
         let desc = philoop_engine::plugin::catalog::inspect_isolated(Path::new(raw_path), index)?;
-        let manifest = oac::manifest_from_plugin(&desc);
-        let auto_view = oac::auto_view(&manifest);
+        let manifest = manifest_from_plugin(&desc);
         return Ok(json!({
             "format": desc.format.as_str(),
             "redistributable": false,
             "manifest": manifest,
-            "active_view": Value::Null,
-            "stock_ui": true,
-            "auto_view": auto_view,
             "native": desc.to_probe_json(),
         }));
     }
@@ -290,29 +338,39 @@ pub fn inspect_op(root: Option<&Path>, view: Option<&Value>, cmd: &Value) -> Res
     let (collection, id, spec) = resolve_target(&view["score"], cmd)?;
     let bundle = load_verified_bundle(root, view, spec)?;
     let mut report = pact::inspect_bundle(&bundle, spec.get("state"), spec.get("params"))?;
-    let has_monolithic = bundle.ui.is_some();
-    let (ui_mode, active_view) = match spec.get("view") {
-        Some(obj @ Value::Object(_)) => ("agent_oac", obj.clone()),
-        _ => (
-            if has_monolithic {
-                "monolithic"
-            } else {
-                "stock"
-            },
-            Value::Null,
-        ),
-    };
-    let auto = oac::auto_view(&bundle.manifest);
     report["collection"] = json!(collection);
     report["id"] = json!(id);
     report["preset"] = spec["preset"].clone();
     report["factory_presets"] = json!(bundle.presets.len());
-    report["has_monolithic_ui"] = json!(has_monolithic);
-    report["ui_mode"] = json!(ui_mode);
-    report["active_view"] = active_view;
-    report["stock_ui"] = json!(ui_mode == "stock");
-    report["auto_view"] = serde_json::to_value(&auto)?;
+    report["active_view"] = json!(spec
+        .get("view")
+        .and_then(|raw| agent_view(&bundle, raw).ok()));
     Ok(report)
+}
+
+fn agent_view(bundle: &PluginBundle, raw: &Value) -> Result<AgentView> {
+    ensure!(bundle.editor.is_some(), "This plugin has no editor.");
+    AgentView::parse(raw, &bundle.manifest)
+        .map_err(anyhow::Error::msg)
+        .context("Invalid agent view")
+}
+
+/// Change only this instrument or effect instance's presentation.
+pub fn view_edits(root: &Path, view: &Value, cmd: &Value) -> Result<Vec<Value>> {
+    let (collection, id, spec) = resolve_target(&view["score"], cmd)?;
+    let bundle = load_verified_bundle(root, view, spec)?;
+    let mut edit = json!({"path":[collection, id, "view"]});
+    match (cmd.get("view"), cmd.get("clear")) {
+        (Some(raw), None) => edit["value"] = json!(agent_view(&bundle, raw)?),
+        (None, Some(Value::Bool(true))) => {
+            ensure!(bundle.editor.is_some(), "This plugin has no editor.");
+        }
+        _ => bail!("Specify either view or clear:true"),
+    }
+    if spec.get("view") == edit.get("value") {
+        return Ok(vec![]);
+    }
+    Ok(vec![edit])
 }
 
 /// Plan atomic score edits for `plugin_set` (validated parameter & state updates).
@@ -385,7 +443,7 @@ fn sound_edits(
     edits
 }
 
-/// Run a semantic OAC/PACT tool and return `(tool_reply, updated_state, score_edits)`.
+/// Run a PACT tool and return `(tool_reply, updated_state, score_edits)`.
 pub fn tool_edits(root: &Path, view: &Value, cmd: &Value) -> Result<(Value, Value, Vec<Value>)> {
     let (collection, id, spec) = resolve_target(&view["score"], cmd)?;
     let bundle = load_verified_bundle(root, view, spec)?;
@@ -396,31 +454,6 @@ pub fn tool_edits(root: &Path, view: &Value, cmd: &Value) -> Result<(Value, Valu
         pact::invoke_bundle_tool(&bundle, spec.get("state"), spec.get("params"), tool, &args)?;
     let edits = sound_edits(collection, &id, spec, next_params, next_state.clone(), None);
     Ok((reply, next_state, edits))
-}
-
-/// Manage an agent OAC dynamic View on a PACT instrument (by its track) or
-/// effect:
-/// - `clear: true`: clear any agent OAC View and return to the plugin's UI
-///   (its monolithic faceplate if present, otherwise Philoop's Stock UI).
-/// - `view`: validate and pin an agent-composed OAC `ViewSpec` micro-surface.
-pub fn view_edits(root: &Path, view: &Value, cmd: &Value) -> Result<Vec<Value>> {
-    let (collection, id, spec) = resolve_target(&view["score"], cmd)?;
-    let bundle = load_verified_bundle(root, view, spec)?;
-    if cmd["clear"] == true {
-        if spec.get("view").is_some() {
-            return Ok(vec![json!({"path": [collection, id, "view"]})]);
-        }
-        return Ok(vec![]);
-    }
-    if let Some(raw_view) = cmd.get("view") {
-        let parsed: ViewSpec =
-            serde_json::from_value(raw_view.clone()).context("Invalid OAC ViewSpec")?;
-        oac::validate_view(&bundle.manifest, &parsed)?;
-        return Ok(vec![
-            json!({"path": [collection, id, "view"], "value": parsed}),
-        ]);
-    }
-    bail!("Specify clear: true or view (OAC ViewSpec)")
 }
 
 pub fn ensure_instrument(bundle: &PluginBundle) -> Result<()> {
@@ -457,22 +490,10 @@ pub fn save_op(root: &Path, view: &Value, cmd: &Value, songs: &[&Path]) -> Resul
     let (collection, id, spec) = resolve_target(&view["score"], cmd)?;
     let mut bundle = load_verified_bundle(root, view, spec)?;
 
-    let old_name = bundle.manifest.name.clone();
     if let Some(raw_name) = cmd.get("name").and_then(Value::as_str) {
         let trimmed = raw_name.trim();
         ensure!(!trimmed.is_empty(), "Plugin name cannot be empty");
         bundle.manifest.name = trimmed.to_owned();
-        if let Some(hdr) = bundle.ui.as_mut().and_then(|ui| ui.header.as_mut()) {
-            if hdr.title.eq_ignore_ascii_case(&old_name) {
-                let all_upper = hdr.title.chars().any(|c| c.is_ascii_alphabetic())
-                    && hdr.title.chars().all(|c| !c.is_ascii_lowercase());
-                hdr.title = if all_upper {
-                    trimmed.to_uppercase()
-                } else {
-                    trimmed.to_owned()
-                };
-            }
-        }
     }
 
     let bake_state = cmd
@@ -501,11 +522,7 @@ pub fn save_op(root: &Path, view: &Value, cmd: &Value, songs: &[&Path]) -> Resul
     pact::shared_engine()?.compile_bundle(&bundle)?;
 
     let (dest, to_library) = destination(cmd, &bundle.manifest.name)?;
-    let bytes = serde_json::to_vec(&bundle)?;
-    ensure!(
-        bytes.len() <= pact::MAX_BUNDLE_BYTES,
-        "PACT bundle too large"
-    );
+    let bytes = bundle_bytes(&bundle)?;
     let dest = publish(dest, to_library, cmd["overwrite"] == true, &bytes, songs)?;
     let status = if to_library {
         format!("Saved {} to Library", bundle.manifest.name)

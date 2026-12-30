@@ -1,19 +1,16 @@
 //! Self-contained portable PACT (`.pact`) bundle that lives directly inside a
 //! DAW project (such as `.phlp`) and travels cleanly across Windows, macOS, and Linux.
 //!
-//! A bundle ALWAYS carries the compiled `.wasm` binary (and its SHA-256) and
-//! a mandatory modular OAC Layer 3 style (`theme: ThemeSpec`) so any
-//! OAC-compatible host can render dynamic Agent Views in the plugin's visual
-//! identity. It optionally carries editable source, a bespoke monolithic
-//! faceplate (`ui`), baked `default_state`, and small audio assets (e.g.,
-//! wavetables or impulse responses).
-use crate::{abi::MAX_WASM_BYTES, preset, FaceplateSpec, Manifest, Preset, ThemeSpec};
+use crate::{abi::MAX_WASM_BYTES, preset, Manifest, Preset};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
-pub const BUNDLE_FORMAT: &str = "pact.bundle/1";
+pub const BUNDLE_FORMAT: &str = "pact.bundle/2";
+pub const MAX_EDITOR_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_EDITOR_FILES: usize = 256;
+pub const MAX_EDITOR_PATH: usize = 256;
 
 fn default_true() -> bool {
     true
@@ -33,10 +30,123 @@ pub struct CoreRef {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BundleAsset {
     pub mime: String,
     pub sha256: String,
     pub data_b64: String,
+}
+
+/// Plugin-owned site with an `index.html` page and an `agent-view.js` entry
+/// point. Keys are canonical URL paths relative to the editor root.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebEditor {
+    pub files: BTreeMap<String, BundleAsset>,
+}
+
+/// Verified editor resources by path, each with its MIME type and bytes.
+pub type EditorFiles = BTreeMap<String, (String, Vec<u8>)>;
+
+const EDITOR_ENTRIES: [&str; 2] = ["index.html", "agent-view.js"];
+
+fn check_files<T>(files: &BTreeMap<String, T>) -> Result<(), String> {
+    for name in EDITOR_ENTRIES {
+        if !files.contains_key(name) {
+            return Err(format!("PACT editor requires {name}"));
+        }
+    }
+    if files.len() > MAX_EDITOR_FILES {
+        return Err(format!("PACT editor exceeds {MAX_EDITOR_FILES} files"));
+    }
+    Ok(())
+}
+
+fn check_resource(path: &str, data: &[u8], budget: &mut usize) -> Result<&'static str, String> {
+    if path.len() > MAX_EDITOR_PATH
+        || path.split('/').any(|part| {
+            matches!(part, "" | "." | "..")
+                || !part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
+        })
+    {
+        return Err(format!("invalid PACT editor path {path:?}"));
+    }
+    *budget = budget
+        .checked_sub(data.len())
+        .ok_or_else(|| format!("PACT editor exceeds {MAX_EDITOR_BYTES} decoded bytes"))?;
+    let mime = match path.rsplit_once('.').map(|(_, ext)| ext) {
+        Some("html") => "text/html",
+        Some("js" | "mjs") => "text/javascript",
+        Some("css") => "text/css",
+        Some("json") => "application/json",
+        Some("wasm") => "application/wasm",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("avif") => "image/avif",
+        Some("gif") => "image/gif",
+        Some("ico") => "image/x-icon",
+        Some("woff") => "font/woff",
+        Some("woff2") => "font/woff2",
+        Some("ttf") => "font/ttf",
+        Some("otf") => "font/otf",
+        _ => return Err(format!("unsupported PACT editor file {path:?}")),
+    };
+    if mime.starts_with("text/") || matches!(mime, "application/json" | "image/svg+xml") {
+        let text = std::str::from_utf8(data)
+            .map_err(|_| format!("expected UTF-8 for PACT editor file {path:?}"))?;
+        if EDITOR_ENTRIES.contains(&path) && text.trim().is_empty() {
+            return Err(format!("PACT editor {path} is empty"));
+        }
+    }
+    Ok(mime)
+}
+
+impl WebEditor {
+    pub fn from_files(files: BTreeMap<String, Vec<u8>>) -> Result<Self, String> {
+        check_files(&files)?;
+        let mut budget = MAX_EDITOR_BYTES;
+        let mut assets = BTreeMap::new();
+        for (path, bytes) in files {
+            let mime = check_resource(&path, &bytes, &mut budget)?;
+            assets.insert(
+                path,
+                BundleAsset {
+                    mime: mime.into(),
+                    sha256: sha256_hex(&bytes),
+                    data_b64: STANDARD.encode(bytes),
+                },
+            );
+        }
+        Ok(Self { files: assets })
+    }
+
+    pub fn decode(&self) -> Result<EditorFiles, String> {
+        check_files(&self.files)?;
+        let mut budget = MAX_EDITOR_BYTES;
+        let mut files = BTreeMap::new();
+        for (path, asset) in &self.files {
+            if asset.data_b64.len() > budget.div_ceil(3) * 4 {
+                return Err(format!(
+                    "PACT editor exceeds {MAX_EDITOR_BYTES} decoded bytes"
+                ));
+            }
+            let bytes = STANDARD
+                .decode(&asset.data_b64)
+                .map_err(|e| format!("invalid PACT editor base64 for {path:?}: {e}"))?;
+            let mime = check_resource(path, &bytes, &mut budget)?;
+            if mime != asset.mime || sha256_hex(&bytes) != asset.sha256 {
+                return Err(format!(
+                    "PACT editor MIME type or checksum mismatch for {path:?}"
+                ));
+            }
+            files.insert(path.clone(), (mime.into(), bytes));
+        }
+        Ok(files)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -56,16 +166,9 @@ pub struct PluginBundle {
     pub source_language: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
-    /// Mandatory modular OAC Layer 3 style (`ThemeSpec`) for this PACT plugin.
-    /// Every `.pact` bundle MUST carry a validated modular theme so any OAC
-    /// host renders both monolithic faceplates and dynamic Agent Views in the
-    /// plugin's visual identity.
-    pub theme: ThemeSpec,
-    /// Optional bespoke monolithic plugin UI owned by the plugin itself and
-    /// loaded deterministically by hosts (analogous to VST3/CLAP faceplates,
-    /// but portable, sandboxed, and embedded in the bundle).
+    /// The editor runs only when the musician opens it in a supporting host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ui: Option<FaceplateSpec>,
+    pub editor: Option<WebEditor>,
     /// Optional baked default structured JSON state (for example, dialed-in
     /// parameter values and custom patch state captured when saving a plugin
     /// to a User Library). Hosts apply this before song-specific state/params.
@@ -74,8 +177,6 @@ pub struct PluginBundle {
     /// Named factory sounds, in the order supplied by the plugin author.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub presets: Vec<Preset>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub assets: BTreeMap<String, BundleAsset>,
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -93,11 +194,6 @@ impl PluginBundle {
                 wasm.len()
             ));
         }
-        let theme = ThemeSpec {
-            id: format!("{}.theme", manifest.id),
-            name: manifest.name.clone(),
-            ..ThemeSpec::default()
-        };
         Ok(Self {
             format: BUNDLE_FORMAT.into(),
             manifest,
@@ -106,11 +202,9 @@ impl PluginBundle {
             redistributable: true,
             source_language: None,
             source: None,
-            theme,
-            ui: None,
+            editor: None,
             default_state: None,
             presets: Vec::new(),
-            assets: BTreeMap::new(),
         })
     }
 
@@ -125,17 +219,15 @@ impl PluginBundle {
         }
     }
 
-    /// Decode and integrity-check the embedded `.wasm` bytes, manifest, mandatory
-    /// modular `theme`, and optional monolithic `ui`.
+    /// Validate the manifest and all bundled resources before loading the DSP.
     pub fn decode_wasm(&self) -> Result<Vec<u8>, String> {
         if self.format != BUNDLE_FORMAT {
             return Err(format!("unsupported bundle format {:?}", self.format));
         }
         self.manifest.validate()?;
         preset::validate_bank(&self.manifest, &self.presets)?;
-        self.theme.validate()?;
-        if let Some(ui) = &self.ui {
-            ui.validate(&self.manifest)?;
+        if let Some(editor) = &self.editor {
+            editor.decode()?;
         }
         let bytes = STANDARD
             .decode(&self.wasm_b64)
@@ -327,8 +419,14 @@ mod tests {
             "params":{"osc/wave":2.0}, "state":{"voices":[1,3,5]}
         });
         let init = json!({"id":"init","name":"Init"});
+        bundle.editor = Some(WebEditor::from_files(editor_files()).unwrap());
         bundle.presets = serde_json::from_value(json!([lead, init])).unwrap();
         bundle.decode_wasm().unwrap();
+        let encoded = serde_json::to_vec(&bundle).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<PluginBundle>(&encoded).unwrap(),
+            bundle
+        );
         assert_eq!(
             serde_json::to_value(&bundle.presets).unwrap(),
             json!([lead, init])
@@ -337,6 +435,7 @@ mod tests {
         let mut json = serde_json::to_value(&file).unwrap();
         assert_eq!(json["format"], "pact.preset/1");
         assert!(json.get("wasm_b64").is_none());
+        assert!(json.get("editor").is_none());
         assert_eq!(
             serde_json::from_value::<crate::PresetFile>(json.clone()).unwrap(),
             file
@@ -345,6 +444,7 @@ mod tests {
         assert!(serde_json::from_value::<crate::PresetFile>(json).is_err());
         bundle.manifest.name = "Renamed".into();
         bundle.manifest.version = "2".into();
+        bundle.editor = None;
         file.validate(&bundle).unwrap();
         for property in ["plugin_id", "wasm_sha256", "format"] {
             let mut bad = serde_json::to_value(&file).unwrap();
@@ -403,30 +503,187 @@ mod tests {
     fn bundle_verifies_wasm_checksum_and_default_state() {
         let wasm = b"\0asm\x01\0\0\0";
         let mut bundle = PluginBundle::from_wasm(sample_manifest(), wasm).unwrap();
-        assert!(bundle.ui.is_none());
+        assert!(bundle.editor.is_none());
         assert!(bundle.default_state.is_none());
         assert_eq!(bundle.decode_wasm().unwrap(), wasm);
         bundle.default_state = Some(json!({"params": {"filter/cutoff": 2400.0}}));
 
         let text = serde_json::to_string(&bundle).unwrap();
-        assert!(text.contains("\"theme\""));
+        assert!(!text.contains("\"editor\""));
         let mut parsed: PluginBundle = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed, bundle);
         assert_eq!(parsed.decode_wasm().unwrap(), wasm);
 
-        let mut missing_theme: serde_json::Value = serde_json::from_str(&text).unwrap();
-        missing_theme.as_object_mut().unwrap().remove("theme");
-        assert!(serde_json::from_value::<PluginBundle>(missing_theme).is_err());
-
-        let mut legacy_views: serde_json::Value = serde_json::from_str(&text).unwrap();
-        legacy_views["views"] = json!([]);
-        assert!(serde_json::from_value::<PluginBundle>(legacy_views).is_err());
-
-        let mut bad_theme = parsed.clone();
-        bad_theme.theme.palette.accent = "bad".into();
-        assert!(bad_theme.decode_wasm().is_err());
+        for field in ["theme", "ui", "views"] {
+            let mut legacy = serde_json::to_value(&parsed).unwrap();
+            legacy[field] = json!({});
+            assert!(serde_json::from_value::<PluginBundle>(legacy).is_err());
+        }
+        let mut legacy = parsed.clone();
+        legacy.format = "pact.bundle/1".into();
+        assert!(legacy.decode_wasm().is_err());
 
         parsed.wasm_sha256 = "0".repeat(64);
         assert!(parsed.decode_wasm().is_err());
+    }
+
+    fn editor_files() -> BTreeMap<String, Vec<u8>> {
+        BTreeMap::from([
+            (
+                "index.html".into(),
+                b"<!doctype html><title>Gain</title>".to_vec(),
+            ),
+            (
+                "agent-view.js".into(),
+                b"window.pact.onAgentView(view => {})".to_vec(),
+            ),
+        ])
+    }
+
+    #[test]
+    fn both_editor_entries_must_be_nonempty_utf8_on_pack_and_load() {
+        for name in EDITOR_ENTRIES {
+            let mut files = editor_files();
+            let mut web = WebEditor::from_files(files.clone()).unwrap();
+            files.remove(name);
+            web.files.remove(name);
+            assert!(WebEditor::from_files(files.clone()).is_err());
+            assert!(web.decode().is_err());
+            for bad in [Vec::new(), b" \r\n".to_vec(), vec![0xff]] {
+                files.insert(name.into(), bad.clone());
+                assert!(WebEditor::from_files(files.clone()).is_err());
+                let mut web = WebEditor::from_files(editor_files()).unwrap();
+                let file = web.files.get_mut(name).unwrap();
+                file.data_b64 = STANDARD.encode(&bad);
+                file.sha256 = sha256_hex(&bad);
+                assert!(web.decode().is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn verify_every_editor_resource_before_admitting_a_bundle() {
+        let wasm = b"\0asm\x01\0\0\0";
+        let mut bundle = PluginBundle::from_wasm(sample_manifest(), wasm).unwrap();
+        let mut files = editor_files();
+        files.insert("data/icon.png".into(), vec![137, 80, 78, 71]);
+        let web = WebEditor::from_files(files).unwrap();
+        bundle.editor = Some(web.clone());
+        let encoded = serde_json::to_vec(&bundle).unwrap();
+        let parsed: PluginBundle = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(parsed.decode_wasm().unwrap(), wasm);
+        let files = parsed.editor.unwrap().decode().unwrap();
+        assert_eq!(files["agent-view.js"].0, "text/javascript");
+        assert_eq!(files["data/icon.png"].1, [137, 80, 78, 71]);
+
+        let editor = bundle.editor.as_mut().unwrap();
+        editor.files.get_mut("agent-view.js").unwrap().data_b64 = STANDARD.encode("another script");
+        assert!(bundle.decode_wasm().is_err());
+        let mut wrong_mime = web;
+        wrong_mime.files.get_mut("data/icon.png").unwrap().mime = "text/html".into();
+        bundle.editor = Some(wrong_mime);
+        assert!(bundle.decode_wasm().is_err());
+    }
+
+    #[test]
+    fn editor_paths_match_one_canonical_local_resource() {
+        let mut files = editor_files();
+        for name in [
+            "/x.js",
+            "./x.js",
+            "a/../x.js",
+            "a//b.js",
+            "a\\b.js",
+            "%2e%2e/a.js",
+            "https://host/x.js",
+            "x?y.js",
+            "x#y.js",
+            "x.bin",
+        ] {
+            let mut invalid = files.clone();
+            invalid.insert(name.into(), Vec::new());
+            assert!(WebEditor::from_files(invalid).is_err(), "{name}");
+        }
+        files.insert("x.js".into(), vec![0xff]);
+        assert!(WebEditor::from_files(files).is_err());
+    }
+
+    #[test]
+    fn editor_limits_apply_to_the_whole_site() {
+        let mut files = editor_files();
+        for i in files.len()..MAX_EDITOR_FILES {
+            files.insert(format!("{i}.js"), Vec::new());
+        }
+        assert!(WebEditor::from_files(files.clone()).is_ok());
+        files.insert("extra.js".into(), Vec::new());
+        assert!(WebEditor::from_files(files).is_err());
+        let mut remaining = MAX_EDITOR_BYTES;
+        check_resource("index.html", b"<html>", &mut remaining).unwrap();
+        assert_eq!(remaining, MAX_EDITOR_BYTES - 6);
+        assert!(check_resource("x.js", b"1234", &mut 3).is_err());
+    }
+
+    #[test]
+    fn agent_view_is_an_ordered_selection_of_known_parameters() {
+        use crate::AgentView;
+        let manifest = sample_manifest();
+        let spec = json!({"title":"Shape", "controls":[
+            {"param":"osc/wave"},
+            {"param":"filter/cutoff","label":"Tone","group":"Filter"}
+        ]});
+        let view = AgentView::parse(&spec, &manifest).unwrap();
+        assert!(AgentView::parse(&json!(["Shape", [{"param":"osc/wave"}]]), &manifest).is_err());
+        assert!(AgentView::parse(
+            &json!({"title":"Shape", "controls":[["osc/wave",null,null]]}),
+            &manifest
+        )
+        .is_err());
+        assert_eq!(serde_json::to_value(&view).unwrap(), spec);
+        let mut unknown = spec.clone();
+        unknown["layout"] = json!("row");
+        assert!(serde_json::from_value::<AgentView>(unknown).is_err());
+        let mut unknown = spec;
+        unknown["controls"][0]["type"] = json!("knob");
+        assert!(serde_json::from_value::<AgentView>(unknown).is_err());
+        for key in ["missing", "1", "osc/wave"] {
+            let mut bad = view.clone();
+            bad.controls[1].param = key.into();
+            assert!(bad.validate(&manifest).is_err());
+        }
+    }
+
+    #[test]
+    fn agent_view_bounds_text_and_control_count() {
+        use crate::{AgentControl, AgentView};
+        let mut manifest = sample_manifest();
+        let mut view = AgentView {
+            title: "é".repeat(120),
+            controls: Vec::new(),
+        };
+        assert!(view.validate(&manifest).is_err());
+        for id in 3..36 {
+            let mut param = manifest.params[0].clone();
+            param.id = id;
+            param.key = format!("tone/{id}");
+            view.controls.push(AgentControl {
+                param: param.key.clone(),
+                label: None,
+                group: None,
+            });
+            manifest.params.push(param);
+            assert_eq!(view.validate(&manifest).is_ok(), view.controls.len() <= 32);
+        }
+        view.controls.pop();
+        for text in ["  ".to_owned(), "a\nb".to_owned(), "é".repeat(121)] {
+            let mut bad = view.clone();
+            bad.title = text.clone();
+            assert!(bad.validate(&manifest).is_err());
+            bad.title = view.title.clone();
+            bad.controls[0].label = Some(text.clone());
+            assert!(bad.validate(&manifest).is_err());
+            bad.controls[0].label = None;
+            bad.controls[0].group = Some(text);
+            assert!(bad.validate(&manifest).is_err());
+        }
     }
 }

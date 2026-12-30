@@ -560,6 +560,7 @@ fn compile_tracks(
                 score.automate_patch(&mut spec["graph"], kind, id);
             }
             if op == "pact" {
+                spec.as_object_mut().unwrap().remove("view");
                 spec.as_object_mut().unwrap().remove("preset");
                 let automation = score.device_automation(kind, id, score.frames);
                 if !automation.is_null() {

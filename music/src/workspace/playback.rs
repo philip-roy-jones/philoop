@@ -68,13 +68,10 @@ fn engine(
     Ok((score, audio, epoch))
 }
 fn pull(audio: &mut Audio, n: u64, at: u64) -> Result<Vec<[f32; 2]>> {
-    let block = audio.engine.pull(n as usize).with_context(|| {
-        let status = audio.engine.status();
-        format!(
-            "playback at frame {} failed with {:?}",
-            status.fault_at, status.fault
-        )
-    })?;
+    let block = audio
+        .engine
+        .pull(n as usize)
+        .with_context(|| crate::audio::playback_error(&audio.engine.status()))?;
     let status = audio.engine.status();
     ensure!(
         !status.failed

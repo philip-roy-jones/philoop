@@ -39,7 +39,7 @@ jobs:
           shared-key: native-workspace
           save-if: false
       - name: Install desktop build dependencies
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libxkbcommon-dev libwayland-dev
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libxkbcommon-dev libwayland-dev libwebkit2gtk-4.1-dev
       - name: Seed the base build with the restored release dependencies
         run: |
           mkdir -p target/verify-base
@@ -84,7 +84,7 @@ jobs:
           shared-key: native-workspace
           save-if: false
       - name: Install desktop build dependencies
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libxkbcommon-dev libwayland-dev
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libxkbcommon-dev libwayland-dev libwebkit2gtk-4.1-dev
       - name: Run verification
         shell: bash
         env:

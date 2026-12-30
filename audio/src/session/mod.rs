@@ -19,16 +19,21 @@ pub mod bridge;
 mod driver;
 mod dsp;
 mod horizon;
+mod latency;
 mod media;
 mod timeline;
 pub use driver::Timing;
 use dsp::{Bus, Change};
 pub use dsp::{Delay, Patch};
 use horizon::Jump;
+use latency::{Alignment, Routing};
 use media::{Bank, Sound};
 use timeline::Timeline;
 
 pub const MAX_BUSES: usize = 2048;
+/// Maximum number of frames the mixer may have to render before Play.
+pub const MAX_PLUGIN_LATENCY: usize = 65536;
+pub(crate) const MIX_FRAMES: usize = 128;
 const MAX_EVENTS: usize = 1_000_000;
 const QUEUE: usize = 128;
 type Stereo = [f32; 2];
@@ -51,11 +56,43 @@ pub trait Voice: Send + Sync {
 /// Trusted stream processor. Same real-time restrictions as Voice, including
 /// reset. Clear history logically, never by traversing a delay line.
 pub trait Effect: Send + std::any::Any {
+    /// Called once before installation on a manually pulled, unpaced output.
+    fn prepare_manual(&mut self) {}
+    /// Detail for a failed manual render, read after processing has stopped.
+    fn fault_detail(&self) -> Option<&str> {
+        None
+    }
+    /// Fixed processing delay in frames, declared when the insert is installed.
+    fn latency_samples(&self) -> u32 {
+        0
+    }
     fn tick(&mut self, position: u64, input: Stereo) -> Stereo;
     /// Frames available before the next transport turn or command boundary,
     /// including this one. Block processors must never advance beyond it.
     fn tick_span(&mut self, position: u64, input: Stereo, _remaining: usize) -> Stereo {
         self.tick(position, input)
+    }
+    /// Process consecutive frames in place, stopping before any command or transport turn.
+    /// On failure return the length of the valid prefix and the cause.
+    fn process_block(
+        &mut self,
+        position: u64,
+        frames: &mut [Stereo],
+    ) -> Result<(), (usize, Fault)> {
+        let len = frames.len();
+        for (i, frame) in frames.iter_mut().enumerate() {
+            *frame = self.tick_span(position + i as u64, *frame, len - i);
+        }
+        Ok(())
+    }
+    /// Process ringing audio with the playhead held at the last song frame.
+    /// Report failures with the same prefix semantics as `process_block`.
+    fn process_tail(&mut self, position: u64, frames: &mut [Stereo]) -> Result<(), (usize, Fault)> {
+        let len = frames.len();
+        for (i, frame) in frames.iter_mut().enumerate() {
+            *frame = self.tick_span(position, *frame, len - i);
+        }
+        Ok(())
     }
     fn reset(&mut self);
     /// Repeat started over at `position`. Keep ringing, as effects do at a
@@ -89,7 +126,7 @@ pub struct Playhead {
 /// runs on the writer. The engine validates names and resolves indices there.
 pub trait Controls {
     fn names(&self) -> BTreeMap<String, usize>;
-    fn set(&mut self, index: usize, value: f32, ramp: u32);
+    fn set(&mut self, index: usize, value: f64, ramp: u32);
     /// Temporarily take a parameter out of automation, then return it to
     /// the current point of the curve on release.
     fn override_value(&mut self, _index: usize, _value: Option<f64>) {}
@@ -171,7 +208,7 @@ pub enum Edit {
     Control {
         id: u64,
         name: String,
-        value: f32,
+        value: f64,
         ramp: u32,
     },
     ControlOverride {
@@ -240,6 +277,7 @@ impl Stop {
 pub enum Fault {
     MissingPage,
     NonFinite,
+    Plugin,
     Underrun,
     WorkerLost,
 }
@@ -396,6 +434,7 @@ enum Command {
         revision: u64,
         timeline: Timeline,
         changes: Vec<Change>,
+        alignment: Option<Box<Alignment>>,
         preparation: Option<Preparation>,
         /// The empty buses a whole new graph builds on. The running ones
         /// travel back in their place.
@@ -429,6 +468,7 @@ struct Engine {
     declick: u64,
     stop: Stop,
     buses: Vec<Bus>,
+    alignment: Alignment,
     timeline: Timeline,
     route: Route,
     pending: Consumer<Command>,
@@ -463,6 +503,7 @@ impl Engine {
                     revision,
                     timeline,
                     changes,
+                    alignment,
                     preparation,
                     layout,
                 } => {
@@ -475,14 +516,33 @@ impl Engine {
                             std::mem::swap(&mut self.buses, buses);
                             self.route.carry = Default::default();
                         }
+                        if let Some(plan) = alignment {
+                            std::mem::swap(&mut self.alignment, plan);
+                            self.alignment.restart(*s, self.route.solo.is_some());
+                        }
                         for change in changes.iter_mut() {
                             change.carry(&mut self.buses);
                         }
                         for change in changes {
+                            if s.playing && layout.is_none() && alignment.is_none() {
+                                if let Change::Insert(i, Some(next), None) = change {
+                                    let head = self.alignment.ahead.as_ref().unwrap_or(s);
+                                    if head.ended_at.is_some() {
+                                        next.ring_out();
+                                    } else {
+                                        let lag =
+                                            self.alignment.buses.get(*i).map_or(0, |b| b.lag());
+                                        next.relocate(head.position.saturating_sub(lag as u64));
+                                    }
+                                }
+                            }
                             change.apply(&mut self.buses);
                         }
-                        if layout.is_some() && s.playing {
+                        if (layout.is_some() || alignment.is_some()) && s.playing {
                             for bus in &mut self.buses {
+                                if layout.is_none() {
+                                    bus.reset();
+                                }
                                 if s.ended_at.is_some() {
                                     bus.ring_out();
                                 } else {
@@ -543,13 +603,15 @@ impl Engine {
                                 self.cut = Some(s.clock);
                             }
                         }
-                        if running {
+                        if running && self.alignment.buses.is_empty() {
                             if moved {
                                 for bus in &mut self.buses {
                                     bus.relocate(*frame);
                                 }
                             }
                         } else {
+                            self.alignment.restart(*s, self.route.solo.is_some());
+                            self.route.carry = Default::default();
                             for bus in &mut self.buses {
                                 bus.settle_level();
                                 bus.restart(*frame);
@@ -558,13 +620,19 @@ impl Engine {
                     }
                 }
                 Command::Repeat(e, on) => {
-                    if epoch == *e {
+                    if epoch == *e && s.repeat != *on {
                         s.repeat = *on;
+                        self.alignment
+                            .follow_loop(*s, &mut self.buses, &mut self.route);
                     }
                 }
                 Command::Wrap(e, end) => {
-                    if epoch == *e && self.route.wrap.is_some() {
+                    if epoch == *e && self.route.wrap.is_some_and(|old| old != *end) {
                         self.route.wrap = Some(*end);
+                        if s.repeat {
+                            self.alignment
+                                .follow_loop(*s, &mut self.buses, &mut self.route);
+                        }
                     }
                 }
             }
@@ -595,7 +663,7 @@ impl Engine {
     }
     fn project(&self, frames: usize) {
         self.horizon.open(
-            &self.state,
+            self.input(),
             (&self.route.visits, self.route.wrap),
             self.started,
             frames,
@@ -611,79 +679,64 @@ impl Engine {
     }
     #[cfg(feature = "devices")]
     fn device_block(&mut self, out: &mut [Stereo], burst: usize) -> bool {
-        self.claim();
-        if self.state.playing {
-            let pos = self.state.position;
-            let (end, _) = self.state.turn(&self.route.visits, self.route.wrap);
-            let span = (end - pos).min(out.len() as u64);
-            let mut ready = true;
-            let mut check = |event: &Event| ready &= event.device_ready(pos, span, burst);
-            if let Some(solo) = &self.route.solo {
-                check(solo);
-            } else if self.state.ended_at.is_none() {
-                self.timeline.active(pos, &mut check);
+        loop {
+            self.claim();
+            if self.state.playing {
+                let pos = self.input().position;
+                let (end, _) = self.input().turn(&self.route.visits, self.route.wrap);
+                let span = (end - pos).min(out.len() as u64);
+                let mut ready = true;
+                let mut check = |event: &Event| ready &= event.device_ready(pos, span, burst);
+                if let Some(solo) = &self.route.solo {
+                    check(solo);
+                } else if self.input().ended_at.is_none() {
+                    self.timeline.active(pos, &mut check);
+                }
+                if !ready {
+                    self.project(0);
+                    return false;
+                }
             }
-            if !ready {
-                self.project(0);
-                return false;
+            self.project(self.next_span(out.len()));
+            if self.render(out) {
+                return true;
             }
-        }
-        self.project(out.len());
-        self.render(out);
-        true
-    }
-    fn sample(&mut self, remaining: usize) -> Result<Stereo, Fault> {
-        if let Some(event) = &self.route.solo {
-            return event.sample(self.state.position).ok_or(Fault::MissingPage);
-        }
-        let (turn, _) = self.state.turn(&self.route.visits, self.route.wrap);
-        let remaining = (remaining as u64).min(turn - self.state.position) as usize;
-        let carry = (&mut self.route.carry[..], self.declick);
-        match self.state.ended_at {
-            Some(end) => Self::mix(
-                &self.timeline,
-                &mut self.buses,
-                end - 1,
-                false,
-                remaining,
-                carry,
-            ),
-            None => Self::mix(
-                &self.timeline,
-                &mut self.buses,
-                self.state.position,
-                true,
-                remaining,
-                carry,
-            ),
         }
     }
-    fn mix(
-        timeline: &Timeline,
-        buses: &mut [Bus],
-        pos: u64,
-        live: bool,
-        remaining: usize,
-        (carry, declick): (&mut [Option<Carry>], u64),
-    ) -> Result<Stereo, Fault> {
+    fn next_span(&self, len: usize) -> usize {
+        if self.alignment.warm == 0 || !self.state.playing {
+            return len;
+        }
+        let head = self.input();
+        let (end, _) = head.turn(&self.route.visits, self.route.wrap);
+        len.min(MIX_FRAMES)
+            .min(self.alignment.warm)
+            .min((end - head.position).min(len as u64) as usize)
+    }
+    fn input(&self) -> &Status {
+        self.alignment.ahead.as_ref().unwrap_or(&self.state)
+    }
+    fn gather(&mut self, offset: usize) -> Result<(), Fault> {
+        let input = self.alignment.ahead.as_ref().unwrap_or(&self.state);
         let mut result = Ok(());
         let mut add = |e: &Event, frame: u64, gain: f32| {
             if result.is_ok() {
                 match e.sample(frame) {
-                    Some(x) if finite(x) => buses[e.bus].add(x.map(|v| v * gain)),
+                    Some(x) if finite(x) => self.buses[e.bus].add(offset, x.map(|v| v * gain)),
                     Some(_) => result = Err(Fault::NonFinite),
                     None => result = Err(Fault::MissingPage),
                 }
             }
         };
-        if live {
-            timeline.active(pos, &mut |e| add(e, pos, 1.));
+        if input.ended_at.is_none() {
+            let pos = input.position + offset as u64;
+            self.timeline.active(pos, &mut |e| add(e, pos, 1.));
         }
-        for slot in carry {
+        for slot in &mut self.route.carry {
             let Some(c) = slot else { continue };
             let mut ringing = false;
-            timeline.active(c.at, &mut |e| {
-                if let Some(gain) = e.carried(c, declick) {
+            self.timeline.active(c.at, &mut |e| {
+                if let Some(gain) = e.carried(c, self.declick) {
                     ringing = true;
                     add(e, c.at, gain);
                 }
@@ -693,35 +746,118 @@ impl Engine {
                 *slot = None;
             }
         }
-        result?;
-        let mut total = [0.0f64; 2];
-        for i in (0..buses.len()).rev() {
-            let bus = &mut buses[i];
-            let y = bus.tick(pos, remaining);
-            if !finite(y) {
-                return Err(Fault::NonFinite);
-            }
-            if let Some(n) = buses[i].sends.as_ref().map(Vec::len) {
-                for k in 0..n {
-                    let (target, gain) = buses[i].sends.as_ref().unwrap()[k];
-                    if gain != 0.0 {
-                        buses[target].add([y[0] * gain, y[1] * gain]);
-                    }
+        result
+    }
+    /// Each stage may shorten the playable prefix. Even if a later input
+    /// failed, earlier frames must still pass through every downstream bus.
+    fn mix(&mut self, out: &mut [Stereo]) -> Result<(), (usize, Fault)> {
+        if let Some(event) = &self.route.solo {
+            for (i, frame) in out.iter_mut().enumerate() {
+                *frame = event
+                    .sample(self.state.position + i as u64)
+                    .ok_or((i, Fault::MissingPage))?;
+                if !finite(*frame) {
+                    return Err((i, Fault::NonFinite));
                 }
-            } else if let Some(p) = buses[i].parent {
-                buses[p].add(y);
-            } else {
-                total[0] += y[0] as f64;
-                total[1] += y[1] as f64;
+            }
+            return Ok(());
+        }
+        let mut len = out.len();
+        let mut fault = Fault::NonFinite;
+        for i in 0..out.len() {
+            if let Err(cause) = self.gather(i) {
+                len = i;
+                fault = cause;
+                break;
             }
         }
-        Ok(total.map(|x| x as f32))
+        let mut total = [[0.0f64; 2]; MIX_FRAMES];
+        let tail = self.input().ended_at;
+        let pos = tail.map_or(self.input().position, |end| end - 1);
+        if !self.alignment.buses.is_empty() {
+            self.alignment.clock.record(pos, tail.is_some(), len);
+            for (bus, delays) in self.buses.iter_mut().zip(&mut self.alignment.buses) {
+                bus.delay_hits(delays, len);
+            }
+        }
+        for i in (0..self.buses.len()).rev() {
+            let (targets, rest) = self.buses.split_at_mut(i);
+            let bus = &mut rest[0];
+            let aligned = !self.alignment.buses.is_empty();
+            let mut delays = self.alignment.buses.get_mut(i);
+            if let Err((valid, cause)) = bus.process(
+                pos,
+                tail.is_some(),
+                &mut out[..len],
+                delays.as_deref_mut(),
+                &self.alignment.clock,
+            ) {
+                len = valid;
+                fault = cause;
+            }
+            let frames = &out[..len];
+            let mut routed = |edge, x| delays.as_mut().map_or(x, |d| d.route(edge, x));
+            if let Some(sends) = &bus.sends {
+                for (edge, &(target, gain)) in sends.iter().enumerate() {
+                    if gain != 0.0 || aligned {
+                        for (j, &x) in frames.iter().enumerate() {
+                            targets[target].add(j, routed(edge, x).map(|v| v * gain));
+                        }
+                    }
+                }
+            } else if let Some(parent) = bus.parent {
+                for (j, &x) in frames.iter().enumerate() {
+                    targets[parent].add(j, routed(0, x));
+                }
+            } else {
+                for (sum, &frame) in total.iter_mut().zip(frames) {
+                    let x = routed(0, frame);
+                    sum[0] += x[0] as f64;
+                    sum[1] += x[1] as f64;
+                }
+            }
+        }
+        for (i, frame) in out[..len].iter_mut().enumerate() {
+            *frame = total[i].map(|x| x as f32);
+            if !finite(*frame) {
+                return Err((i, Fault::NonFinite));
+            }
+        }
+        if len < out.len() {
+            return Err((len, fault));
+        }
+        Ok(())
     }
-    fn advance(&mut self) {
-        match self
-            .state
-            .advance_by(&self.route.visits, self.route.wrap, 1)
-        {
+    fn advance(&mut self, frames: usize) {
+        let visits = &self.route.visits;
+        let wrap = self.route.wrap;
+        let jump = if let Some(input) = &mut self.alignment.ahead {
+            if self.alignment.warm != 0 {
+                self.alignment.warm -= frames;
+            } else if self.state.advance_by(visits, wrap, frames as u64) == Jump::Visit {
+                self.alignment.restart(self.state, false);
+                self.route.carry = Default::default();
+                for bus in &mut self.buses {
+                    bus.restart(self.state.position);
+                }
+                self.tell_transport();
+                return;
+            }
+            let turn = input.turn(visits, wrap).0;
+            match input.advance_by(visits, wrap, frames as u64) {
+                Jump::Visit => {
+                    input.ended_at = Some(turn);
+                    input.position = turn;
+                    Jump::End(turn)
+                }
+                other => other,
+            }
+        } else {
+            self.state.advance_by(visits, wrap, frames as u64)
+        };
+        self.alignment.clock.jump = jump;
+        let pos = self.input().position;
+        match jump {
             Jump::None => {}
             Jump::Visit => {
                 for bus in &mut self.buses {
@@ -730,22 +866,30 @@ impl Engine {
                 self.tell_transport();
             }
             Jump::Loop(end) => {
-                carry(&mut self.route.carry, end, Some(self.state.position));
-                for bus in &mut self.buses {
-                    bus.relocate(self.state.position);
+                carry(&mut self.route.carry, end, Some(pos));
+                for (i, bus) in self.buses.iter_mut().enumerate() {
+                    if self.alignment.buses.get(i).is_none_or(|b| b.lag() == 0) {
+                        bus.relocate(pos);
+                    }
                 }
             }
             Jump::End(end) => {
                 carry(&mut self.route.carry, end, None);
-                for bus in &mut self.buses {
-                    bus.ring_out();
+                for (i, bus) in self.buses.iter_mut().enumerate() {
+                    if self.alignment.buses.get(i).is_none_or(|b| b.lag() == 0) {
+                        bus.ring_out();
+                    }
                 }
             }
         }
     }
     fn process(&mut self, out: &mut [Stereo]) {
-        self.boundary(out.len());
-        self.render(out);
+        while !self.render_block(out) {}
+    }
+    fn render_block(&mut self, out: &mut [Stereo]) -> bool {
+        self.claim();
+        self.project(self.next_span(out.len()));
+        self.render(out)
     }
     /// Hand out each metered bus's peak since the last call and start it
     /// over. Bounded by the bus count. No allocation, lock or system call.
@@ -756,27 +900,44 @@ impl Engine {
             }
         }
     }
-    fn render(&mut self, out: &mut [Stereo]) {
-        out.fill([0.; 2]);
-        let len = out.len();
-        for (i, dst) in out.iter_mut().enumerate() {
-            if !self.state.playing {
+    /// Return false after a pre-roll block. Service media and queued commands
+    /// again before proceeding, without advancing the audible clock.
+    fn render(&mut self, out: &mut [Stereo]) -> bool {
+        let mut written = 0;
+        while self.state.playing && written < out.len() {
+            let warm = self.alignment.warm;
+            let input = self.input();
+            let (turn, _) = input.turn(&self.route.visits, self.route.wrap);
+            let mut len = (out.len() - written).min(MIX_FRAMES);
+            if warm != 0 {
+                len = len.min(warm);
+            } else if self.alignment.ahead.is_some() {
+                let (end, _) = self.state.turn(&self.route.visits, self.route.wrap);
+                len = (end - self.state.position).min(len as u64) as usize;
+            }
+            let len = (turn - input.position).min(len as u64) as usize;
+            if let Err((valid, fault)) = self.mix(&mut out[written..written + len]) {
+                self.advance(valid);
+                if warm == 0 {
+                    written += valid;
+                }
+                self.state.failed = true;
+                self.state.playing = false;
+                self.state.fault = Some(fault);
+                self.state.fault_at = self.state.clock + written as u64;
+                self.state.gaps += (out.len() - written) as u64;
                 break;
             }
-            match self.sample(len - i) {
-                Ok(x) if finite(x) => *dst = x,
-                other => {
-                    self.state.failed = true;
-                    self.state.playing = false;
-                    self.state.fault = Some(other.err().unwrap_or(Fault::NonFinite));
-                    self.state.fault_at = self.state.clock + i as u64;
-                    self.state.gaps += (len - i) as u64;
-                    break;
-                }
+            self.advance(len);
+            if warm == 0 {
+                written += len;
+            } else if written == 0 {
+                return false;
             }
-            self.advance();
         }
+        out[written..].fill([0.; 2]);
         self.state.clock += out.len() as u64;
+        true
     }
 }
 
@@ -809,6 +970,7 @@ pub struct Session {
     timeline: Timeline,
     events: BTreeMap<u64, Arc<Event>>,
     buses: BTreeMap<u64, usize>,
+    routing: Routing,
     metered: BTreeMap<u64, usize>,
     controls: BTreeMap<u64, BTreeMap<String, usize>>,
     media: Bank,
@@ -849,6 +1011,7 @@ impl Session {
             declick: u64::from(rate) / 200,
             stop: stop.clone(),
             buses: Vec::with_capacity(MAX_BUSES),
+            alignment: Alignment::default(),
             timeline: Timeline::default(),
             route: Route::default(),
             pending,
@@ -872,6 +1035,7 @@ impl Session {
             timeline: Timeline::default(),
             events: BTreeMap::new(),
             buses: BTreeMap::new(),
+            routing: Routing::default(),
             metered: BTreeMap::new(),
             controls: BTreeMap::new(),
             media: Bank::new(rate, output != Output::Manual),
@@ -1086,6 +1250,9 @@ impl Session {
                     changes.push(Change::Insert(index(&id)?, Some(patch), prior));
                 }
                 Edit::Insert { id, mut effect } => {
+                    if self.manual.is_some() {
+                        effect.prepare_manual();
+                    }
                     controls.insert(id, effect.controls().map(|c| c.names()).unwrap_or_default());
                     changes.push(Change::Insert(index(&id)?, Some(effect), None))
                 }
@@ -1099,7 +1266,10 @@ impl Session {
                     value,
                     ramp,
                 } => {
-                    ensure!(value.is_finite(), "non-finite control");
+                    ensure!(
+                        (value as f32).is_finite(),
+                        "non-finite or out-of-range control"
+                    );
                     let slot = controls
                         .get(&id)
                         .or_else(|| knobs.get(&id))
@@ -1149,6 +1319,7 @@ impl Session {
             "event or polyphony budget exceeded"
         );
         ensure!(changes.len() <= 4096, "too many bus changes");
+        let (routing, alignment) = self.routing.prepare(&changes, fresh)?;
         let streams = self.media.stage(&delta)?;
         let preparation = streams.as_ref().map(|_| Preparation {
             _previous: self.media.leases(),
@@ -1159,6 +1330,7 @@ impl Session {
             revision,
             timeline: tree.clone(),
             changes,
+            alignment,
             preparation,
             layout: fresh.then(|| Vec::with_capacity(MAX_BUSES)),
         };
@@ -1190,6 +1362,9 @@ impl Session {
             self.queue(command)?;
         }
         self.timeline = tree;
+        if let Some(routing) = routing {
+            self.routing = routing;
+        }
         self.revision = revision;
         if fresh {
             self.buses = added;
@@ -1438,21 +1613,25 @@ impl Session {
         ensure!(frames <= 16 * 1024 * 1024, "pull too large");
         let mut out = vec![[0.; 2]; frames];
         for part in out.chunks_mut(self.block) {
-            e.boundary(0);
-            if let Err(error) = self.media.sync(e) {
-                e.state.failed = true;
-                e.state.playing = false;
-                e.state.fault = Some(Fault::MissingPage);
-                e.state.fault_at = e.state.clock;
-                self.feedback.publish(e);
-                return Err(error).with_context(|| {
-                    format!(
-                        "MissingPage at project frame {} (output frame {})",
-                        e.state.position, e.state.fault_at
-                    )
-                });
+            loop {
+                e.boundary(0);
+                if let Err(error) = self.media.sync(e) {
+                    e.state.failed = true;
+                    e.state.playing = false;
+                    e.state.fault = Some(Fault::MissingPage);
+                    e.state.fault_at = e.state.clock;
+                    self.feedback.publish(e);
+                    return Err(error).with_context(|| {
+                        format!(
+                            "MissingPage at project frame {} (output frame {})",
+                            e.state.position, e.state.fault_at
+                        )
+                    });
+                }
+                if e.render_block(part) {
+                    break;
+                }
             }
-            e.process(part);
             self.feedback.publish(e);
             e.take_peaks(|bus, peak| self.feedback.peaks.add(bus, peak));
             if e.state.failed {
@@ -1460,11 +1639,21 @@ impl Session {
                     .state
                     .fault
                     .context("manual render failed without a reported cause")?;
-                anyhow::bail!(
+                let error = anyhow::anyhow!(
                     "{fault:?} at project frame {} (output frame {})",
                     e.state.position,
                     e.state.fault_at
                 );
+                if fault == Fault::Plugin {
+                    if let Some(detail) = e
+                        .buses
+                        .iter()
+                        .find_map(|bus| bus.effect.as_ref()?.fault_detail())
+                    {
+                        return Err(anyhow::anyhow!("{detail}").context(error));
+                    }
+                }
+                return Err(error);
             }
         }
         Ok(out)

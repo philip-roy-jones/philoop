@@ -650,10 +650,40 @@ impl Score {
             || self.output != next.output
             || self.clip_inputs != next.clip_inputs
             || self.layout.rules["takes"] != next.layout.rules["takes"]
-            || !self.raw["playlist"].is_object()
-            || !next.raw["playlist"].is_object()
         {
             return None;
+        }
+        let playlist = self.raw["playlist"].is_object() && next.raw["playlist"].is_object();
+        let mut keys = Keys::new();
+        for kind in ["instruments", "effects"] {
+            let old = &self.raw[kind];
+            let new = &next.raw[kind];
+            if old == new {
+                continue;
+            }
+            for id in old
+                .as_object()
+                .into_iter()
+                .flatten()
+                .map(|(k, _)| k)
+                .chain(new.as_object().into_iter().flatten().map(|(k, _)| k))
+            {
+                let (a, b) = (&old[id], &new[id]);
+                if a == b {
+                    continue;
+                }
+                if a["op"] == "pact"
+                    && b["op"] == "pact"
+                    && a.as_object()?.keys().chain(b.as_object()?.keys()).all(|k| {
+                        matches!(k.as_str(), "state" | "params" | "view" | "preset")
+                            || a.get(k) == b.get(k)
+                    })
+                {
+                    keys.insert((kind.to_owned(), id.clone()));
+                } else if kind == "instruments" || !playlist {
+                    return None;
+                }
+            }
         }
         for key in self
             .raw
@@ -662,15 +692,18 @@ impl Score {
             .chain(next.raw.as_object()?.keys())
         {
             let shown = match key.as_str() {
-                "playlist" | "notes" | "clips" | "effects" | "tracks" => true,
-                "meter" => !hears_meter(&self.raw) && !hears_meter(&next.raw),
+                "effects" | "instruments" => true,
+                "playlist" | "notes" | "clips" | "tracks" => playlist,
+                "meter" => playlist && !hears_meter(&self.raw) && !hears_meter(&next.raw),
                 _ => false,
             };
             if !shown && self.raw.get(key) != next.raw.get(key) {
                 return None;
             }
         }
-        let mut keys = Keys::new();
+        if !playlist {
+            return (!keys.is_empty()).then_some(keys);
+        }
         if self.track_ids() != next.track_ids()
             || crate::mixer::routed(&self.raw) != crate::mixer::routed(&next.raw)
         {
@@ -746,9 +779,10 @@ impl Score {
             let rack_changed = fx_toggle
                 || old["effects"] != new["effects"]
                 || self.active_effects(track) != active
-                || active
-                    .iter()
-                    .any(|&id| self.raw["effects"][id] != next.raw["effects"][id]);
+                || active.iter().any(|&id| {
+                    self.raw["effects"][id] != next.raw["effects"][id]
+                        && !keys.contains(&("effects".into(), id.into()))
+                });
             if rack_changed {
                 if fx_toggle {
                     let all_patch = |score: &Self| {

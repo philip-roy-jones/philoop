@@ -35,7 +35,7 @@ mod time;
 
 use anyhow::{bail, ensure, Context, Result};
 use audio::Audio;
-pub use audio::{Levels, Processor, Registry};
+pub use audio::{Levels, PluginFeedback, Processor, Registry};
 use philoop_engine::session::Fault;
 pub use philoop_engine::session::{Delay, Effect, Output, Stop, Superseded, Timing, Voice};
 use score::{Keys, Score};
@@ -167,7 +167,7 @@ impl Session {
             return Ok(());
         };
         audio
-            .update(&self.score, keys, solo_changed, version)
+            .update(&self.score, keys, solo_changed, version, None)
             .or_else(|_| audio.rebuild(&self.score, version))
     }
     fn audio(&mut self) -> Result<&mut Audio> {
@@ -241,6 +241,18 @@ impl Session {
         state["score"] = self.score.authored();
         state
     }
+    /// A fresh handle follows graph replacements. Stopped playback has no
+    /// live instance for an editor to poll or audition.
+    pub fn plugin_feedback(&self) -> PluginFeedback {
+        if let Some(audio) = &self.audio {
+            let state = audio.engine.status();
+            if state.playing && state.epoch == self.stop.epoch() {
+                return audio.plugin_feedback();
+            }
+        }
+        PluginFeedback::default()
+    }
+
     /// The loudest sample on each side that each track played after its
     /// fader since the last call, as linear gain: the meters on the track
     /// headers and Mixer strips. Master is `backing`. Every track of the
@@ -682,10 +694,7 @@ impl Session {
                 "Audio output disconnected. Check your audio device and press Play to reconnect."
             );
         } else {
-            event["error"] = json!(format!(
-                "audio execution failed at {}: {:?}",
-                status.fault_at, status.fault
-            ));
+            event["error"] = json!(audio::playback_error(&status));
         }
         Some(event)
     }
@@ -769,6 +778,7 @@ impl Session {
                                             keys,
                                             self.score.silenced != score.silenced,
                                             next,
+                                            Some(&self.score),
                                         )
                                         .or_else(|_| audio.rebuild(&score, next)),
                                     None => audio.rebuild(&score, next),

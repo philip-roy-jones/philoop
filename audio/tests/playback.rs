@@ -118,6 +118,78 @@ fn interrupted_ramp_starts_from_last_sample_and_rejection_is_atomic() -> Result<
 }
 
 #[test]
+fn insert_blocks_follow_sends_mix_ramps_and_transport_boundaries() -> Result<()> {
+    struct Swap;
+    impl Effect for Swap {
+        fn tick(&mut self, _: u64, _: [f32; 2]) -> [f32; 2] {
+            unreachable!("the mixer should dispatch whole blocks")
+        }
+        fn process_block(
+            &mut self,
+            position: u64,
+            frames: &mut [[f32; 2]],
+        ) -> Result<(), (usize, Fault)> {
+            assert!(matches!(
+                (position, frames.len()),
+                (10, 5) | (15, 3) | (10, 4) | (14, 4)
+            ));
+            for frame in frames {
+                frame.swap(0, 1);
+            }
+            Ok(())
+        }
+        fn reset(&mut self) {}
+    }
+
+    let mut s = manual()?;
+    s.submit(
+        0,
+        1,
+        vec![
+            bus(1),
+            bus(2),
+            voice(1, 2, 0, 32),
+            Edit::Sends {
+                id: 2,
+                sends: Some(vec![(1, 0.5)]),
+            },
+            Edit::Insert {
+                id: 1,
+                effect: Box::new(Swap),
+            },
+        ],
+    )?;
+    s.play(0, vec![[10, 18]], true)?;
+    let mut samples = s.pull(5)?;
+    s.submit(
+        1,
+        2,
+        vec![Edit::Mix {
+            id: 1,
+            mix: 0.5,
+            ramp: 4,
+        }],
+    )?;
+    samples.extend(s.pull(7)?);
+    s.set_repeat(0, false)?;
+    samples.extend(s.pull(6)?);
+    for (i, frame) in samples[..16].iter().enumerate() {
+        let wet = match i {
+            0..=4 => 1.,
+            5 => 0.875,
+            6 => 0.75,
+            7 => 0.625,
+            _ => 0.5,
+        };
+        let dry = 1. - wet;
+        let [l, r] = Clock.sample(10 + i as u64 % 8).map(|v| v * 0.5);
+        assert_eq!(*frame, [l * dry + r * wet, r * dry + l * wet], "frame {i}");
+    }
+    assert_eq!(samples[16..], [[0.; 2]; 2]);
+    Ok(())
+}
+
+#[test]
 fn visits_cut_at_exact_frames_and_stop_fences_every_queued_start() -> Result<()> {
     let stop = Stop::default();
     let old = stop.epoch();
