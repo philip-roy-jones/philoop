@@ -169,6 +169,29 @@ pub(crate) fn effect(kind: &str, stereo: bool) -> Result<Value> {
 }
 
 impl ArrangementEdit {
+    /// Check that a derived operation (such as copying the notes of a clip)
+    /// still describes the result the editor intended. Notes and raw edits
+    /// carry complete old values, so only their individual changes apply.
+    pub(super) fn check_rebased(current: &Value, command: &Value, merged: &[Value]) -> Result<()> {
+        let op = field(command, "op")?;
+        if !(PLANNED.contains(&op) || (op == "add_track" && command["kind"] == "bus"))
+            || matches!(op, "notes" | "arrange")
+            || (op == "automation" && command["parameter"] == "sampler/normalize")
+        {
+            return Ok(());
+        }
+        let score = &current["score"];
+        let rate = current["rate"].as_u64().context("Missing sample rate")?;
+        let clock = music::Clock::new(rate.try_into()?, u64::MAX, score)?;
+        let checked = Self::plan(score, &clock, command)
+            .with_context(|| format!("Edit conflict. Review the source of {op}."))?;
+        ensure!(
+            music::project_edits(score, &checked.edits)? == music::project_edits(score, merged)?,
+            "Edit conflict. The inputs to {op} changed. Review the current song before trying again."
+        );
+        Ok(())
+    }
+
     fn edit(edits: Vec<Value>, playable: bool) -> Self {
         Self {
             edits,
@@ -1531,25 +1554,19 @@ impl Desk {
         Ok(width != 1)
     }
 
-    pub(super) fn arrangement(&self, view: &Value, cmd: &Value, actor: &str) -> Result<Value> {
-        let path = self.path()?;
-        let token = field(view, "token")?;
+    pub(super) fn arrangement(&self, submission: &Submission<'_>) -> Result<Value> {
+        let path = submission.path;
+        let view = submission.base;
+        let cmd = submission.command;
         let score = &view["score"];
         let op = field(cmd, "op")?;
         let run = |mut request: Value| {
-            request["actor"] = json!(actor);
-            request["expected"] = json!(token);
             if request["op"] == "edit" {
                 request["prepare"] = json!(true);
             }
-            music::project(path, request)
+            submission.run(request)
         };
-        let unchanged = || {
-            let mut same = view.clone();
-            same["changed"] = json!(false);
-            same["edit_token"] = Value::Null;
-            Ok(same)
-        };
+        let unchanged = || submission.unchanged();
         let rate = view["rate"].as_u64().context("rate")?;
         ensure!(score.get("playlist").is_some(), "Expected a Playlist");
         let list = || Playlist::read(score);
@@ -1867,6 +1884,30 @@ pub(crate) fn audio_clip(
     let id = key(title, "clip", |k| score["clips"].get(k).is_some());
     edits.extend(list.audio_clip_edits(&next, &id, &track, &take, json!(span))?);
     Ok((id, track, edits))
+}
+
+#[test]
+fn a_rebased_clone_must_include_its_sources_current_notes() -> Result<()> {
+    let score = json!({
+        "tempo":[[0,120]],
+        "tracks":{"piano":{"kind":"instrument","name":"Piano","position":0}},
+        "playlist":{
+            "samplers":{"piano":{}},
+            "patterns":{"keys":{"name":"Keys","events":{
+                "first":{"tick":0,"duration":240,"velocity":75,"pitch":60}
+            }}},
+            "placements":{"verse":{"pattern":"keys","tick":0,"track":"piano"}}
+        }
+    });
+    let command = json!({"op":"clone_track","track":"piano","id":"another"});
+    let clock = music::Clock::new(48000, u64::MAX, &score)?;
+    let plan = ArrangementEdit::plan(&score, &clock, &command)?;
+    let mut current = json!({"rate":48000,"score":score});
+    current["score"]["playlist"]["markers"] = json!({"Intro":0});
+    ArrangementEdit::check_rebased(&current, &command, &plan.edits)?;
+    current["score"]["playlist"]["patterns"]["keys"]["events"]["first"]["pitch"] = json!(64);
+    assert!(ArrangementEdit::check_rebased(&current, &command, &plan.edits).is_err());
+    Ok(())
 }
 
 #[test]

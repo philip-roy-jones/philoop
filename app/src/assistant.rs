@@ -69,11 +69,14 @@ fn permission_icon(mode: PermissionMode) -> &'static str {
 
 pub(crate) struct Session {
     pub(crate) id: u64,
+    chat_id: uuid::Uuid,
+    activity_next: Option<String>,
     name: String,
     pub(crate) provider: Option<Provider>,
     pending_provider: Option<picker::Choice>,
     permission_mode: PermissionMode,
     request: String,
+    keep_timing: Option<bool>,
     composing: bool,
     notes: Vec<AudioNote>,
     turns: Vec<Turn>,
@@ -87,11 +90,14 @@ impl Session {
     fn new(id: u64, name: String, provider: Option<Provider>) -> Self {
         let mut session = Self {
             id,
+            chat_id: uuid::Uuid::new_v4(),
+            activity_next: None,
             name,
             provider: None,
             pending_provider: None,
             permission_mode: PermissionMode::default(),
             request: String::new(),
+            keep_timing: None,
             composing: false,
             notes: vec![],
             turns: vec![],
@@ -170,6 +176,11 @@ impl Session {
             .filter(|n| !n.recording() && !n.note.samples.is_empty())
             .map(|n| n.file.as_path())
             .collect()
+    }
+
+    fn timing_locked(&self, scope: &Scope) -> bool {
+        self.keep_timing
+            .unwrap_or_else(|| philoop::harness::keep_timing(&self.request, *scope == Scope::Song))
     }
 
     fn compose(&self, scope: &Scope) -> Value {
@@ -375,6 +386,7 @@ impl Agent {
         if let Some(session) = self.shown() {
             cmd["session"] = json!(session.id);
             cmd["permission_mode"] = json!(session.permission_mode);
+            cmd["keep_timing"] = json!(session.timing_locked(scope));
         }
         cmd["provider"] = json!(item.id);
         cmd["entry"] = json!(item.entry);
@@ -572,7 +584,7 @@ impl Studio {
             self.dialog = Dialog::Error("Write a request or record an audio note first.".into());
             return;
         }
-        if let Some(cmd) = self.agent.review_request(scope) {
+        if let Some(mut cmd) = self.agent.review_request(scope) {
             if shown.busy() {
                 return;
             }
@@ -580,14 +592,24 @@ impl Studio {
                 self.dialog = Dialog::Error("Let the WAV export finish first.".into());
                 return;
             }
+            cmd["chat_id"] = json!(shown.chat_id.to_string());
+            if let Some(since) = &shown.activity_next {
+                cmd["activity_since"] = json!(since);
+            }
             let (detail, span) = scope.detail(s);
             if let Some(shown) = self.agent.shown_mut() {
                 shown.sending = true;
-                shown.context = Some(if *scope == Scope::Song {
-                    format!("Whole song   ·   {span}")
+                let subject = if *scope == Scope::Song {
+                    "Whole song"
                 } else {
-                    format!("{detail}   ·   {span}")
-                });
+                    &detail
+                };
+                let timing = if cmd["keep_timing"] == true {
+                    "Timing locked"
+                } else {
+                    "Timing unlocked"
+                };
+                shown.context = Some(format!("{subject}   ·   {span}   ·   {timing}"));
             }
             self.send(cmd);
         } else {
@@ -658,7 +680,7 @@ impl Studio {
             13.,
             QUIET,
         );
-        let card = rect(x, top + 25., w, 89.);
+        let card = rect(x, top + 25., w, 116.);
         p.block(card, 8, BG);
         p.outline(card, 8, LINE);
         let title = scope.title(s);
@@ -697,6 +719,54 @@ impl Studio {
             FontId::monospace(13.),
             WHITE,
         );
+        let timing = rect(x + 12., card.top() + 84., w - 24., 26.);
+        p_card.rule(timing.left_top(), timing.right_top(), LINE);
+        if let Some(shown) = self.agent.shown_mut() {
+            let reset = rect(timing.right() - 48., timing.top(), 48., timing.height());
+            ui.scope_builder(
+                UiBuilder::new()
+                    .max_rect(Rect::from_min_max(timing.min, reset.left_bottom()))
+                    .layout(Layout::left_to_right(Align::Center)),
+                |ui| {
+                    let mut locked = shown.timing_locked(&scope);
+                    let check = ui
+                        .add_enabled(
+                            !shown.sending,
+                            Checkbox::new(&mut locked, RichText::new("Keep timing").size(13.)),
+                        )
+                        .on_hover_text(
+                            "Lock tempo, meter, swing and timing automation for this request.",
+                        );
+                    if check.changed() {
+                        shown.keep_timing = Some(locked);
+                    }
+                },
+            );
+            let hint = "Use the request and current selection to choose whether to keep timing.";
+            let manual = shown.keep_timing.is_some();
+            if manual && !shown.sending {
+                let response = target(ui, reset, ("reset timing", session)).on_hover_text(hint);
+                response
+                    .widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Reset timing"));
+                if response.clicked() {
+                    shown.keep_timing = None;
+                }
+            } else {
+                ui.interact(reset, ui.id().with("timing hint"), Sense::hover())
+                    .on_hover_text(hint);
+            }
+            p_card.label(
+                reset.right_center(),
+                Align2::RIGHT_CENTER,
+                if manual { "Reset" } else { "Auto" },
+                12.,
+                if manual && !shown.sending {
+                    ACCENT
+                } else {
+                    QUIET
+                },
+            );
+        }
         let input_h = (r.height() * 0.185).clamp(93., 171.);
         let strip = self.agent.notes().len().min(3) as f32 * 46.;
         let show_controls =
@@ -1398,6 +1468,9 @@ impl Studio {
             session.started();
         }
         if ev.finished {
+            if let Some(next) = ev.activity_next.take() {
+                session.activity_next = Some(next);
+            }
             session.finished(Finished {
                 reply: ev.reply.take(),
                 log: ev.log.take(),

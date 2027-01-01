@@ -18,6 +18,10 @@ struct History<T> {
 #[derive(Serialize, Deserialize)]
 struct Record<T> {
     name: String,
+    #[serde(default)]
+    chat_id: Option<String>,
+    #[serde(default)]
+    activity_next: Option<String>,
     request: String,
     unread: bool,
     #[serde(default)]
@@ -142,9 +146,18 @@ impl Agent {
         let mut visible = false;
         if let Some(history) = store.load()? {
             let mut sessions = Vec::with_capacity(history.sessions.len());
+            let mut identities = std::collections::HashSet::new();
             for record in history.sessions {
                 let id = self.made + sessions.len() as u64 + 1;
                 let mut s = Session::new(id, record.name, None);
+                if let Some(chat) = record
+                    .chat_id
+                    .and_then(|id| uuid::Uuid::parse_str(&id).ok())
+                    .filter(|id| id.get_version_num() == 4 && identities.insert(*id))
+                {
+                    s.chat_id = chat;
+                    s.activity_next = record.activity_next;
+                }
                 s.request = record.request;
                 s.unread = record.unread;
                 s.permission_mode = record.permission_mode.unwrap_or_else(|| {
@@ -188,6 +201,8 @@ impl Agent {
             .iter()
             .map(|s| Record {
                 name: s.name.clone(),
+                chat_id: Some(s.chat_id.to_string()),
+                activity_next: s.activity_next.clone(),
                 request: s.request.clone(),
                 unread: s.unread,
                 standard_access: s.permission_mode != PermissionMode::FullAccess,
@@ -413,6 +428,55 @@ mod tests {
             migrated.shown().unwrap().permission_mode,
             PermissionMode::FullAccess
         );
+    }
+
+    #[test]
+    fn reopened_chats_keep_their_own_actor_and_cursor_but_get_fresh_reply_ids() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let store = || first(home.path());
+        let mut agent = Agent::new();
+        agent.restore(store())?;
+        let old = agent.new_session();
+        let first = agent.shown().unwrap().chat_id;
+        agent.shown_mut().unwrap().activity_next = Some("song.3".into());
+        agent.new_session();
+        let second = agent.shown().unwrap().chat_id;
+        assert_ne!(first, second);
+        agent.shown_mut().unwrap().activity_next = Some("song.6".into());
+        agent.save(true)?;
+        agent.switch();
+        agent.restore(store())?;
+        assert!(agent.session_mut(old).is_none());
+        assert_eq!(agent.sessions[0].chat_id, first);
+        assert_eq!(agent.sessions[0].activity_next.as_deref(), Some("song.3"));
+        assert_eq!(agent.sessions[1].chat_id, second);
+        assert_eq!(agent.sessions[1].activity_next.as_deref(), Some("song.6"));
+
+        let mut history: Value = serde_json::from_slice(&store().read()?.unwrap())?;
+        history["sessions"][1]["chat_id"] = json!(first.to_string());
+        fs::write(store().path, serde_json::to_vec(&history)?)?;
+        agent.switch();
+        agent.restore(store())?;
+        assert_eq!(agent.sessions[0].chat_id, first);
+        assert_ne!(agent.sessions[1].chat_id, first);
+        assert!(agent.sessions[1].activity_next.is_none());
+
+        for session in history["sessions"].as_array_mut().unwrap() {
+            let fields = session.as_object_mut().unwrap();
+            fields.remove("chat_id");
+            fields.remove("activity_next");
+        }
+        fs::write(store().path, serde_json::to_vec(&history)?)?;
+        agent.switch();
+        agent.restore(store())?;
+        let migrated = agent.shown().unwrap().chat_id;
+        assert_ne!(migrated, first);
+        assert!(agent.shown().unwrap().activity_next.is_none());
+        agent.save(true)?;
+        agent.switch();
+        agent.restore(store())?;
+        assert_eq!(agent.shown().unwrap().chat_id, migrated);
+        Ok(())
     }
 
     #[test]

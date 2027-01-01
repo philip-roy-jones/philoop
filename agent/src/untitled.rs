@@ -2,6 +2,7 @@ use super::*;
 use chrono::{DateTime, Local, NaiveDateTime};
 use std::{
     io::{self, Seek},
+    sync::{Arc, Mutex},
     thread,
     time::{Duration, SystemTime},
 };
@@ -14,6 +15,7 @@ pub const NAME: &str = "Untitled";
 pub const BACKUPS: usize = 100;
 
 const LOCK: &str = "session.lock";
+const PENDING: &str = ".philoop-pending-edits.json";
 
 /// Where desktop working folders wait while a song is open.
 pub fn root(home: &Path) -> PathBuf {
@@ -30,6 +32,24 @@ pub fn fallback_root() -> PathBuf {
 pub struct Working {
     dir: PathBuf,
     lock: Option<fs::File>,
+    pending: Arc<Mutex<Option<PathBuf>>>,
+}
+
+/// A queue snapshot can only be published in its original working folder.
+/// Closing the song retires that destination before removing the folder.
+pub struct PendingBackup {
+    folder: Arc<Mutex<Option<PathBuf>>>,
+    edits: Vec<Value>,
+}
+
+impl PendingBackup {
+    pub fn write(self) -> io::Result<()> {
+        let folder = self.folder.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(dir) = folder.as_ref() {
+            write_pending(dir, &self.edits)?;
+        }
+        Ok(())
+    }
 }
 
 impl Working {
@@ -41,6 +61,7 @@ impl Working {
         let lock = fs::File::create_new(dir.join(LOCK))?;
         lock.try_lock()?;
         Ok(Self {
+            pending: Arc::new(Mutex::new(Some(dir.clone()))),
             dir,
             lock: Some(lock),
         })
@@ -48,6 +69,14 @@ impl Working {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// The authoring thread publishes this snapshot before the edit.
+    pub fn pending_backup(&self, edits: Vec<Value>) -> PendingBackup {
+        PendingBackup {
+            folder: self.pending.clone(),
+            edits,
+        }
     }
 
     /// Note the song's title, the digest last saved to disk and where it was
@@ -72,8 +101,46 @@ impl Working {
     }
 }
 
+fn write_pending(dir: &Path, edits: &[Value]) -> io::Result<()> {
+    let path = dir.join(PENDING);
+    if edits.is_empty() {
+        return match fs::remove_file(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        };
+    }
+    let mut draft = tempfile::NamedTempFile::new_in(dir)?;
+    draft.write_all(&serde_json::to_vec(edits)?)?;
+    draft.as_file().sync_data()?;
+    draft.persist(path)?;
+    Ok(())
+}
+
+fn read_pending(song: &Path) -> Result<Vec<Value>> {
+    let path = song.parent().context("Missing song folder")?.join(PENDING);
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => return Err(e.into()),
+    };
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+/// Recovery details are data for review. Never run commands from a backup.
+pub fn interrupted_edits(backup: &Path) -> Result<Vec<Value>> {
+    if is_backup(backup) {
+        read_pending(backup)
+    } else {
+        Ok(vec![])
+    }
+}
+
 impl Drop for Working {
     fn drop(&mut self) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         self.lock.take();
         let _ = retry(|| fs::remove_dir_all(&self.dir));
     }
@@ -192,7 +259,16 @@ fn leftover(
         _ => bail!("More than one song"),
     };
     let digest = snapshot(song, None)?["digest"].clone();
-    if digest.is_string() && note["saved"] == digest {
+    let mut missing = vec![];
+    for draft in read_pending(song)? {
+        if let Some(id) = draft["operation_id"].as_str() {
+            if music::operation_receipt(song, id)?.is_some() {
+                continue;
+            }
+        }
+        missing.push(draft);
+    }
+    if missing.is_empty() && digest.is_string() && note["saved"] == digest {
         return Ok(None);
     }
     let saved = note["path"].as_str().map(Path::new);
@@ -207,6 +283,9 @@ fn leftover(
         .unwrap_or(&stem)
         .to_owned();
     let backup = keep(song, &backups, &title, changed(dir))?;
+    if !missing.is_empty() {
+        write_pending(backup.parent().context("Missing backup folder")?, &missing)?;
+    }
     if saved.is_none() {
         kept_untitled(song, &backup);
     }
@@ -466,6 +545,51 @@ mod tests {
         for bad in ["", ".", "..", "a/b", "../Groove", "/Groove"] {
             assert!(!plain(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_queued_backup_cannot_write_after_its_song_closes() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let work = Working::create(home.path())?;
+        let dir = work.dir().to_owned();
+        let queued = work.pending_backup(vec![json!({"edit":{"op":"tempo","bpm":95}})]);
+        drop(work);
+        fs::create_dir(&dir)?;
+        queued.write()?;
+        assert!(!dir.join(PENDING).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_keeps_only_unacknowledged_edits_even_after_a_save() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let base = root(home.path());
+        let mut desk = Desk::default();
+        let mut work = Working::create(&base)?;
+        let path = workspace(work.dir());
+        let opened = desk.request(&json!({"op":"new","path":path,"playlist":true}), false)?;
+        let id = Uuid::now_v7().to_string();
+        let tempo =
+            json!({"op":"tempo","token":opened["token"],"bpm":95,"direct":true,"operation_id":id});
+        let later =
+            json!({"operation_id":Uuid::now_v7().to_string(),"edit":{"op":"tempo","bpm":100}});
+        work.pending_backup(vec![json!({"operation_id":id,"edit":tempo}), later.clone()])
+            .write()?;
+        let saved = desk.request(&tempo, true)?;
+        let receipt = music::operation_receipt(&path, &id)?.context("missing durable receipt")?;
+        assert_eq!(receipt["token"], saved["token"]);
+        let duplicate =
+            json!({"op":"tempo","token":saved["token"],"bpm":120,"direct":true,"operation_id":id});
+        assert!(desk.request(&duplicate, true).is_err());
+        assert_eq!(snapshot(&path, None)?["token"], saved["token"]);
+        work.describe(NAME, saved["digest"].as_str(), None)?;
+        drop(desk);
+        crash(work);
+        assert_eq!(recover(&base, Some(home.path())), [NAME]);
+        let backup = last_backup(&home.path().join("Backup"), NAME).context("missing backup")?;
+        assert_eq!(interrupted_edits(&backup)?, [later]);
+        assert_eq!(snapshot(&backup, None)?["score"]["tempo"], json!([[0, 95]]));
+        Ok(())
     }
 
     #[test]

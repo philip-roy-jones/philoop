@@ -29,7 +29,13 @@ pub(crate) fn describe_request(cmd: &Value) -> Result<Value> {
         op,
         "pact_pack" | "plugin_inspect" | "save_plugin" | "list_presets" | "save_preset"
     ) {
-        entry["token"] = json!("Use the current token from inspect.");
+        entry["token"] = if op != "reverse_edit"
+            && (crate::PLANNED.contains(&op) || crate::FILED.contains(&op))
+        {
+            json!("Use the token you reviewed. Independent Playlist changes merge automatically. Pass watch with a list of score paths that must stay unchanged, or strict:true to require that exact revision.")
+        } else {
+            json!("Use the current token from inspect.")
+        };
     }
     if let Some(fields) = crate::arrangement::fields(op) {
         entry["fields"] = json!(fields);
@@ -83,12 +89,14 @@ fn commands() -> Value {
         json!({"track":"master"}));
     add("refresh", "Read the desktop song projection with musician history. song.pages.playlist_order lists source IDs in order, including automation. song.pages.clips lists Playlist placements. song.pages.unplaced lists patterns with no placements using editor IDs midi/<pattern>. These have no timeline bounds or miniatures. Each entry shows the MIDI clip's primary instrument as track, its pattern ID, the instruments with notes in instruments and their total note count in notes. An unassigned clip has an empty track string. The optional parts list includes additional instruments with notes. Find available instruments in song.pages.tracks by kind. song.pages.midi_sources lists one routing node per MIDI pattern. Use its id (midi/<pattern>) and outputs for the clip cables. Linked placements share a node. Each track in song.pages.tracks lists its outputs as cables with bus (destination ID, backing for Master), name, gain and pre. For Mixer order, start with song.pages.master and follow song.pages.tracks in order, keeping only entries with kind bus. Use the bus ID to distinguish inserts that share a name. strip.inputs and song.pages.master.inputs list connected source IDs. song.pages.score.playlist.graph_positions holds saved node positions by track ID, using backing for Master. Use inspect for the score and history.",
         json!({}));
-    add("changes", "Pass an earlier token from this workspace as since. Read up to 100 changes, then advance since to next until next equals the returned token.",
-        json!({"token":"T","since":"S"}));
-    add("edit", "Apply edits together to the score. Each path is a nonempty list of object keys. Set value to replace or add, omit it to delete. Preview the same edits first. Preserve source IDs.",
+    add("changes", "Pass an earlier token as since for up to 100 complete changes with actor, edits and available operation IDs. Advance since to next until next equals token. Optional token requires an exact current revision.",
+        json!({"since":"S"}));
+    add("activity", "Catch up on this song since a previous token. Like live updates, it skips this chat's edits. Use include_self:true to include them. Unidentified writers remain visible. Returns up to 20 changes with token, actor, action, submitted_at when available, a summary of up to six fields and an omitted count. Use changes for the full edits by all writers. Optional token sets an inclusive upper bound. While more is true request the next page with since set to next and token set to through.",
+        json!({"since":"S"}));
+    add("edit", "Apply edits together to the score. Each path is a nonempty list of object keys. Set value to replace or add, omit it to delete. Preview the same edits first. Preserve source IDs. Independent Playlist changes merge automatically unless strict:true.",
         json!({"token":"T","edits":[{"path":["tracks","backing","gain"],"value":0.5}]}));
-    add("section", "Name a span in frames. Use remove:true instead of span to remove it while keeping referenced notes and clips in place.",
-        json!({"token":"T","name":"Intro","span":[0,2400]}));
+    add("section", "Name a section. Use ticks:[start,stop] at 960 ticks per quarter note or span:[{\"beat\":4},{\"beat\":8}] to follow tempo. A span can also copy an existing section by name or give integer frames. In the Playlist, frame ranges exactly on bar boundaries follow tempo unless fixed:true. Other frame ranges stay fixed. Use replace:true to update an existing name. Use remove:true without bounds to remove it while keeping referenced notes and clips in place.",
+        json!({"token":"T","name":"Intro","ticks":[0,3840]}));
     add("edit_history", "history contains the agent's [undo,redo] stacks, newest last. For a Playlist inspect can_undo, can_redo, undo_target and redo_target before acting.",
         json!({"token":"T"}));
     add("preview_revert", "Use the chosen edit_token or the inspected undo_target or redo_target as target. Review the proposed score. Its digest is D for checked. Keep the current workspace token T.",
@@ -181,7 +189,7 @@ pub fn describe() -> Value {
         ("pan_law", "pan_law: circular (default) or triangular."),
         ("edit_patch", "id (patch effect), graph (nodes and outputs). Validate playback before committing."),
         ("arrange", "One Playlist transaction of edits [{path:[...],value:...}]. To assign a lane, set [playlist,placements,id,row] or [clips,id,row] to 1 through 500, or remove the field to follow the source. For automation use automation_clip with action row. Omit value to remove an entry. On an existing [clips,id,span] use frames:[start,stop] instead of value to preserve beat or frame units. Audio offsets count source frames. fade_in and fade_out count project frames."),
-        ("tempo", "bpm, 10 to 522 with up to three decimals, as in FL Studio. It sets the first entry of the tempo map (see time). Everything stays on its bar."),
+        ("tempo", "bpm, 10 to 522 with up to three decimals, as in FL Studio. It sets the first entry of the tempo map (see time). Each musical section stays on its bar. Fixed frame ranges keep their original timestamps."),
         ("time", "960 ticks per beat, 240 per sixteenth. Notes, MIDI clips, automation clips and markers use ticks. Audio uses frames. The score's tempo map is [[beat, bpm], ...]: each beat counts quarter notes from the song's start, not ticks, the first is 0 and each later one is greater, so [[0,100],[16,140]] plays 100 BPM for four bars of 4/4, then 140. Arrange it at path [\"tempo\"]. Optional score meter [beats, unit], default [4,4]; PACT plugins hear it as their time signature."),
         ("history", "Use can_undo and can_redo on this song. For undo_target or redo_target, call preview_revert with token and target."),
         ("sequence", "One outer token and nonempty operations array without inner tokens. See sequence_operations for allowed operations. Writes commit in order. Check outcomes, receipts and the returned token. On failed_index and stopped, earlier writes remain. Inspect before continuing."),
@@ -199,8 +207,11 @@ pub fn describe() -> Value {
         "usage":{
             "discovery":"Find each operation in commands or playlist. Send describe with operation for one entry. Examples use T for the latest reviewed token, S for an earlier token, R for a reversal target and D for a reviewed preview_revert digest. Replace paths and IDs with approved ones.",
             "transport":"Keep philoop-agent open. Send one UTF-8 JSON object per line. Errors have an error string. For full local MCP use --mcp, initialize, tools/list, then tools/call with name philoop and the same object as arguments. Read JSON from content[0].text, except listen returns content directly. Check isError. The desktop listening lease cannot author songs.",
-            "workflow":"Open an approved working copy or create a new song. Inspect and verify the workspace, token and digest. Listen before and after each change with the same windows. Preserve source, controls and note IDs. Each edit needs the latest token. Refresh after writes. Only claim a new edit when changed and keep its edit_token for reversal.",
-            "conflict":"On an error or stale token inspect the latest score and changes. Listen again and ask before replacing a conflicting or unheard revision. Never retry a write just by swapping in a newer token.",
+            "workflow":"Open an approved working copy or create a new song. Inspect and verify the workspace, token and digest. Listen before and after each change with the same windows. Preserve source, controls and note IDs. Submit the token you actually reviewed. Only claim a new edit when changed and keep its edit_token for reversal.",
+            "collaboration":"Independent Playlist edits merge against the current song. A merged response identifies rebased_from and applied_to. On individual edits, watch can list existing score paths that informed your decision. If changing the bass to match chords, watch the chord pattern as shown below. A change there stops the edit. Use strict:true when the entire mix matters. Pinned listen, export, checked undo and reversal still require the reviewed revision. Each desktop conversation has its own actor and undo stack. Standalone clients can supply a stable PHILOOP_AGENT_SESSION UUID to resume a session.",
+            "watch_example":{"watch":[["playlist","patterns","chords"],["tempo"]]},
+            "scope":"Stay within the requested parts. When keep_timing is true, edits including undo and compound operations must preserve the song's tempo map, tempo automation, meter and main swing. Use note timing or instrument swing_mix to change one part's groove.",
+            "conflict":"Read activity between turns and changes for full detail. Review musical dependencies such as harmony and tempo before writing. On a conflict inspect and listen again. Keep the musician's changes and ask before replacing another writer's work. Never retry a write just by swapping in a newer token.",
             "trust":"Full authoring has local file access. Use fresh output names. Only preview or render trusted projects and plugins. Never infer permission to launch a harness, use a device or share recordings.",
             "rust":"Use philoop_agent::Desk::default() and desk.request(&command, false) for one trusted caller. Use harness::verify_request with an independently approved workspace path for a handoff."
         },
@@ -233,10 +244,10 @@ pub fn describe() -> Value {
             "reverse_edit":{"op":"reverse_edit","token":"T","target":"R"}
         },
         "formats":{"workspace":"philoop.workspace/1","graph":"philoop.graph/1","pact":philoop_engine::pact::spec::bundle::BUNDLE_FORMAT,"preset":philoop_engine::pact::spec::PRESET_FORMAT},
-        "session":"New starts a Playlist song at 140 BPM with only Master in the Mixer and no instruments or clips. Add an instrument with + in the piano roll rack or use add_track with kind instrument. Supply bpm (10 to 522, up to three decimals) for another tempo. Use playlist:false for an empty plain score with the direct timeline or open with path. Several agent sessions can share this song. Inspect before writing. Mutations require the current token. Concurrent writes are rejected. On a conflict, inspect the latest score and listen before retrying. Ask before replacing another writer's work.",
+        "session":"New starts a Playlist song at 140 BPM with only Master in the Mixer and no instruments or clips. Add an instrument with + in the piano roll rack or use add_track with kind instrument. Supply bpm (10 to 522, up to three decimals) for another tempo. Use playlist:false for an empty plain score with the direct timeline or open with path. Several agent sessions can share this song. Inspect before writing. Use the token you reviewed. Independent Playlist changes merge. Review activity and listen before resolving conflicts.",
         "length":"A song has no length setting. frames is the first bar line after the end of its last MIDI clip, audio clip, note, region, marker or patch control event. Mixer automation alone does not extend the song. A Sampler's sample, releases and echoes ring on past it, like a tail. Edits past the end lengthen it and removals shorten it, up to 24 hours. listen, preview and export ranges can reach past the end into the tail and the silence after it. export of the whole song or of regions takes tail keep (default: render after the end until the output stays below -90 dBFS for 2 s, at most 30 s, like Leave remainder in FL Studio; after a passage nothing new starts while its releases and echoes finish), cut (stop exactly at the end) or wrap (one pass as Repeat plays it, so the echoes from the end sound over the start, for loops). Repeat keeps reverb, echoes and releases ringing into the next pass, like FL Studio. WAVs past 4 GiB are RF64.",
         "operations":[
-            "describe","new","open","inspect","refresh","changes","edit",
+            "describe","new","open","inspect","refresh","changes","activity","edit",
             "add_track","track","connect","graph_position","solo","delete_track","clone_track","move_track","move_playlist_track","group_tracks","parameters","automation","add_automation","automation_curve","automation_clip","link_automation","track_eq",
             "instrument","load_sample","sampler",
             "add_pattern","place_pattern","delete_pattern","add_clip","notes","clip","duplicate_clip","unlink_clip","move_clip","delete_clip","trim_clip","slice_clip","mute_clip","slip_clip","group_clips","merge_clips",

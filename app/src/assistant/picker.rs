@@ -1558,6 +1558,38 @@ mod tests {
     }
 
     #[test]
+    fn timing_follows_the_current_scope_and_an_override_lasts_for_one_request() {
+        let mut agent = Agent::new();
+        agent.choose(example(Some("/app/codex")));
+        agent.write("Set the tempo to 117 BPM");
+        let first = agent.shown().unwrap().id;
+        let track = Scope::Track("bass".into(), "Bass".into());
+        let locked = |agent: &Agent, scope: &Scope| {
+            agent.review_request(scope).unwrap()["keep_timing"]
+                .as_bool()
+                .unwrap()
+        };
+        assert!(!locked(&agent, &Scope::Song));
+        assert!(locked(&agent, &track));
+        agent.shown_mut().unwrap().keep_timing = Some(true);
+        assert!(locked(&agent, &Scope::Song));
+        agent.write("Edit only the bass");
+        agent.shown_mut().unwrap().keep_timing = Some(false);
+        assert!(!locked(&agent, &track));
+        agent.new_session();
+        assert!(locked(&agent, &track));
+        agent.show(first);
+        assert!(!locked(&agent, &track));
+        let s = agent.shown_mut().unwrap();
+        s.post(&json!({"stdin":json!({"request":"Edit only the bass"}).to_string()}));
+        assert_eq!(s.keep_timing, None);
+        s.finished(Finished::default());
+        agent.write("Edit only the piano");
+        assert!(locked(&agent, &Scope::Song));
+        assert!(agent.compose(&track).get("keep_timing").is_none());
+    }
+
+    #[test]
     fn desktop_reviews_default_to_full_access_and_keep_opt_outs_local_to_each_session() {
         for id in ["codex", "agy"] {
             let mut agent = Agent::new();

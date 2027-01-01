@@ -18,6 +18,69 @@ mod configuration;
 mod permissions;
 mod transcript;
 
+/// Default for the per-request timing control. A selection or a part-only
+/// request stays local even if the musician mentions the current BPM.
+pub fn keep_timing(text: &str, whole_song: bool) -> bool {
+    if !whole_song {
+        return true;
+    }
+    let mut timing = false;
+    let mut adjusting = false;
+    let mut composing = false;
+    let mut song = false;
+    let mut previous = "";
+    let lower = text.to_ascii_lowercase();
+    for word in lower
+        .split(|c: char| !c.is_alphabetic())
+        .filter(|w| !w.is_empty())
+    {
+        match word {
+            "only" | "solely" | "exclusively" | "unchanged" | "preserve" | "keep" | "not"
+            | "never" | "dont" => return true,
+            "t" if previous == "don" => return true,
+            "set" | "change" | "adjust" | "increase" | "raise" | "decrease" | "lower"
+            | "reduce" | "automate" | "double" | "halve" => adjusting = true,
+            "tempo" | "bpm" | "meter" | "metre" | "swing" => timing = true,
+            "signature" if previous == "time" => timing = true,
+            "create" | "make" | "compose" | "generate" | "write" | "produce" | "build" => {
+                composing = true
+            }
+            "song" | "composition" if !matches!(previous, "this" | "the" | "my") => song = true,
+            _ => {}
+        }
+        previous = word;
+    }
+    !(adjusting && timing || composing && song)
+}
+
+#[test]
+fn timing_defaults_for_live_requests() {
+    for text in [
+        "Create an original 16-bar drum arrangement with a custom drum kit. Only work on drums.",
+        "Create an original 16-bar piano arrangement with a custom instrument. Only work on piano",
+        "Work ONLY on drums at 140 BPM in this song.",
+        "Add a bass part",
+        "Create a signature bass for this song",
+        "Leave the song tempo unchanged and add strings",
+        "Add drums at the current BPM",
+        "Don't change the tempo",
+        "Keep the meter and change the bass",
+        "",
+    ] {
+        assert!(keep_timing(text, true));
+    }
+    for text in [
+        "Create a song",
+        "Write an original song with two verses",
+        "Change the time signature",
+        "Set tempo to 164 BPM",
+        "Increase the swing",
+    ] {
+        assert!(!keep_timing(text, true));
+        assert!(keep_timing(text, false));
+    }
+}
+
 pub fn task(path: &Path, v: &Value, cmd: &Value) -> Result<Value> {
     ensure!(
         cmd.as_object()
@@ -245,6 +308,12 @@ pub fn verify_request(approved: &Path, data: &Value) -> Result<Value> {
     let mut received = data.clone();
     if !saved {
         let fields = received.as_object_mut().context("Expected a request")?;
+        if fields["listening"].get("activity").is_some() {
+            ensure!(
+                fields.remove("keep_timing").is_some_and(|v| v.is_boolean()),
+                "Missing timing setting"
+            );
+        }
         fields.remove("listening");
         if let Some(earlier) = fields.remove("conversation") {
             conversation(earlier["earlier"].clone())?;
@@ -543,7 +612,7 @@ fn provider<'a>(catalog: &'a Value, key: &str) -> Result<&'a Value> {
 }
 
 struct Review {
-    parent_token: Value,
+    live_focus: Option<Value>,
     info: Value,
     scope: Value,
     folder: PathBuf,
@@ -563,7 +632,7 @@ fn verify(pins: &[(PathBuf, String)]) -> Result<()> {
     }
     Ok(())
 }
-fn review(desk: &Desk, mut request: Value, path_only: bool) -> Result<Review> {
+fn review(desk: &Desk, mut request: Value, path_only: bool, chat: &mut Chat) -> Result<Review> {
     let fields = request.as_object_mut().context("Expected a request")?;
     let earlier = fields
         .remove("conversation")
@@ -573,10 +642,40 @@ fn review(desk: &Desk, mut request: Value, path_only: bool) -> Result<Review> {
         Some(value) => serde_json::from_value(value).context("Unknown permission mode")?,
         None => PermissionMode::Ask,
     };
+    let live = fields.remove("live");
+    let timing_override = if live.is_some() {
+        fields
+            .remove("keep_timing")
+            .map(|v| {
+                v.as_bool()
+                    .context("Expected keep_timing to be true or false")
+            })
+            .transpose()?
+    } else {
+        None
+    };
+    let archived = if live.is_some() {
+        if let Some(label) = fields.remove("chat_id") {
+            let id = Uuid::parse_str(label.as_str().context("Invalid chat ID")?)?;
+            ensure!(id.get_version_num() == 4, "Invalid chat ID");
+            ensure!(*chat.id.get_or_insert(id) == id, "Chat changed");
+        }
+        fields.remove("activity_since")
+    } else {
+        None
+    };
     let cmd = &request;
     let path = desk.path()?;
     let root = path.parent().unwrap();
-    let v = desk.view(cmd)?;
+    let v = if live.is_some() {
+        ensure!(
+            cmd.get("token").is_none(),
+            "Choose live or an exact revision"
+        );
+        snapshot(path, None)?
+    } else {
+        desk.view(cmd)?
+    };
     let mut data = task(path, &v, cmd)?;
     let notes = audio_notes(cmd)?;
     let described: Vec<Value> = notes.iter().map(|(n, b)| note::describe(n, b)).collect();
@@ -635,20 +734,52 @@ fn review(desk: &Desk, mut request: Value, path_only: bool) -> Result<Review> {
     let workflow = concat!(
         "Verify the approved .phlp song file independently in the working directory. ",
         "Use philoop_agent JSON lines on stdin with op describe for Playlist operations, the PACT ABI and pact.editor. ",
-        "Use op open with the absolute path. Check token and digest, then call listen before editing. ",
-        "Other sessions may edit the same song. On a conflict, inspect and listen to the latest revision. ",
-        "Reapply independent edits with the current token. Ask before replacing another writer's work. ",
+        "Use op open with the absolute path. Check the workspace identity and call listen before editing. ",
+        "For a pinned request verify expected_token and digest. In live chat, listening.activity is present and expected_token marks the reviewed revision. ",
+        "Other sessions may edit the song while you work. Review listening.activity and each listen's first excerpt for updates. ",
+        "Live activity skips this chat's edits. Stay within the requested parts. Preserve other tracks and shared settings unless asked to change them. ",
+        "With keep_timing true, tempo, meter, main swing and tempo automation are locked. Use note timing or the instrument's swing_mix for groove. ",
+        "For musical sections use ticks so boundaries follow tempo. ",
+        "For more updates send {\"op\":\"activity\",\"since\":\"T\"} to philoop_agent using the last next token. ",
+        "Continue while more is true. For full edits use op changes from the same starting token. ",
+        "On a conflict inspect and listen again. Keep independent edits and ask before replacing another writer's work. ",
         "Use pact_pack with absolute wasm_file and out paths and optional editor_dir to package compiled PACT WebAssembly and a local web editor into a new .pact file. ",
         "Each web editor needs index.html and agent-view.js. ",
         "Add instruments and effects with add_track (kind instrument), instrument or add_effect using pact_file. ",
         "Use plugin_inspect, plugin_set and plugin_tool to control plugins headlessly. ",
         "For a plugin with has_editor, use plugin_view with a title and a selection of manifest controls or clear:true for the full editor. ",
-        "Preserve IDs. Repeat listen on the new revision and compare audio. Explain the changes and controls. Never use a device or send other files."
+        "Preserve IDs. Repeat listen on the new revision and compare audio. Explain the changes and controls. ",
+        "Name tracks, instruments and controls directly. Link only durable project files, never temporary, run, profile or working-copy paths. Never use a device or send other files."
     );
     data["listening"] = json!({
         "server":server,"tool":"listen","rate":v["rate"],"max_windows":64,
         "max_seconds":15,"philoop_agent":agent_host,"workflow":workflow
     });
+    if let Some(live) = &live {
+        let displayed = live.as_str().context("Missing live workspace")?;
+        let current = field(&v, "token")?;
+        same_song(displayed, current)?;
+        let since = chat
+            .seen
+            .as_deref()
+            .or_else(|| archived.as_ref().and_then(Value::as_str))
+            .filter(|since| same_song(since, current).is_ok())
+            .unwrap_or(displayed);
+        let actor = collaboration::Agent::session(*chat.id.get_or_insert_with(Uuid::new_v4));
+        let activity = crate::activity::since(path, since, current, Some(&actor))?;
+        let locked = timing_override.unwrap_or_else(|| {
+            let whole_song = ["track", "selection", "frames", "regions"]
+                .iter()
+                .all(|key| cmd.get(*key).is_none());
+            keep_timing(cmd["text"].as_str().unwrap_or_default(), whole_song)
+        });
+        data["keep_timing"] = json!(locked);
+        scope["keep_timing"] = json!(locked);
+        scope["activity_actor"] = json!(actor);
+        scope["activity_since"] = activity["next"].clone();
+        data["listening"]["activity"] = activity;
+        data["listening"]["spans"] = spans.clone();
+    }
     adapter
         .audio
         .describe(&mut data["listening"], &mut scope, &cli_folder);
@@ -688,7 +819,7 @@ fn review(desk: &Desk, mut request: Value, path_only: bool) -> Result<Review> {
     let info = json!({"id":run,"argv":invocation.args,"cwd":cwd,"harness":adapter.name,"model":model_display,
         "permission_mode":mode,"isolation":adapter.isolation.description,"configuration_files":files,"listening":listening,"stdin":stdin});
     Ok(Review {
-        parent_token: v["token"].clone(),
+        live_focus: live.map(|_| request),
         info,
         scope,
         folder,
@@ -701,12 +832,78 @@ fn review(desk: &Desk, mut request: Value, path_only: bool) -> Result<Review> {
     })
 }
 
+/// The chat cursor follows updates actually sent to this conversation. A
+/// cancelled review must not mark other musicians' edits as seen.
+#[derive(Default)]
+struct Chat {
+    id: Option<Uuid>,
+    seen: Option<String>,
+}
+
+pub(super) fn same_song(previous: &str, current: &str) -> Result<()> {
+    let (id, seq) = crate::activity::position(previous)?;
+    let (song, head) = crate::activity::position(current)?;
+    ensure!(id == song, "different workspace");
+    ensure!(seq <= head, "future token");
+    Ok(())
+}
+
+impl Review {
+    fn check(&self, desk: &Desk, cmd: &Value) -> Result<()> {
+        let path = desk.path()?;
+        ensure!(
+            cmd["id"] == self.info["id"]
+                && cmd["listen"] == true
+                && self.scope["workspace"] == json!(path),
+            "The song changed. Send the message again."
+        );
+        let reviewed = field(&self.scope, "token")?;
+        if let Some(focus) = &self.live_focus {
+            ensure!(
+                cmd.get("token").is_none(),
+                "Choose live or an exact revision"
+            );
+            let view = snapshot(path, None)?;
+            let token = field(&view, "token")?;
+            same_song(field(cmd, "live")?, token)?;
+            same_song(reviewed, token)?;
+            ensure!(self.scope["rate"] == view["rate"], "Rate changed");
+            if token != reviewed {
+                let task = task(path, &view, focus)?;
+                if focus.get("regions").is_some() {
+                    let spans = task
+                        .get("spans")
+                        .cloned()
+                        .unwrap_or_else(|| json!([task["frames"]]));
+                    ensure!(
+                        spans == self.scope["spans"],
+                        "Selected sections moved. Select them again."
+                    );
+                }
+                return Ok(());
+            }
+            ensure!(
+                view["digest"] == self.scope["digest"],
+                "Song contents changed"
+            );
+        } else {
+            let view = desk.view(cmd)?;
+            ensure!(
+                view["token"] == reviewed && view["digest"] == self.scope["digest"],
+                "The song changed. Send the message again."
+            );
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub struct Harness {
     path_only: bool,
     catalog: Value,
     tools: Vec<(PathBuf, String)>,
     active: VecDeque<Active>,
+    chats: BTreeMap<u64, Chat>,
     installer: Option<Job>,
     fence: Fence,
 }
@@ -716,6 +913,7 @@ struct Active {
     job: Job,
     listening_path: PathBuf,
     notes: usize,
+    reviewed_activity: Option<String>,
 }
 
 /// Independent of the serial authoring queue. Dropping the exclusive lock
@@ -1022,6 +1220,7 @@ impl Harness {
                 let mut result = desk.request(cmd, true)?;
                 if result["opened"] == true {
                     self.fence.revoke();
+                    self.chats.clear();
                     self.catalog = Value::Null
                 }
                 if (crate::PLANNED.contains(&op)
@@ -1034,9 +1233,14 @@ impl Harness {
                     } else {
                         (op, &cmd["target"])
                     };
+                    let operation = if result["changed"] == false {
+                        &cmd["operation_id"]
+                    } else {
+                        &result["operation_id"]
+                    };
                     let mut reply = json!({"receipt":{
                         "op":op,"base":cmd["token"],"token":result["token"],"target":target,
-                        "reversible":result["reversible"],"path":desk.path()?
+                        "reversible":result["reversible"],"path":desk.path()?,"operation_id":operation
                     },"digest":result["digest"]});
                     if cmd["direct"] == true {
                         match crate::display::song(desk.path()?, &result) {
@@ -1062,7 +1266,12 @@ impl Harness {
     fn message(&mut self, desk: &Desk, session: u64, cmd: Value) -> Result<Value> {
         if cmd["op"] == "review" {
             self.fence.0.lock().unwrap().insert(session, Run::Preparing);
-            let plan = review(desk, cmd, self.path_only)?;
+            let plan = review(
+                desk,
+                cmd,
+                self.path_only,
+                self.chats.entry(session).or_default(),
+            )?;
             let result = json!({"review":plan.info});
             let mut runs = self.fence.0.lock().unwrap();
             let run = runs
@@ -1080,18 +1289,8 @@ impl Harness {
             };
             *plan
         };
-        let parent = desk.view(&cmd)?;
-        let listening = PathBuf::from(field(&plan.scope, "workspace")?);
-        let v = snapshot(&listening, Some(field(&plan.scope, "token")?))?;
-        ensure!(
-            parent["token"] == plan.parent_token
-                && cmd["id"] == plan.info["id"]
-                && cmd["listen"] == true
-                && plan.scope["token"] == v["token"]
-                && plan.scope["digest"] == v["digest"]
-                && listening.parent() == desk.path()?.parent(),
-            "The song changed. Send the message again."
-        );
+        plan.check(desk, &cmd)?;
+        let listening = desk.path()?.to_owned();
         verify(&plan.pins)?;
         let argv = &plan.invocation.args;
         let mut c = program(Path::new(&argv[0]));
@@ -1100,6 +1299,16 @@ impl Harness {
         plan.adapter
             .isolation
             .apply(&mut c, &plan.folder, plan.mode)?;
+        let chat = self.chats.entry(session).or_default();
+        c.env(
+            "PHILOOP_AGENT_SESSION",
+            chat.id.get_or_insert_with(Uuid::new_v4).to_string(),
+        );
+        if plan.scope["keep_timing"] == true {
+            c.env("PHILOOP_KEEP_TIMING", "1");
+        } else {
+            c.env_remove("PHILOOP_KEEP_TIMING");
+        }
         let lease = fs::File::create_new(plan.folder.join("owner.lock"))?;
         lease.try_lock()?;
         for file in &plan.invocation.files {
@@ -1144,6 +1353,7 @@ impl Harness {
             job,
             listening_path: listening,
             notes: plan.notes.len(),
+            reviewed_activity: permission["activity_since"].as_str().map(str::to_owned),
         });
         Ok(json!({"started":true}))
     }
@@ -1236,12 +1446,24 @@ impl Harness {
             let progress = preview_report(&j.stage).unwrap_or_else(|| j.progress.take());
             drop(j.cleanup.take());
             let ws = &run.listening_path;
-            let digest = snapshot(ws, None)
-                .ok()
-                .and_then(|v| v["digest"].as_str().map(str::to_owned));
+            let current = snapshot(ws, None).ok();
+            let activity_next = run.reviewed_activity.as_deref().and_then(|reviewed| {
+                let head = current.as_ref()?.get("token")?.as_str()?;
+                same_song(reviewed, head).ok()?;
+                progress["activity_next"]
+                    .as_str()
+                    .filter(|next| {
+                        same_song(reviewed, next).is_ok() && same_song(next, head).is_ok()
+                    })
+                    .or(success.then_some(reviewed))
+            });
+            if let Some(next) = activity_next {
+                self.chats.entry(session).or_default().seen = Some(next.to_owned());
+            }
+            let digest = current.and_then(|v| v["digest"].as_str().map(str::to_owned));
             let summary = final_preview(ws, &progress, run.notes);
             return Ok(Some(
-                json!({"session":session,"finished":true,"reply":reply,"log":log,"success":success,
+                json!({"session":session,"finished":true,"activity_next":activity_next,"reply":reply,"log":log,"success":success,
                     "digest":digest,"status":status,"listening":summary}),
             ));
         }
@@ -1285,7 +1507,7 @@ fn preview_report(folder: &Path) -> Option<Value> {
     let notes = p["notes"]
         .as_array()
         .is_some_and(|a| !a.is_empty() && a.len() <= note::MOST);
-    (listened || p.get("token").is_none() && notes).then_some(p)
+    (listened || p.get("token").is_none() && (notes || p["activity_next"].is_string())).then_some(p)
 }
 fn excerpts(progress: &Value) -> String {
     format!(
@@ -1364,6 +1586,7 @@ fn revoke_stops_the_selected_child_without_waiting_for_authoring() -> Result<()>
         job,
         listening_path: root.join("song.phlp"),
         notes: 0,
+        reviewed_activity: None,
     });
     let fence = h.fence();
     fence

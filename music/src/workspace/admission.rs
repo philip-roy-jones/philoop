@@ -60,7 +60,16 @@ fn touched(score: &Value, edits: &[Value]) -> Result<Value> {
 }
 
 pub(crate) fn verify(tx: &Transaction, shift: i64) -> Result<Verified> {
+    verify_at(tx, shift, None)
+}
+
+/// Select an edit's original score during the same verified replay, including
+/// revisions that no longer have a checkpoint after undo or a grouped gesture.
+pub(super) fn verify_at(tx: &Transaction, shift: i64, expected: Option<&str>) -> Result<Verified> {
     let (identity, last) = store::head(tx)?;
+    let revision = expected
+        .map(|token| rebase::sequence(token, &identity, last))
+        .transpose()?;
     ensure!(
         identity.len() == 32 && identity.bytes().all(|b| b.is_ascii_hexdigit()),
         "invalid workspace identity"
@@ -138,9 +147,12 @@ pub(crate) fn verify(tx: &Transaction, shift: i64) -> Result<Verified> {
             if pos == cursor {
                 current = Some(score.clone());
             }
-            if pos == position {
+            if revision.is_none() && pos == position {
                 selected = Some(score.clone());
             }
+        }
+        if revision == Some(seq) {
+            selected = Some(score.clone());
         }
     }
     ensure!(

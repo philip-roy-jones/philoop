@@ -176,28 +176,7 @@ impl Studio {
     fn panel(&mut self, ui: &mut Ui, song: Option<&Song>, current: &Dialog) -> bool {
         let mut stay = true;
         match current {
-            Dialog::Recovery => {
-                ui.label("Philoop could not confirm these edits were saved. Check the current workspace before applying them again. This list lasts until you close this window.");
-                let report = serde_json::to_string_pretty(&self.unconfirmed).unwrap();
-                ScrollArea::vertical().max_height(230.).show(ui, |ui| {
-                    ui.monospace(&report);
-                });
-                if ui.button("Copy edit details").clicked() {
-                    ui.ctx().copy_text(report);
-                }
-                if ui
-                    .add_enabled(
-                        !self.pending() && !self.opening(),
-                        Button::new("Discard this list and exit"),
-                    )
-                    .on_disabled_hover_text("Finish pending edits first.")
-                    .clicked()
-                {
-                    self.unconfirmed.clear();
-                    ui.ctx().send_viewport_cmd(ViewportCommand::Close);
-                    return false;
-                }
-            }
+            Dialog::Recovery => return self.review_edits(ui),
             Dialog::Error(message) => {
                 ScrollArea::vertical().max_height(280.).show(ui, |ui| {
                     ui.label(message);

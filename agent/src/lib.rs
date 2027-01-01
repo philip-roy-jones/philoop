@@ -1,7 +1,10 @@
 //! Shared, device-free authoring service. Only explicit requests can build or listen.
 //! Philoop owns validation, timeline, storage, history, and playback.
+mod activity;
 mod arrangement;
+mod collaboration;
 pub use arrangement::{ArrangementEdit, FILED, PLANNED};
+use collaboration::Submission;
 mod display;
 mod monitor;
 pub use display::{
@@ -302,7 +305,11 @@ pub fn export_bounds(view: &Value, cmd: &Value) -> Result<[u64; 2]> {
     span(view, regions.first().unwrap_or(&json!([0, view["frames"]])))
 }
 pub fn snapshot(path: &Path, expected: Option<&str>) -> Result<Value> {
-    let v = music::project(path, json!({"op":"inspect","actor":"agent"}))?;
+    inspect_as(path, expected, "agent")
+}
+
+fn inspect_as(path: &Path, expected: Option<&str>, actor: &str) -> Result<Value> {
+    let v = music::project(path, json!({"op":"inspect","actor":actor}))?;
     if let Some(t) = expected {
         ensure!(
             v["token"] == t,
@@ -391,6 +398,8 @@ impl SaveTarget {
 
 #[derive(Default)]
 pub struct Desk {
+    agent: collaboration::Agent,
+    seen: Option<String>,
     monitor: Option<monitor::Monitor>,
     path: Option<PathBuf>,
     saved: SaveTarget,
@@ -406,7 +415,7 @@ impl Desk {
         self.working.take()
     }
     pub fn view(&self, cmd: &Value) -> Result<Value> {
-        snapshot(self.path()?, Some(field(cmd, "token")?))
+        inspect_as(self.path()?, Some(field(cmd, "token")?), &self.agent.0)
     }
     /// The folders a new sound's name must be free in: the song's own, then
     /// the saved song's, which other songs may share.
@@ -425,7 +434,7 @@ impl Desk {
         let (mut view, history) = if desktop {
             music::inspect_history(&path, Some("musician"))?
         } else {
-            (snapshot(&path, None)?, None)
+            (inspect_as(&path, None, &self.agent.0)?, None)
         };
         ensure!(
             !desktop || view["score"].get("playlist").is_some(),
@@ -449,6 +458,7 @@ impl Desk {
         };
         self.retire_monitor(&mut response);
         self.path = Some(path);
+        self.seen = None;
         self.saved = saved;
         self.listener = None;
         Ok(response)
@@ -467,6 +477,20 @@ impl Desk {
     /// Execute one local authoring operation. For the standalone JSON-lines
     /// interface pass false. The desktop requests display projections with true.
     pub fn request(&mut self, cmd: &Value, desktop: bool) -> Result<Value> {
+        let (cmd, options) = collaboration::options(cmd, desktop)?;
+        let mut reply = self.execute(&cmd, desktop, options)?;
+        if !desktop && reply["score"].is_object() {
+            self.observe(&mut reply);
+        }
+        Ok(reply)
+    }
+
+    fn execute(
+        &mut self,
+        cmd: &Value,
+        desktop: bool,
+        options: collaboration::Options<'_>,
+    ) -> Result<Value> {
         let op = field(cmd, "op")?;
         if let Some(fields) = arrangement::fields(op) {
             for k in cmd.as_object().into_iter().flat_map(|m| m.keys()) {
@@ -629,6 +653,7 @@ impl Desk {
                     .context("Supply musical operations")?;
                 let mut receipts = vec![];
                 let mut outcomes = vec![];
+                let mut chain = collaboration::Chain::default();
                 for operation in operations {
                     let op = operation["op"].as_str().unwrap_or_default();
                     ensure!(
@@ -639,8 +664,18 @@ impl Desk {
                 }
                 for mut operation in operations.clone() {
                     operation["token"] = json!(token);
-                    match self.request(&operation, false) {
+                    let apply = |desk: &mut Self| -> Result<Value> {
+                        let (command, mut options) = collaboration::options(&operation, false)?;
+                        ensure!(
+                            chain.before.is_none() || options.merge,
+                            "Inspect the updated song before continuing this sequence"
+                        );
+                        options.chain = Some(&chain);
+                        desk.execute(&command, false, options)
+                    };
+                    match apply(self) {
                         Ok(result) => {
+                            chain.before = chain.after.take();
                             let next = field(&result, "token")?;
                             let edit = result["edit_token"]
                                 .as_str()
@@ -651,6 +686,9 @@ impl Desk {
                             let mut outcome = json!({"edit_token":edit,"changed":edit.is_some()});
                             if let Some(id) = result.get("id") {
                                 outcome["id"] = id.clone();
+                            }
+                            if let Some(id) = result.get("operation_id") {
+                                outcome["operation_id"] = id.clone();
                             }
                             outcomes.push(outcome);
                             token = next.to_owned();
@@ -664,7 +702,8 @@ impl Desk {
                 }
                 return Ok(json!({"token":token,"receipts":receipts,"outcomes":outcomes}));
             }
-            "inspect" => return snapshot(self.path()?, None),
+            "inspect" => return inspect_as(self.path()?, None, &self.agent.0),
+            "activity" | "changes" => return self.activity(cmd),
             "plugin_inspect" | "parameters" => {
                 let path = self.path()?;
                 let expected = cmd.get("token").map(|_| field(cmd, "token")).transpose()?;
@@ -718,26 +757,32 @@ impl Desk {
                 "Unexpected fields for {op}"
             );
         }
-        let view = if op == "preview_revert" && cmd.get("target").is_some() {
+        let actor = if desktop { "musician" } else { &self.agent.0 };
+        let mut view = if op == "preview_revert" && cmd.get("target").is_some() {
             music::project(
                 &path,
                 json!({"op":"preview_revert","expected":field(cmd,"token")?,"target":field(cmd,"target")?}),
             )?
+        } else if options.merge {
+            music::edit_base(&path, field(cmd, "token")?, actor)?
         } else {
             self.view(cmd)?
         };
+        if let Some((origin, score)) = options.chain.and_then(|chain| chain.before.as_ref()) {
+            ensure!(
+                view["score"]["playlist"].is_object(),
+                "The Playlist was replaced"
+            );
+            view["token"] = origin.clone();
+            view["score"] = score.clone();
+        }
         let token = field(&view, "token")?;
-        let actor = if desktop { "musician" } else { "agent" };
         let root = path.parent().context("Missing folder")?;
-        let run = |mut req: Value| {
-            req["expected"] = json!(token);
-            req["actor"] = json!(actor);
-            music::project(&path, req)
-        };
+        options.validate_inputs(&view["score"])?;
+        let submission = Submission::new(&path, &view, cmd, actor, options);
+        let run = |req| submission.run(req);
         match op {
-            _ if PLANNED.contains(&op) || FILED.contains(&op) => {
-                self.arrangement(&view, cmd, actor)
-            }
+            _ if PLANNED.contains(&op) || FILED.contains(&op) => self.arrangement(&submission),
             "preview_revert" => {
                 field(cmd, "target")?;
                 Ok(view)
@@ -748,7 +793,6 @@ impl Desk {
             "edit_history" => {
                 Ok(json!({"history":music::edit_history(&path,token,Some(actor))?,"token":token}))
             }
-            "changes" => music::project(&path, json!({"op":"changes","since":field(cmd,"since")?})),
             "preview_preset" => {
                 let edits = pact::load_preset_edits(root, &view, cmd)?;
                 let mut request = json!({"op":"preview","edits":edits});
@@ -849,13 +893,25 @@ impl Desk {
             "section" => {
                 let mut regions = view["score"].get("regions").cloned().unwrap_or(json!({}));
                 let name = field(cmd, "name")?;
-                let name = if cmd["remove"] == true {
-                    name
-                } else {
-                    name.trim()
+                let flag = |key| match cmd.get(key) {
+                    None => Ok(false),
+                    Some(v) => v
+                        .as_bool()
+                        .with_context(|| format!("Expected a boolean for {key}")),
                 };
+                let remove = flag("remove")?;
+                let replace = flag("replace")?;
+                let fixed = flag("fixed")?;
+                let name = if remove || replace { name } else { name.trim() };
                 let mut edits = vec![];
-                if cmd["remove"] == true {
+                if remove {
+                    ensure!(
+                        !replace
+                            && !fixed
+                            && cmd.get("span").is_none()
+                            && cmd.get("ticks").is_none(),
+                        "Remove a section by name without new bounds"
+                    );
                     let bounds = regions
                         .as_object_mut()
                         .and_then(|r| r.remove(name))
@@ -868,11 +924,29 @@ impl Desk {
                         }
                     }
                 } else {
-                    ensure!(
-                        !name.is_empty() && regions.get(name).is_none(),
-                        "Choose a new section name"
-                    );
-                    regions[name] = json!(span(&view, &cmd["span"])?);
+                    if replace {
+                        ensure!(regions.get(name).is_some(), "Section missing");
+                    } else {
+                        ensure!(
+                            !name.is_empty() && regions.get(name).is_none(),
+                            "Choose a new section name or use replace:true"
+                        );
+                    }
+                    let bounds = match (cmd.get("span"), cmd.get("ticks")) {
+                        (Some(span), None) => span.clone(),
+                        (None, Some(ticks)) => {
+                            let ticks: [u64; 2] = serde_json::from_value(ticks.clone())
+                                .context("Expected a pair of nonnegative ticks")?;
+                            json!(ticks.map(|tick| json!({"beat":music::playlist::beat(tick)})))
+                        }
+                        _ => bail!("Supply either span or ticks for the section"),
+                    };
+                    let clock = music::Clock::new(
+                        view["rate"].as_u64().context("Missing rate")?.try_into()?,
+                        horizon(&view)?,
+                        &view["score"],
+                    )?;
+                    regions[name] = clock.section_span(&view["score"], &bounds, fixed)?;
                 }
                 edits.push(json!({"path":["regions"],"value":regions}));
                 run(json!({"op":"edit","edits":edits}))

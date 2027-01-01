@@ -245,6 +245,17 @@ fn focus_composer(d: &mut Desktop) {
 }
 
 #[test]
+fn the_context_card_can_override_and_restore_automatic_timing() {
+    let mut d = open_session();
+    d.app.agent.write("Edit only the drums");
+    let at = text_at(&mut d, "Keep timing");
+    click_at(&mut d, at);
+    let reset = text_at(&mut d, "Reset");
+    click_at(&mut d, reset);
+    assert!(shows(&d.frame_output(vec![], false), "Auto"));
+}
+
+#[test]
 fn enter_sends_only_from_the_focused_composer_and_shift_enter_starts_a_line() {
     let mut d = open_session();
     choose_missing_harness(&mut d);
@@ -297,10 +308,16 @@ fn send_runs_a_checked_message_at_once_and_a_refused_run_returns_it() {
     let send = text_at(&mut d, "Send");
     d.motion(send);
     d.button(send, true);
+    let resume = d.pause_control();
+    d.frame(vec![]);
+    d.app.control.as_mut().unwrap().pending += 1;
     d.button(send, false);
+    d.app.control.as_mut().unwrap().pending -= 1;
+    resume.send(()).unwrap();
     assert!(d.app.agent.shown().unwrap().sending);
     assert!(!d.app.agent.delete_session(second));
-    assert!(error(&mut d).contains("Choose the harness again"));
+    let refused = error(&mut d);
+    assert!(refused.contains("Choose the harness again"), "{refused}");
     assert!(!d.app.agent.shown().unwrap().busy());
     assert!(d.app.agent.session_mut(first).unwrap().running());
     assert_eq!(d.app.agent.draft(), ("Widen the chorus", 0));
@@ -317,7 +334,9 @@ fn send_runs_a_checked_message_at_once_and_a_refused_run_returns_it() {
     };
     d.app.agent.shown_mut().unwrap().sending = true;
     d.app.show_session(first);
+    d.app.control.as_mut().unwrap().pending += 1;
     d.app.event(checked());
+    d.app.control.as_mut().unwrap().pending -= 1;
     d.app.show_session(second);
     assert_eq!(d.app.agent.draft(), ("", 2));
     assert!(error(&mut d).contains("Send the message again"));

@@ -14,9 +14,10 @@ device-bench = ["devices", "philoop-engine/device-bench"]
 [dependencies]
 anyhow = "1"
 pact-ui.workspace = true
+percent-encoding = "2"
 philoop-agent.workspace = true
 philoop-music.workspace = true
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v4", "v7"] }
 eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
 egui-phosphor = "0.9"
 wry = { version = "0.58", default-features = false, features = ["os-webview"] }

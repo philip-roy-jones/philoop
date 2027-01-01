@@ -15,7 +15,7 @@ pub(crate) fn describe() -> Value {
         "windows": "Use 1 to 64 windows totaling at most 15 seconds per version. Each needs both start and stop, or a positive after with clip (audio), note (score), or clip and event (MIDI). For MIDI, use a placement ID as clip. An unplaced pattern has no playback window. Specify instrument to follow an event in that part. Omit it for the primary instrument. Event windows follow the onset across edits. Keep each window inside its visit.",
         "reply": "Each excerpt in content starts with text containing JSON metadata (token, rate, visit, frames, audio). Base64 stereo PCM16 WAV blocks follow in audio order. Missing IDs give missing:true and no audio.",
         "comparison": "The first call returning audio sets the original revision. Cache windows on that revision before editing. Matching windows later return original then current with original_frames. Uncached windows return current only. Reopening resets the cache. On a stale token inspect and review the change before retrying.",
-        "desktop_mcp": "The temporary listen tool takes arguments directly, restricted to approved visits. The approved token and digest must match until audio is returned. Some harnesses get staged WAV paths in files. Only attached notes enable audio_note with a one-based number."
+        "desktop_mcp": "Desktop chat listens to the current mix inside approved visits. The first audio delivered sets the comparison baseline. The first excerpt includes edits by other writers since the last update. If more is true, call activity with since set to next. Use expected_token to require an exact revision. Some harnesses get staged WAV paths in files. Only attached notes enable audio_note with a one-based number."
     })
 }
 
@@ -62,6 +62,8 @@ pub struct Listener {
     scope: Value,
     cache: VecDeque<Original>,
     count: u64,
+    baseline: Option<String>,
+    seen: Option<String>,
 }
 fn keys(args: &Value, allowed: &[&str]) -> Result<()> {
     ensure!(
@@ -147,8 +149,13 @@ fn check_harness(scope: &Value) -> Result<()> {
 impl Listener {
     pub fn new(path: &Path, view: &Value, spans: Value) -> Self {
         let scope = json!({"workspace":path,"token":view["token"],"digest":view["digest"],"rate":view["rate"],"spans":spans});
+        Self::from_scope(path.into(), scope)
+    }
+    fn from_scope(path: PathBuf, scope: Value) -> Self {
         Self {
-            path: path.into(),
+            path,
+            seen: scope["activity_since"].as_str().map(str::to_owned),
+            baseline: None,
             scope,
             cache: VecDeque::new(),
             count: 0,
@@ -227,18 +234,36 @@ impl Listener {
         self.permitted(permission)?;
         let view = snapshot(&self.path, expected)?;
         let token = field(&view, "token")?;
-        let original = self.scope["token"] == token;
-        ensure!(
-            self.count > 0 || original && self.scope["digest"] == view["digest"],
-            "Review the changed song before listening"
-        );
-        if !original {
-            let history = music::project(
-                &self.path,
-                json!({"op":"changes","since":self.scope["token"]}),
-            )?;
-            ensure!(history["token"] == token, "Review the changed workspace");
+        let original = self.baseline.as_deref().is_none_or(|first| first == token);
+        let reviewed = self.scope["token"] == token;
+        if reviewed {
+            ensure!(
+                self.scope["digest"] == view["digest"],
+                "Song contents changed"
+            );
         }
+        let activity = if let Some(since) = &self.seen {
+            harness::same_song(field(&self.scope, "token")?, token)?;
+            Some(crate::activity::since(
+                &self.path,
+                since,
+                token,
+                self.scope["activity_actor"].as_str(),
+            )?)
+        } else {
+            ensure!(
+                self.has_audio() || reviewed,
+                "Review the changed song before listening"
+            );
+            if !reviewed {
+                let history = music::project(
+                    &self.path,
+                    json!({"op":"changes","since":self.scope["token"]}),
+                )?;
+                ensure!(history["token"] == token, "Review the changed workspace");
+            }
+            None
+        };
         ensure!(
             args.get("expected_token").is_none_or(|v| v == token),
             "Unexpected revision"
@@ -415,6 +440,9 @@ impl Listener {
         }
         snapshot(&self.path, Some(token))?;
         self.permitted(permission)?;
+        if let Some(update) = &activity {
+            rendered[0].0["activity"] = update.clone();
+        }
         let mut content = vec![];
         if let Some(dir) = stage_dir {
             let call = self.count + 1;
@@ -459,12 +487,15 @@ impl Listener {
             }
         }
         if n > 0 {
-            self.count += 1
+            self.count += 1;
+            self.baseline.get_or_insert_with(|| token.into());
         }
-        Ok((
-            json!({"content":content}),
-            json!({"token":token,"count":self.count,"excerpts":n,"missing":windows.len()-n,"pairs":pairs}),
-        ))
+        let mut report = json!({"token":token,"count":self.count,"excerpts":n,"missing":windows.len()-n,"pairs":pairs});
+        if let Some(update) = activity {
+            self.seen = Some(field(&update, "next")?.to_owned());
+            report["activity_next"] = update["next"].clone();
+        }
+        Ok((json!({"content":content}), report))
     }
 }
 
@@ -705,12 +736,7 @@ pub fn serve(folder: &Path) -> Result<()> {
             Err(e) => return Err(e.into()),
         }
     };
-    let mut listener = Listener {
-        path: field(&scope, "workspace")?.into(),
-        scope,
-        cache: VecDeque::new(),
-        count: 0,
-    };
+    let mut listener = Listener::from_scope(field(&scope, "workspace")?.into(), scope);
     let mut ready = false;
     let mut tools = vec![serde_json::from_str::<Value>(include_str!("listen.json"))?];
     let notes = listener.scope["audio_notes"].as_array().map_or(0, Vec::len);
@@ -758,6 +784,9 @@ pub fn serve(folder: &Path) -> Result<()> {
                         }
                         report = p;
                         changed = true;
+                    } else if let Some(next) = p.get("activity_next") {
+                        changed = report["activity_next"] != *next;
+                        report["activity_next"] = next.clone();
                     }
                 }
                 Err(e) => reply["result"] = failed(e),

@@ -1,5 +1,6 @@
 use super::*;
 use std::borrow::Cow;
+mod links;
 
 const TURNS: usize = 24;
 const CHARS: usize = 4000;
@@ -138,6 +139,7 @@ impl Session {
                         .all(|s| (0.0..=philoop::note::SECONDS as f64).contains(s)),
                 "Invalid audio note lengths in the saved conversation"
             );
+            reply.text = links::readable(&reply.text);
             reply.outcome.get_or_insert(Outcome::Interrupted);
         }
         self.turns = turns;
@@ -203,6 +205,7 @@ impl Session {
     }
 
     pub(crate) fn post(&mut self, review: &Value) {
+        self.keep_timing = None;
         let sent: Value =
             serde_json::from_str(review["stdin"].as_str().unwrap_or_default()).unwrap_or_default();
         let text = sent["request"].as_str().unwrap_or_default().to_owned();
@@ -260,7 +263,7 @@ impl Session {
     pub(crate) fn finished(&mut self, end: Finished) {
         let Some(r) = self.current() else { return };
         r.approval = None;
-        r.text = end.reply.unwrap_or_default().trim().to_owned();
+        r.text = links::readable(end.reply.as_deref().unwrap_or_default().trim());
         r.log = end.log.unwrap_or_default().trim().to_owned();
         if end.listening.is_some() {
             r.listening = end.listening;
@@ -299,7 +302,7 @@ impl Session {
             return;
         };
         if let Some(reply) = reply {
-            r.text = reply.trim().to_owned();
+            r.text = links::readable(reply.trim());
         }
         if let Some(log) = log {
             r.log = log.trim().to_owned();
@@ -653,6 +656,36 @@ mod tests {
         assert_eq!(reply.listening.as_deref(), Some("Heard one note."));
         assert!(!reply.has_details());
         assert_eq!(restored.conversation(), s.conversation());
+    }
+
+    #[test]
+    fn temporary_agent_links_never_reach_the_archive_or_later_turns() {
+        let original = "Try [Warm Keys](file:///tmp/run/keys.pact) and file:///tmp/run/pad.pact.";
+        let expected = "Try Warm Keys and pad.pact.";
+        let mut s = Session::new(1, String::new(), None);
+        s.post(&review(original, &[]));
+        s.started();
+        s.streamed(Some(original.into()), None, None);
+        let mut saved = serde_json::to_value(&s.turns).unwrap();
+        assert_eq!(saved[1]["Agent"]["text"], expected);
+        s.finished(Finished {
+            reply: Some(original.into()),
+            ..Default::default()
+        });
+        let conversation = s.conversation().unwrap();
+        assert_eq!(conversation[0]["text"], original);
+        assert_eq!(conversation[1]["text"], expected);
+        saved[1]["Agent"]["text"] = json!(original);
+        let mut old = Session::new(2, String::new(), None);
+        old.restore_turns(serde_json::from_value(saved).unwrap())
+            .unwrap();
+        let earlier = old.conversation().unwrap();
+        assert_eq!(earlier[0]["text"], original);
+        assert_eq!(earlier[1]["text"], expected);
+        assert_eq!(
+            serde_json::to_value(&old.turns).unwrap()[1]["Agent"]["text"],
+            expected
+        );
     }
 
     #[test]

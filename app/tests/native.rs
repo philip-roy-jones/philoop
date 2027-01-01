@@ -369,7 +369,22 @@ fn standalone_agent_and_mcp() -> Result<()> {
     unheard.call(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}))?;
     let missing = unheard.call(call(json!({"windows":[{"note":"absent","after":1}]})))?;
     assert_eq!(missing["result"]["content"].as_array().unwrap().len(), 1);
-    cli.call(
+    let live_dir = tempfile::tempdir()?;
+    let live_owner = fs::File::create_new(live_dir.path().join("owner.lock"))?;
+    live_owner.try_lock()?;
+    let chat = uuid::Uuid::new_v4();
+    let mut live_permission = permission.clone();
+    live_permission["activity_since"] = edited["token"].clone();
+    live_permission["activity_actor"] = json!(format!("agent/{chat}"));
+    fs::write(
+        live_dir.path().join("scope.json"),
+        serde_json::to_vec(&live_permission)?,
+    )?;
+    let mut waiting = app(root, "philoop-agent");
+    waiting.arg("--listen").arg(live_dir.path());
+    let mut live = Client::new(waiting)?;
+    live.call(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}))?;
+    let changed = cli.call(
         json!({"op":"notes","token":edited["token"],"clip":placed["id"],"set":{
         "n":{"tick":0,"duration":960,"pitch":63,"velocity":80}}}),
     )?;
@@ -389,6 +404,67 @@ fn standalone_agent_and_mcp() -> Result<()> {
         paired["result"]["content"][1],
         paired["result"]["content"][2]
     );
+    for invalid in [
+        json!({"stop":1201}),
+        json!({"expected_token":edited["token"]}),
+    ] {
+        assert_eq!(live.call(call(invalid))?["result"]["isError"], true);
+    }
+    let meta = |response: &Value| -> Result<Value> {
+        Ok(serde_json::from_str(
+            response["result"]["content"][0]["text"].as_str().unwrap(),
+        )?)
+    };
+    let baseline = live.call(call(json!({})))?;
+    let info = meta(&baseline)?;
+    assert_eq!(info["audio"], json!(["original"]));
+    assert_eq!(info["activity"]["since"], edited["token"]);
+    assert_eq!(info["activity"]["next"], changed["token"]);
+    assert_eq!(info["activity"]["changes"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        baseline["result"]["content"][1],
+        paired["result"]["content"][2]
+    );
+    let later = cli.call(
+        json!({"op":"notes","token":changed["token"],"clip":placed["id"],"set":{
+        "n":{"tick":0,"duration":960,"pitch":65,"velocity":80}}}),
+    )?;
+    let absent = live.call(call(json!({"windows":[{"note":"absent","after":1}]})))?;
+    let info = meta(&absent)?;
+    assert_eq!(info["missing"], true);
+    assert_eq!(info["activity"]["since"], changed["token"]);
+    assert_eq!(info["activity"]["next"], later["token"]);
+    live.call(json!({"jsonrpc":"2.0","id":3,"method":"ping"}))?;
+    let progress: Value =
+        serde_json::from_slice(&fs::read(live_dir.path().join("progress.json"))?)?;
+    assert_eq!(progress["activity_next"], later["token"]);
+    assert_eq!(progress["token"], changed["token"]);
+    let compared = live.call(call(json!({})))?;
+    let info = meta(&compared)?;
+    assert_eq!(info["activity"]["since"], later["token"]);
+    assert_eq!(info["activity"]["next"], later["token"]);
+    assert_eq!(
+        compared["result"]["content"][1],
+        baseline["result"]["content"][1]
+    );
+    assert_ne!(
+        compared["result"]["content"][1],
+        compared["result"]["content"][2]
+    );
+    assert_eq!(
+        meta(&live.call(call(json!({})))?)?["activity"]["changes"],
+        json!([])
+    );
+    let mut member = app(root, "philoop-agent");
+    member.env("PHILOOP_AGENT_SESSION", chat.to_string());
+    let mut member = Client::new(member)?;
+    member.call(json!({"op":"open","path":path}))?;
+    let own = member.call(json!({"op":"tempo","token":later["token"],"bpm":117}))?;
+    drop(member);
+    let quiet = meta(&live.call(call(json!({})))?)?;
+    assert_eq!(quiet["activity"]["changes"], json!([]));
+    assert_eq!(quiet["activity"]["next"], own["token"]);
+    assert_eq!(quiet["activity"]["more"], false);
     drop(cli);
     let mut second = Client::new(app(root, "philoop-agent"))?;
     let replacement = root.join("second.phlp");
@@ -396,6 +472,7 @@ fn standalone_agent_and_mcp() -> Result<()> {
     drop(second);
     fs::rename(&path, root.join("previous.phlp"))?;
     fs::rename(&replacement, &path)?;
+    assert_eq!(live.call(call(json!({})))?["result"]["isError"], true);
     let denial = mcp.call(call(json!({})))?;
     assert_eq!(denial["result"]["isError"], true);
     assert!(denial["result"]["content"][0]["text"]
@@ -404,6 +481,9 @@ fn standalone_agent_and_mcp() -> Result<()> {
         .contains("different workspace"));
     fs::rename(&path, replacement)?;
     fs::rename(root.join("previous.phlp"), &path)?;
+    drop(live_owner);
+    assert_eq!(live.call(call(json!({})))?["result"]["isError"], true);
+    drop(live);
     assert_eq!(
         mcp.call(call(json!({})))?["result"]["content"][2]["type"],
         "audio"

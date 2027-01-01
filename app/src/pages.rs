@@ -2,6 +2,7 @@ use super::*;
 use philoop_music::playlist::{commit_slots_edits, resolve_slots, Kind};
 use std::collections::BTreeSet;
 use std::path::Path;
+mod recovery;
 mod saves;
 
 pub(crate) enum Edit<'a> {
@@ -48,6 +49,8 @@ enum EditKind {
 pub(crate) struct PendingEdit {
     kind: EditKind,
     command: Value,
+    id: String,
+    delivery: Option<Value>,
 }
 
 impl PendingEdit {
@@ -58,19 +61,33 @@ impl PendingEdit {
             op if philoop::PLANNED.contains(&op) => EditKind::Planned,
             op => anyhow::bail!("Unknown Playlist edit {op}"),
         };
-        for field in ["direct", "token", "gesture", "preview"] {
+        for field in [
+            "direct",
+            "token",
+            "gesture",
+            "preview",
+            "operation_id",
+            "verify_delivery",
+            "preview_origin",
+        ] {
             anyhow::ensure!(
                 command.get(field).is_none(),
                 "The Playlist editor manages {field}"
             );
         }
-        Ok(Self { kind, command })
+        Ok(Self {
+            kind,
+            command,
+            id: uuid::Uuid::now_v7().to_string(),
+            delivery: None,
+        })
     }
 
     pub(crate) fn request(&self, token: &str) -> Value {
-        let mut request = self.command.clone();
+        let mut request = self.delivery.as_ref().unwrap_or(&self.command).clone();
         request["token"] = json!(token);
         request["direct"] = json!(true);
+        request["operation_id"] = json!(self.id);
         request
     }
 
@@ -145,6 +162,8 @@ impl Edit<'_> {
                 return Ok(PendingEdit {
                     kind: EditKind::Control,
                     command: control.edit(),
+                    id: uuid::Uuid::now_v7().to_string(),
+                    delivery: None,
                 });
             }
             Self::Command(cmd) => {

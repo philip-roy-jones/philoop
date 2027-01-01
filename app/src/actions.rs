@@ -83,7 +83,7 @@ impl Studio {
         match op {
             "undo" | "redo" => return self.reverse_history(op == "undo"),
             "discover_harnesses" | "install_harness" | "cancel_harness" | "answer_harness"
-            | "refresh" => {}
+            | "refresh" | "review" | "run_harness" => {}
             _ => {
                 if (load && self.switch_blocked())
                     || (!load && (self.pending() || self.gesture.is_some()))
@@ -99,12 +99,9 @@ impl Studio {
                         );
                         return;
                     }
-                    let message = "Finish the edit and wait for it to save. Stop playback before switching songs.";
-                    if let Some(id) = session {
-                        self.bridge.revoke_session(id);
-                        self.agent.unsent(id, message);
-                    }
-                    self.dialog = Dialog::Error(message.into());
+                    self.dialog = Dialog::Error(
+                        "Finish the edit and wait for it to save. Stop playback before switching songs.".into(),
+                    );
                     return;
                 }
             }
@@ -118,7 +115,12 @@ impl Studio {
         let export = op == "export";
         if let Some(song) = &self.song {
             if cmd.get("token").is_none() {
-                cmd["token"] = json!(song.token)
+                let key = if matches!(op, "review" | "run_harness") {
+                    "live"
+                } else {
+                    "token"
+                };
+                cmd[key] = json!(song.token)
             }
         }
         if let Err(e) = self.bridge.send(cmd) {

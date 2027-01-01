@@ -488,6 +488,217 @@ fn a_linked_copy_and_its_unlinked_ending_survive_reopen() -> Result<()> {
 }
 
 #[test]
+fn concurrent_lane_and_timing_edits_preserve_both_intentions() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut desk, start) = song(dir.path())?;
+    let mut placement = start["score"]["playlist"]["placements"]["keys.1"].clone();
+    placement["row"] = json!(1);
+    let command = json!({"op":"arrange","edits":[
+        {"path":["playlist","placements","keys.1"],"value":placement}
+    ]});
+    let moved = act(
+        &mut desk,
+        json!({"op":"move_clip","clip":"keys.1","tick":960}),
+        &start,
+    )?;
+    let mut strict = command.clone();
+    strict["strict"] = json!(true);
+    assert!(act(&mut desk, strict, &start).is_err());
+    let updated = act(&mut desk, command.clone(), &start)?;
+    assert_eq!(updated["rebased_from"], start["token"]);
+    assert_eq!(updated["applied_to"], moved["token"]);
+    let p = &updated["score"]["playlist"]["placements"]["keys.1"];
+    assert_eq!(p["row"], 1);
+    assert_eq!(p["tick"], 960);
+    let duplicate = act(&mut desk, command, &start)?;
+    assert_eq!(duplicate["token"], updated["token"]);
+    assert_eq!(duplicate["changed"], false);
+    assert!(duplicate["edit_token"].is_null());
+    let prior = reverse(&mut desk, &updated, &updated)?;
+    assert_eq!(prior["score"], moved["score"]);
+    let log = desk.request(&json!({"op":"activity","since":start["token"]}), false)?;
+    assert_eq!(log["changes"][2]["reverses"], updated["token"]);
+    assert_eq!(log["changes"][1]["operation_id"], updated["operation_id"]);
+    assert!(log["changes"][1]["submitted_at"].is_string());
+    Ok(())
+}
+
+#[test]
+fn a_sequence_never_adopts_an_unseen_new_value_as_its_own_starting_point() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut desk, start) = song(dir.path())?;
+    let velocity = |value| {
+        json!({"op":"notes","clip":"keys.1","set":{
+            "key0":note(&start,"keys.1","key0",json!({"velocity":value}))
+        }})
+    };
+    let human = desk.request(
+        &{
+            let mut cmd = velocity(100);
+            cmd["token"] = start["token"].clone();
+            cmd
+        },
+        true,
+    )?;
+    let batch = act(
+        &mut desk,
+        json!({"op":"sequence","operations":[
+            {"op":"track","track":"snare","pan":0.3},
+            {"op":"notes","clip":"keys.1","set":{"key4":note(&start,"keys.1","key4",json!({"velocity":111}))}},
+            velocity(42)
+        ]}),
+        &start,
+    )?;
+    assert_eq!(batch["failed_index"], 2, "{batch}");
+    assert_eq!(batch["receipts"].as_array().unwrap().len(), 2);
+    assert!(batch["stopped"].as_str().unwrap().contains("velocity"));
+    let latest = desk.request(&json!({"op":"inspect"}), false)?;
+    let score = &latest["score"];
+    assert_eq!(score["tracks"]["snare"]["pan"], 0.3);
+    assert_eq!(
+        score["playlist"]["patterns"]["keys.1"]["events"]["key0"]["velocity"],
+        100
+    );
+    assert_eq!(
+        score["playlist"]["patterns"]["keys.1"]["events"]["key4"]["velocity"],
+        111
+    );
+    assert_eq!(latest["token"], batch["token"]);
+    let human_repeat = desk.request(
+        &json!({"op":"notes","token":human["token"],"clip":"keys.1",
+        "set":{"key4":note(&start,"keys.1","key4",json!({"velocity":65}))}}),
+        true,
+    )?;
+    assert_eq!(
+        human_repeat["score"]["playlist"]["patterns"]["keys.1"]["events"]["key4"]["velocity"],
+        65
+    );
+    Ok(())
+}
+
+#[test]
+fn a_rebased_sequence_cannot_retarget_a_replaced_note() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut desk, start) = song(dir.path())?;
+    let removed = act(
+        &mut desk,
+        json!({"op":"notes","clip":"keys.1","remove":["key0"]}),
+        &start,
+    )?;
+    let replacement = note(&start, "keys.1", "key0", json!({}));
+    let restored = act(
+        &mut desk,
+        json!({"op":"notes","clip":"keys.1","set":{"key0":replacement}}),
+        &removed,
+    )?;
+    assert_eq!(start["score"], restored["score"]);
+    let batch = act(
+        &mut desk,
+        json!({"op":"sequence","operations":[
+            {"op":"track","track":"snare","pan":0.3},
+            {"op":"notes","clip":"keys.1","set":{"key0":note(&start,"keys.1","key0",json!({"velocity":65}))}}
+        ]}),
+        &start,
+    )?;
+    assert_eq!(batch["failed_index"], 1, "{batch}");
+    assert!(batch["stopped"].as_str().unwrap().contains("key0"));
+    let latest = desk.request(&json!({"op":"inspect"}), false)?;
+    assert_eq!(
+        latest["score"]["playlist"]["patterns"]["keys.1"]["events"]["key0"],
+        replacement
+    );
+    Ok(())
+}
+
+#[test]
+fn agents_can_protect_the_musical_context_of_an_edit() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut desk, start) = song(dir.path())?;
+    let watch = json!([["playlist", "patterns", "keys.1"], ["tempo"]]);
+    let mut command = json!({"op":"track","track":"snare","pan":0.3,"watch":watch});
+    let changed = act(
+        &mut desk,
+        json!({"op":"notes","clip":"keys.1","set":{
+            "key0":note(&start,"keys.1","key0",json!({"velocity":100}))
+        }}),
+        &start,
+    )?;
+    let error = act(&mut desk, command.clone(), &start).unwrap_err();
+    assert!(error.to_string().contains("keys.1"), "{error:#}");
+    for invalid in [
+        json!(null),
+        json!(["tempo"]),
+        json!([[]]),
+        json!([["missing"]]),
+    ] {
+        command["watch"] = invalid;
+        assert!(act(&mut desk, command.clone(), &changed).is_err());
+    }
+    command["watch"] = watch;
+    let unrelated = act(
+        &mut desk,
+        json!({"op":"track","track":"keys","pan":0.6}),
+        &changed,
+    )?;
+    let accepted = act(&mut desk, command, &changed)?;
+    assert_eq!(accepted["applied_to"], unrelated["token"]);
+    assert_eq!(accepted["score"]["tracks"]["snare"]["pan"], 0.3);
+    Ok(())
+}
+
+#[test]
+fn simultaneous_notes_all_reach_the_song_once_and_a_conflict_rejects_the_whole_edit() -> Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let (mut desk, start) = song(dir.path())?;
+    let barrier = std::sync::Barrier::new(5);
+    let path = desk.path()?;
+    let token = &start["token"];
+    let mut peers = vec![];
+    for _ in 0..5 {
+        let mut peer = Desk::default();
+        peer.request(&json!({"op":"open","path":path}), false)?;
+        peers.push(peer);
+    }
+    std::thread::scope(|threads| {
+        for (i, mut peer) in peers.into_iter().enumerate() {
+            let gate = &barrier;
+            threads.spawn(move || {
+                gate.wait();
+                let result = peer.request(&json!({"op":"notes","token":token,"clip":"keys.1",
+                    "set":{format!("peer{i}"):{"tick":240*i,"pitch":48+i,"velocity":100,"duration":120}}}),false).unwrap();
+                assert_eq!(result["changed"],true);
+            });
+        }
+    });
+    let latest = desk.request(&json!({"op":"inspect"}), false)?;
+    let events = &latest["score"]["playlist"]["patterns"]["keys.1"]["events"];
+    for i in 0..5 {
+        assert_eq!(events[format!("peer{i}")]["pitch"], 48 + i);
+    }
+    assert_eq!(latest["activity"]["changes"].as_array().unwrap().len(), 5);
+    let first = act(
+        &mut desk,
+        json!({"op":"track","track":"keys","pan":0.3}),
+        &latest,
+    )?;
+    let error = act(
+        &mut desk,
+        json!({"op":"edit","edits":[
+            {"path":["tracks","snare","mute"],"value":true},
+            {"path":["tracks","keys","pan"],"value":0.6}
+        ]}),
+        &latest,
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("pan"), "{error:#}");
+    let after = desk.request(&json!({"op":"inspect"}), false)?;
+    assert_eq!(after["score"], first["score"]);
+    assert_eq!(after["token"], first["token"]);
+    Ok(())
+}
+
+#[test]
 fn undo_keeps_a_peers_other_note_in_a_clip() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (mut first, start) = song(dir.path())?;

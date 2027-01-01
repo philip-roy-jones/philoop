@@ -651,6 +651,34 @@ impl Drop for Store {
         }
     }
 }
+/// Acknowledgement persisted atomically with a live or Playlist edit.
+pub fn operation_receipt(path: &Path, id: &str) -> Result<Option<Value>> {
+    lookup_receipt(path, id, None)
+}
+
+fn lookup_receipt(path: &Path, id: &str, expected: Option<&str>) -> Result<Option<Value>> {
+    use rusqlite::OptionalExtension;
+    let mut db = crate::workspace::connect(path, false)?;
+    let tx = db.transaction()?;
+    let (identity, _) = head(&tx)?;
+    ensure!(expected.is_none_or(|i| i == identity), "workspace replaced");
+    Ok(tx
+        .query_row(
+            "SELECT o.sequence,o.action,o.actor,o.target FROM operations o
+         JOIN changes c ON o.sequence=c.sequence AND o.actor=c.actor AND o.edits=c.edits
+         WHERE o.id=?",
+            [id],
+            |r| {
+                Ok(serde_json::json!({
+                    "operation":id, "token":format!("{identity}.{}",r.get::<_,u64>(0)?),
+                    "action":r.get::<_,String>(1)?, "actor":r.get::<_,String>(2)?,
+                    "target":r.get::<_,String>(3)?
+                }))
+            },
+        )
+        .optional()?)
+}
+
 impl Store {
     pub fn enqueue(&self, req: Request) -> bool {
         self.tx
@@ -663,17 +691,7 @@ impl Store {
         }
     }
     pub fn receipt(&self, id: &str) -> Result<Value> {
-        let db = crate::workspace::connect(&self.path, false)?;
-        let tx = db.unchecked_transaction()?;
-        ensure!(head(&tx)?.0 == self.identity, "workspace replaced");
-        let mut q = tx.prepare("SELECT sequence,action,actor,target FROM operations WHERE id=?")?;
-        let mut rows = q.query([id])?;
-        if let Some(r) = rows.next()? {
-            return Ok(
-                serde_json::json!({"operation":id,"token":format!("{}.{}",self.identity,r.get::<_,u64>(0)?),"action":r.get::<_,String>(1)?,"actor":r.get::<_,String>(2)?,"target":r.get::<_,String>(3)?}),
-            );
-        }
-        Ok(Value::Null)
+        Ok(lookup_receipt(&self.path, id, Some(&self.identity))?.unwrap_or(Value::Null))
     }
     pub fn monitor_head(
         &self,

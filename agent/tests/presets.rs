@@ -101,6 +101,25 @@ impl Song {
 }
 
 #[test]
+fn independent_controls_merge_even_when_the_original_plugin_used_defaults() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut song = Song::new(dir.path())?;
+    let before = song.view["token"].clone();
+    let set =
+        |params: Value| json!({"op":"plugin_set","token":before,"track":"lead","params":params});
+    song.edit(set(json!({"filter/cutoff":1250.0})))?;
+    let latest = song.desk.request(&set(json!({"tone/drive":8.0})), false)?;
+    let params = &latest["score"]["instruments"]["lead"]["params"];
+    assert_eq!(params["filter/cutoff"], 1250.0);
+    assert_eq!(params["tone/drive"], 8.0);
+    assert!(song
+        .desk
+        .request(&set(json!({"filter/cutoff":850.0})), false)
+        .is_err());
+    Ok(())
+}
+
+#[test]
 fn standalone_discovery_uses_bundle_data_without_opening_or_executing_the_plugin() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut desk = Desk::default();

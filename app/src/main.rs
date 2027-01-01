@@ -318,6 +318,10 @@ impl Studio {
         let Some(mut ev) = self.bridge.settle(ev) else {
             return;
         };
+        if let Some(message) = ev.recovery_error {
+            self.pages.failed = message;
+            return;
+        }
         if ev.save_finished {
             self.saving = false;
         }
@@ -463,6 +467,7 @@ impl Studio {
             self.song = Some(Arc::new(s));
             if ev.opened {
                 self.restore_sessions(ev.untitled_backup.as_deref());
+                self.restore_edits(ev.interrupted);
             }
             if stop_order {
                 self.stop();

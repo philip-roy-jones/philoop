@@ -369,6 +369,10 @@ pub struct Event {
     pub opened: bool,
     pub reverted: bool,
     pub untitled_backup: Option<PathBuf>,
+    #[serde(skip)]
+    pub interrupted: Vec<Value>,
+    #[serde(skip)]
+    pub recovery_error: Option<String>,
     pub created: Vec<String>,
     pub receipt: Option<Value>,
     #[serde(skip)]
@@ -378,6 +382,7 @@ pub struct Event {
     #[serde(skip)]
     pub save_finished: bool,
     pub session: Option<u64>,
+    pub activity_next: Option<String>,
     #[serde(skip)]
     pub reviewed: bool,
     pub review: Option<Value>,
@@ -419,11 +424,16 @@ pub fn background_command(path: PathBuf) -> Command {
     philoop_engine::helper(path)
 }
 
+enum Work {
+    Request(Value),
+    Backup(philoop::untitled::PendingBackup),
+}
+
 pub struct Bridge {
     writer: Option<std::thread::JoinHandle<()>>,
     pending: usize,
     fence: philoop::harness::Fence,
-    commands: Option<std::sync::mpsc::Sender<Value>>,
+    commands: Option<std::sync::mpsc::Sender<Work>>,
     pub events: Receiver<Event>,
     requested: u64,
     received: u64,
@@ -459,7 +469,7 @@ impl Bridge {
     }
 
     pub fn start(ctx: Context) -> std::io::Result<Self> {
-        let (commands, writer) = channel::<Value>();
+        let (commands, writer) = channel();
         let (tx, events) = channel();
         let desk = philoop::Desk::default();
         let harness = philoop::harness::Harness::default();
@@ -548,8 +558,27 @@ impl Bridge {
         &mut self,
         edit: &crate::pages::PendingEdit,
         token: &str,
+        retry: bool,
+        origin: Option<&str>,
     ) -> std::io::Result<()> {
-        self.submit(edit.request(token))
+        let mut request = edit.request(token);
+        if let Some(origin) = origin {
+            request["preview_origin"] = Value::from(origin);
+        }
+        if retry {
+            request["verify_delivery"] = Value::Bool(true);
+        }
+        self.submit(request)
+    }
+
+    pub fn remember(&self, backup: philoop::untitled::PendingBackup) -> std::io::Result<()> {
+        self.enqueue(Work::Backup(backup))
+    }
+
+    fn enqueue(&self, work: Work) -> std::io::Result<()> {
+        self.commands.as_ref().unwrap().send(work).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "Authoring bridge closed")
+        })
     }
 
     fn submit(&mut self, mut message: Value) -> std::io::Result<()> {
@@ -560,9 +589,7 @@ impl Bridge {
         if message["op"] == "cancel_harness" {
             self.revoke_session(message["session"].as_u64().unwrap_or_default());
         }
-        self.commands.as_ref().unwrap().send(message).map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "Authoring bridge closed")
-        })?;
+        self.enqueue(Work::Request(message))?;
         self.pending += 1;
         if load {
             self.requested += 1;
@@ -571,46 +598,110 @@ impl Bridge {
     }
 }
 
+fn received(desk: &mut philoop::Desk, command: &Value) -> anyhow::Result<Option<Value>> {
+    let Some(id) = command["operation_id"].as_str() else {
+        return Ok(None);
+    };
+    let Some(prior) = philoop_music::operation_receipt(desk.path()?, id)? else {
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        prior["actor"] == "musician",
+        "Another editor owns this edit"
+    );
+    let mut view = desk.request(&serde_json::json!({"op":"refresh"}), true)?;
+    view["receipt"] = serde_json::json!({
+        "op":command["op"], "operation_id":prior["operation"],
+        "base":command["token"], "token":prior["token"],
+        "target":if prior["action"] == "revert" { &prior["target"] } else { &Value::Null },
+        "reversible":true, "path":desk.path()?
+    });
+    view["status"] = Value::from("Recovered saved edit");
+    Ok(Some(view))
+}
+
 fn author(
     mut desk: philoop::Desk,
     mut harness: philoop::harness::Harness,
-    rx: Receiver<Value>,
+    rx: Receiver<Work>,
     tx: std::sync::mpsc::Sender<Event>,
     ctx: Context,
 ) {
-    let emit =
-        |data: Value, command: Option<&Value>, working: Option<philoop::untitled::Working>| {
-            let mut event = match serde_json::from_value::<Event>(data) {
-                Ok(mut event) => {
-                    if event.error.is_some() && event.receipt.is_none() {
-                        event.rejected_preset = command.and_then(preset_window);
-                    }
-                    event
+    let emit = |data: Value,
+                command: Option<&Value>,
+                working: Option<philoop::untitled::Working>| {
+        let mut event = match serde_json::from_value::<Event>(data) {
+            Ok(mut event) => {
+                if event.error.is_some() && event.receipt.is_none() {
+                    event.rejected_preset = command.and_then(preset_window);
                 }
-                Err(e) => Event {
-                    error: Some(format!("Invalid authoring response. {e}")),
-                    ..Default::default()
-                },
-            };
-            event.completed = command.is_some();
-            event.direct = command.is_some_and(|cmd| cmd["direct"] == true);
-            event.refresh = command.is_some_and(|cmd| cmd["op"] == "refresh");
-            event.save_finished = command.is_some_and(|cmd| cmd["op"] == "save_song");
-            event.reviewed = command.is_some_and(|cmd| cmd["op"] == "review");
-            if let Some(cmd) = command {
-                event.session = cmd["session"].as_u64();
+                event
             }
-            event.working = working;
-            let sent = tx.send(event).is_ok();
-            ctx.request_repaint();
-            sent
+            Err(e) => Event {
+                error: Some(format!("Invalid authoring response. {e}")),
+                ..Default::default()
+            },
         };
+        event.completed = command.is_some();
+        event.direct = command.is_some_and(|cmd| cmd["direct"] == true);
+        if let Some(path) = command
+            .filter(|_| event.opened && event.reverted)
+            .and_then(|cmd| cmd["path"].as_str())
+        {
+            match philoop::untitled::interrupted_edits(std::path::Path::new(path)) {
+                Ok(records) => event.interrupted = records,
+                Err(e) => event.error = Some(format!("Could not read interrupted edits. {e:#}")),
+            }
+        }
+        event.refresh = command.is_some_and(|cmd| cmd["op"] == "refresh");
+        event.save_finished = command.is_some_and(|cmd| cmd["op"] == "save_song");
+        event.reviewed = command.is_some_and(|cmd| cmd["op"] == "review");
+        if let Some(cmd) = command {
+            event.session = cmd["session"].as_u64();
+        }
+        event.working = working;
+        let sent = tx.send(event).is_ok();
+        ctx.request_repaint();
+        sent
+    };
     loop {
         let wait = if harness.running() { 50 } else { 160 };
         match rx.recv_timeout(std::time::Duration::from_millis(wait)) {
-            Ok(cmd) => {
+            Ok(Work::Backup(backup)) => {
+                if let Err(error) = backup.write() {
+                    let event = Event {
+                        recovery_error: Some(format!(
+                            "Could not keep pending edits for recovery. {error}"
+                        )),
+                        ..Default::default()
+                    };
+                    if tx.send(event).is_err() {
+                        return;
+                    }
+                    ctx.request_repaint();
+                }
+                continue;
+            }
+            Ok(Work::Request(mut cmd)) => {
+                let retry = cmd
+                    .as_object_mut()
+                    .and_then(|m| m.remove("verify_delivery"))
+                    == Some(Value::Bool(true));
                 let op = cmd["op"].as_str().unwrap_or_default();
-                let response = harness.handle(&mut desk, &cmd);
+                let response = if retry && cmd["direct"] == true {
+                    received(&mut desk, &cmd).and_then(|prior| match prior {
+                        Some(confirmed) => Ok(confirmed),
+                        None => harness.handle(&mut desk, &cmd),
+                    })
+                } else {
+                    harness.handle(&mut desk, &cmd)
+                };
+                let response = match response {
+                    Err(error) if cmd["direct"] == true => {
+                        received(&mut desk, &cmd).ok().flatten().ok_or(error)
+                    }
+                    other => other,
+                };
                 let working = if response.is_ok() {
                     desk.take_working()
                 } else {

@@ -3652,6 +3652,7 @@ dependencies = [
  "egui-phosphor",
  "hound",
  "pact-ui",
+ "percent-encoding",
  "philoop-agent",
  "philoop-engine",
  "philoop-music",

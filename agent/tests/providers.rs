@@ -31,6 +31,7 @@ const CHECKING: &str = "Checking the verse.";
 const FIRST: &str = "I'll listen to the chorus first.";
 const ANSWER: &str = "The chorus is wider now.";
 const CHECK_SESSION: &str = "Check the configured session.";
+const LIVE: &str = "Check for changes while we work.";
 const UNIFIED_SESSION: &str = ".gemini/antigravity-unified-session";
 
 fn provider<'a>(response: &'a Value, id: &str) -> &'a Value {
@@ -348,6 +349,22 @@ fn tool(name: &str) -> Result<()> {
     } else {
         serde_json::from_reader(std::io::stdin())?
     };
+    if request["request"] == LIVE {
+        let label = env::var("PHILOOP_AGENT_SESSION")?;
+        uuid::Uuid::parse_str(&label)?;
+        assert_eq!(
+            env::var_os("PHILOOP_KEEP_TIMING").is_some(),
+            request["keep_timing"] == true
+        );
+        if let Some(activity) = request["listening"].get("activity") {
+            assert_eq!(request["listening"]["spans"], json!([[100, 900]]));
+            assert_eq!(activity["through"], request["expected_token"]);
+        } else {
+            harness::verify_request(&env::current_dir()?.join("song.phlp"), &request)?;
+        }
+        say(name, &label);
+        return Ok(());
+    }
     if request["request"] == CHECK_SESSION {
         harness::verify_request(&env::current_dir()?.join("song.phlp"), &request)?;
         assert!(request.get("permission_mode").is_none());
@@ -550,6 +567,113 @@ fn concurrent_sessions(h: &mut Harness, d: &mut Desk, song: &Path, ask: &Value) 
     );
     assert!(!second.exists() && !h.running());
     fs::remove_file(seen)?;
+    Ok(())
+}
+
+fn live_sessions(h: &mut Harness, d: &mut Desk, ask: &Value, current: &Value) -> Result<()> {
+    let mut live = ask.clone();
+    live["text"] = json!(LIVE);
+    live["session"] = json!(37);
+    let chat_id = uuid::Uuid::new_v4().to_string();
+    live["chat_id"] = json!(chat_id);
+    live["live"] = live.as_object_mut().unwrap().remove("token").unwrap();
+    let review = |h: &mut Harness, d: &mut Desk, cmd: &Value| -> Result<(Value, Value)> {
+        let plan = h.handle(d, cmd)?;
+        let payload: Value = serde_json::from_str(plan["review"]["stdin"].as_str().unwrap())?;
+        harness::verify_request(d.path()?, &payload)?;
+        assert_eq!(
+            payload["keep_timing"],
+            cmd.get("keep_timing").cloned().unwrap_or(json!(true))
+        );
+        let run = json!({"op":"run_harness","session":cmd["session"],"listen":true,
+            "id":plan["review"]["id"],"live":cmd["live"]});
+        Ok((run, payload["listening"]["activity"].clone()))
+    };
+    let launch = |h: &mut Harness, d: &mut Desk, run: &Value| -> Result<Value> {
+        assert_eq!(h.handle(d, run)?["started"], true);
+        let done = finish(h, d)?;
+        assert_eq!(done["success"], true, "{done}");
+        if run.get("live").is_some() {
+            assert!(done["activity_next"].is_string());
+        }
+        Ok(done["reply"].clone())
+    };
+    let (run, updates) = review(h, d, &live)?;
+    assert_eq!(updates["since"], ask["token"]);
+    assert_eq!(updates["next"], current["token"]);
+    assert_eq!(updates["changes"].as_array().unwrap().len(), 1);
+    let later = d.request(
+        &json!({"op":"section","name":"Chorus","token":current["token"],"span":[100,900]}),
+        false,
+    )?;
+    let first = launch(h, d, &run)?;
+    assert_eq!(first.as_str().unwrap().trim(), chat_id);
+    live["live"] = later["token"].clone();
+    live["keep_timing"] = json!(false);
+    let (_, unsent) = review(h, d, &live)?;
+    h.fence().revoke_session(37);
+    let (run, updates) = review(h, d, &live)?;
+    assert_eq!(updates, unsent);
+    assert_eq!(updates["since"], current["token"]);
+    assert_eq!(updates["next"], later["token"]);
+    assert_eq!(launch(h, d, &run)?, first);
+    live.as_object_mut().unwrap().remove("keep_timing");
+    let (run, updates) = review(h, d, &live)?;
+    assert_eq!(updates["changes"], json!([]));
+    assert_eq!(launch(h, d, &run)?, first);
+    let mut pinned = live.clone();
+    pinned.as_object_mut().unwrap().remove("live");
+    pinned.as_object_mut().unwrap().remove("chat_id");
+    pinned["token"] = later["token"].clone();
+    let plan = h.handle(d, &pinned)?;
+    let run = json!({"op":"run_harness","session":37,"listen":true,
+        "id":plan["review"]["id"],"token":later["token"]});
+    assert_eq!(launch(h, d, &run)?, first);
+    let own = philoop_music::project(
+        d.path()?,
+        json!({"op":"edit","expected":later["token"],"actor":format!("agent/{chat_id}"),
+            "edits":[{"path":["regions","Bridge"],"value":[20,850]}]}),
+    )?;
+    let (run, updates) = review(h, d, &live)?;
+    assert_eq!(updates["changes"], json!([]));
+    assert_eq!(updates["next"], own["token"]);
+    assert_eq!(launch(h, d, &run)?, first);
+    let mut reopened = Harness::default().path_only();
+    let mut restored = live.clone();
+    restored["session"] = json!(12);
+    restored["activity_since"] = current["token"].clone();
+    let (run, updates) = review(&mut reopened, d, &restored)?;
+    assert_eq!(updates["since"], current["token"]);
+    assert_eq!(updates["next"], own["token"]);
+    assert_eq!(updates["changes"].as_array().unwrap().len(), 1);
+    assert_eq!(updates["changes"][0]["token"], later["token"]);
+    assert_eq!(launch(&mut reopened, d, &run)?, first);
+    live["session"] = json!(38);
+    live.as_object_mut().unwrap().remove("chat_id");
+    live["activity_since"] = json!("another-song.0");
+    let (run, updates) = review(h, d, &live)?;
+    assert_eq!(updates["since"], later["token"]);
+    assert_eq!(updates["changes"][0]["actor"], format!("agent/{chat_id}"));
+    assert_ne!(launch(h, d, &run)?, first);
+    let mut selected = live.clone();
+    selected.as_object_mut().unwrap().remove("frames");
+    selected["regions"] = json!(["Verse"]);
+    let (run, _) = review(h, d, &selected)?;
+    d.request(
+        &json!({"op":"edit","token":own["token"],"edits":[
+            {"path":["regions","Verse"],"value":[50,950]}]}),
+        false,
+    )?;
+    let err = h.handle(d, &run).unwrap_err();
+    assert!(
+        err.to_string().contains("Selected sections moved"),
+        "{err:#}"
+    );
+    let (mut run, _) = review(h, d, &live)?;
+    run["live"] = json!("another-song.0");
+    assert!(h.handle(d, &run).is_err());
+    live["live"] = run["live"].clone();
+    assert!(h.handle(d, &live).is_err());
     Ok(())
 }
 
@@ -970,11 +1094,12 @@ fn main() -> Result<()> {
     let plan = h.handle(&mut d, &request)?;
     let run =
         json!({"op":"run_harness","token":v["token"],"id":plan["review"]["id"],"listen":true});
-    d.request(
+    let current = d.request(
         &json!({"op":"section","name":"Verse","token":v["token"],"span":[1,900]}),
         false,
     )?;
     assert!(h.handle(&mut d, &run).is_err());
+    live_sessions(&mut h, &mut d, &request, &current)?;
     let original = d.request(
         &json!({"op":"new","path":song.join("main.phlp"),"playlist":true,"bpm":120}),
         false,
@@ -1039,6 +1164,27 @@ fn main() -> Result<()> {
         done["score"]["tracks"]["low"],
         json!({"kind":"instrument","name":"Bass","position":0,"gain":0.3,"pan":0.25})
     );
+    request.as_object_mut().unwrap().remove("token");
+    request["live"] = done["token"].clone();
+    request["session"] = json!(78);
+    request["selection"] = json!({"clip":"riff","events":["x"]});
+    let plan = h.handle(&mut d, &request)?;
+    let deleted = d.request(
+        &json!({"op":"delete_clip","token":done["token"],"clip":"riff"}),
+        false,
+    )?;
+    let failed = h
+        .handle(
+            &mut d,
+            &json!({"op":"run_harness","session":78,"listen":true,
+        "live":deleted["token"],"id":plan["review"]["id"]}),
+        )
+        .unwrap_err();
+    assert!(
+        failed.to_string().contains("Selected clip changed"),
+        "{failed:#}"
+    );
+    assert!(!h.running());
     fs::remove_file(exe("agy"))?;
     fs::remove_file(exe("codex"))?;
     copy("node")?;

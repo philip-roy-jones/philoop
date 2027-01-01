@@ -65,6 +65,74 @@ fn rejects_wrong_destination_and_keeps_the_open_workspace() -> Result<()> {
 }
 
 #[test]
+fn named_sections_follow_the_grid_in_display_and_export_unless_fixed() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut desk = Desk::default();
+    let path = dir.path().join("sections.phlp");
+    let mut view = desk.request(&json!({"op":"new","bpm":120,"path":path}), false)?;
+    for args in [
+        json!({"name":"Verse","span":[96000,192000]}),
+        json!({"name":"Fixed","span":[96000,192000],"fixed":true}),
+        json!({"name":"Legacy","span":[0,96000],"fixed":true}),
+        json!({"name":"Tick","ticks":[960,1920]}),
+        json!({"name":"Beat","span":[{"beat":1},{"beat":2}]}),
+        json!({"name":"Copy","span":"Beat"}),
+    ] {
+        let mut cmd = args;
+        cmd["op"] = json!("section");
+        cmd["token"] = view["token"].clone();
+        view = desk.request(&cmd, false)?;
+    }
+    let old = view["token"].clone();
+    let changed = desk.request(&json!({"op":"tempo","bpm":164,"token":old}), false)?;
+    let updated = desk.request(
+        &json!({"op":"section","name":"Legacy","ticks":[0,3840],"replace":true,"token":old}),
+        false,
+    )?;
+    assert_eq!(updated["applied_to"], changed["token"]);
+    assert!(desk
+        .request(
+            &json!({"op":"section","name":"Stale","span":"Legacy","token":old}),
+            false
+        )
+        .is_err());
+    assert!(desk
+        .request(
+            &json!({"op":"section","name":"Legacy","ticks":[0,1920],"replace":true,"token":old}),
+            false
+        )
+        .is_err());
+    let reopened = desk.request(&json!({"op":"open","path":path}), false)?;
+    let display = desk.request(&json!({"op":"refresh"}), false)?;
+    let beat = |n: u64| philoop_music::beat_frame(&reopened["score"], 48000, &json!(n));
+    for (name, bounds) in [
+        ("Verse", [beat(4)?, beat(8)?]),
+        ("Fixed", [96000, 192000]),
+        ("Legacy", [0, beat(4)?]),
+        ("Tick", [beat(1)?, beat(2)?]),
+        ("Beat", [beat(1)?, beat(2)?]),
+        ("Copy", [beat(1)?, beat(2)?]),
+    ] {
+        assert_eq!(
+            philoop_agent::export_bounds(&reopened, &json!({"regions":[name]}))?,
+            bounds,
+            "{name}"
+        );
+        let shown = display["song"]["regions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["name"] == name)
+            .unwrap();
+        assert_eq!(shown["start"], bounds[0]);
+        assert_eq!(shown["end"], bounds[1]);
+    }
+    let (_, plain) = song(dir.path(), 4)?;
+    assert_eq!(plain["score"]["regions"]["Length"], json!([0, 192000]));
+    Ok(())
+}
+
+#[test]
 fn save_workspace_is_independent_and_preserves_pins() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
