@@ -25,7 +25,26 @@ impl Caller {
         Self::start_in(mcp, None)
     }
     fn start_in(mcp: bool, home: Option<&std::path::Path>) -> Result<Self> {
+        Self::session(mcp, home, None)
+    }
+    fn session(mcp: bool, home: Option<&std::path::Path>, id: Option<uuid::Uuid>) -> Result<Self> {
+        Self::launch(mcp, home, id, false)
+    }
+    fn launch(
+        mcp: bool,
+        home: Option<&std::path::Path>,
+        id: Option<uuid::Uuid>,
+        keep_timing: bool,
+    ) -> Result<Self> {
         let mut cmd = philoop_engine::helper(env!("CARGO_BIN_EXE_philoop-agent"));
+        if keep_timing {
+            cmd.env("PHILOOP_KEEP_TIMING", "1");
+        } else {
+            cmd.env_remove("PHILOOP_KEEP_TIMING");
+        }
+        if let Some(id) = id {
+            cmd.env("PHILOOP_AGENT_SESSION", id.to_string());
+        }
         if let Some(home) = home {
             cmd.env("PHILOOP_HOME", home);
         }
@@ -166,6 +185,201 @@ fn cli_and_mcp_select_and_clear_only_the_requested_plugin_view() -> Result<()> {
             .call(json!({"op":"plugin_view","effect":id,"token":focused["token"],"clear":true}))?;
         assert_eq!(cleared["score"], second["score"]);
         assert_eq!(client.call(inspect)?["active_view"], Value::Null);
+    }
+    Ok(())
+}
+
+#[test]
+fn live_timing_lock_checks_the_result_of_each_write() -> Result<()> {
+    for mcp in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("parts.phlp");
+        let id = Some(uuid::Uuid::new_v4());
+        let mut free = Caller::session(false, None, id)?;
+        let start = free.call(json!({"op":"new","path":path}))?;
+        let tempo = free.call(json!({"op":"tempo","token":start["token"],"bpm":164}))?;
+        let mut part = Caller::launch(mcp, None, id, true)?;
+        part.call(json!({"op":"open","path":path}))?;
+        let t = &tempo["token"];
+        let preview = part.call(json!({"op":"preview_revert","token":t,"target":t}))?;
+        for cmd in [
+            json!({"op":"tempo","token":t,"bpm":92}),
+            json!({"op":"swing","token":t,"swing":0.2}),
+            json!({"op":"edit","token":t,"edits":[{"path":["playlist","swing"],"value":0.25}]}),
+            json!({"op":"arrange","token":t,"edits":[{"path":["meter"],"value":[3,4]}]}),
+            json!({"op":"automation","token":t,"track":"master","parameter":"tempo",
+                "lane":{"mode":"step","points":[[0,120],[960,60]]}}),
+            json!({"op":"undo","token":t,"checked":preview["digest"]}),
+            json!({"op":"revert","token":t,"target":t,"checked":preview["digest"]}),
+        ] {
+            let error = part.call(cmd.clone()).unwrap_err();
+            assert!(
+                error.to_string().contains("Song timing is locked"),
+                "{cmd} {error}"
+            );
+        }
+        assert_eq!(part.call(json!({"op":"inspect"}))?["token"], *t);
+        let added = part.call(
+            json!({"op":"add_track","token":start["token"],"kind":"instrument","id":"piano"}),
+        )?;
+        assert_eq!(added["applied_to"], *t);
+        assert_eq!(added["score"]["tempo"], tempo["score"]["tempo"]);
+        let local = part.call(json!({"op":"sequence","token":added["token"],"operations":[
+            {"op":"track","track":"piano","swing_mix":0.5},{"op":"tempo","bpm":92}]}))?;
+        assert_eq!(local["failed_index"], 1, "{local}");
+        assert_eq!(local["receipts"].as_array().unwrap().len(), 1);
+        assert!(local["stopped"]
+            .as_str()
+            .unwrap()
+            .contains("Song timing is locked"));
+        assert_eq!(
+            part.call(json!({"op":"inspect"}))?["score"]["tempo"],
+            tempo["score"]["tempo"]
+        );
+        let curve = part.call(json!({"op":"add_automation","token":local["token"],"id":"1"}))?;
+        let link = json!({"op":"link_automation","token":curve["token"],"id":"1","track":"master","parameter":"tempo"});
+        let error = part.call(link.clone()).unwrap_err();
+        assert!(
+            error.to_string().contains("Song timing is locked"),
+            "{error}"
+        );
+        free.call(link)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn chats_catch_up_on_unseen_edits_and_keep_independent_undo_stacks() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("shared.phlp");
+    let first = uuid::Uuid::new_v4();
+    let second = uuid::Uuid::new_v4();
+    let mut a = Caller::session(false, None, Some(first))?;
+    let mut b = Caller::session(true, None, Some(second))?;
+    let start = a.call(json!({"op":"new","path":path}))?;
+    b.call(json!({"op":"open","path":path}))?;
+    let speed = a.call(json!({"op":"tempo","token":start["token"],"bpm":130}))?;
+    let info = b.call(json!({"op":"inspect"}))?;
+    assert_eq!(
+        info["activity"]["changes"][0]["actor"],
+        format!("agent/{first}")
+    );
+    assert_eq!(
+        info["activity"]["changes"][0]["summary"][0],
+        "Tempo 130 BPM"
+    );
+    assert_eq!(info["can_undo"], false);
+    assert!(b.call(json!({"op":"inspect"}))?.get("activity").is_none());
+    let swing = b.call(json!({"op":"swing","token":start["token"],"swing":0.2}))?;
+    assert_eq!(swing["applied_to"], speed["token"]);
+    let current = a.call(json!({"op":"inspect"}))?;
+    assert_eq!(current["undo_target"], speed["token"]);
+    assert_eq!(
+        current["activity"]["changes"][0]["actor"],
+        format!("agent/{second}")
+    );
+    assert_eq!(swing["undo_target"], swing["token"]);
+    let proposal =
+        a.call(json!({"op":"preview_revert","token":current["token"],"target":speed["token"]}))?;
+    let reversed =
+        a.call(json!({"op":"undo","token":current["token"],"checked":proposal["digest"]}))?;
+    assert_eq!(reversed["score"]["playlist"]["swing"], 0.2);
+    assert_eq!(reversed["score"]["tempo"], start["score"]["tempo"]);
+    let mut last = reversed["token"].clone();
+    for bpm in 100..122 {
+        let v = a.call(json!({"op":"tempo","token":last,"bpm":bpm}))?;
+        last = v["token"].clone();
+    }
+    let page = b.call(json!({"op":"activity","since":swing["token"]}))?;
+    assert_eq!(page["more"], true);
+    assert_eq!(page["through"], last);
+    assert_eq!(page["changes"].as_array().unwrap().len(), 20);
+    assert_eq!(b.call(json!({"op":"inspect"}))?["activity"], page);
+    a.call(json!({"op":"tempo","token":last,"bpm":148}))?;
+    let rest = b.call(json!({"op":"activity","since":page["next"],"token":page["through"]}))?;
+    assert_eq!(rest["next"], last);
+    assert_eq!(rest["changes"].as_array().unwrap().len(), 3);
+    assert_eq!(rest["more"], false);
+    let tail = b.call(json!({"op":"inspect"}))?;
+    assert_eq!(tail["activity"]["since"], page["next"]);
+    assert_eq!(tail["activity"]["changes"].as_array().unwrap().len(), 4);
+    assert!(b.call(json!({"op":"inspect"}))?.get("activity").is_none());
+    let change = b.call(json!({"op":"changes","since":last}))?;
+    assert_eq!(change["changes"][0]["edits"][0]["value"][0][1], 148);
+    assert!(b
+        .call(json!({"op":"changes","since":last,"token":last}))
+        .is_err());
+    assert!(a
+        .call(json!({"op":"activity","since":"different.0"}))
+        .is_err());
+    Ok(())
+}
+
+#[test]
+fn activity_skips_only_this_chat_and_pages_across_its_own_edits() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("shared.phlp");
+    let chat = uuid::Uuid::new_v4();
+    let peer = uuid::Uuid::new_v4();
+    let mut writer = Caller::session(false, None, Some(chat))?;
+    let mut reader = Caller::session(true, None, Some(chat))?;
+    let mut other = Caller::session(false, None, Some(peer))?;
+    let start = writer.call(json!({"op":"new","path":path}))?;
+    reader.call(json!({"op":"open","path":path}))?;
+    other.call(json!({"op":"open","path":path}))?;
+    let tempo = |client: &mut Caller, base: &Value, bpm: u32| {
+        client.call(json!({"op":"tempo","token":base["token"],"bpm":bpm}))
+    };
+    let first = tempo(&mut writer, &start, 128)?;
+    let own = tempo(&mut writer, &first, 129)?;
+    assert!(reader
+        .call(json!({"op":"inspect"}))?
+        .get("activity")
+        .is_none());
+    let mut head = own.clone();
+    for bpm in 100..120 {
+        head = tempo(&mut other, &head, bpm)?;
+    }
+    let before_gap = head["token"].clone();
+    for i in 0..103 {
+        head = tempo(&mut writer, &head, 120 + i % 2)?;
+    }
+    let after_gap = head["token"].clone();
+    let last = tempo(&mut other, &head, 132)?;
+    let bounded = reader.call(json!({"op":"activity","since":before_gap,"token":after_gap}))?;
+    assert_eq!(bounded["changes"], json!([]));
+    assert_eq!(bounded["next"], after_gap);
+    assert_eq!(bounded["more"], false);
+    let page = reader.call(json!({"op":"inspect"}))?["activity"].clone();
+    assert_eq!(page["since"], own["token"]);
+    assert_eq!(page["next"], after_gap);
+    assert_eq!(page["more"], true);
+    let rows = page["changes"].as_array().unwrap();
+    assert_eq!(rows.len(), 20);
+    assert!(rows
+        .iter()
+        .all(|row| row["actor"] == format!("agent/{peer}")));
+    let mixed = reader.call(json!({"op":"swing","token":after_gap,"swing":0.15}))?;
+    assert_eq!(mixed["activity"]["since"], after_gap);
+    assert_eq!(mixed["activity"]["next"], mixed["token"]);
+    assert_eq!(mixed["activity"]["changes"].as_array().unwrap().len(), 1);
+    assert_eq!(mixed["activity"]["changes"][0]["token"], last["token"]);
+    assert!(reader
+        .call(json!({"op":"inspect"}))?
+        .get("activity")
+        .is_none());
+    for op in ["activity", "changes"] {
+        let mut cmd = json!({"op":op,"since":last["token"]});
+        if op == "activity" {
+            assert!(reader
+                .call(json!({"op":op,"since":last["token"],"include_self":1}))
+                .is_err());
+            assert_eq!(reader.call(cmd.clone())?["changes"], json!([]));
+            cmd["include_self"] = json!(true);
+        }
+        let all = reader.call(cmd)?;
+        assert_eq!(all["changes"][0]["actor"], format!("agent/{chat}"));
+        assert_eq!(all["next"], mixed["token"]);
     }
     Ok(())
 }
@@ -3264,7 +3478,9 @@ fn preset_requests_validate_every_field_before_writing() -> Result<()> {
         let mut peer = Caller::start(!mcp)?;
         peer.call(json!({"op":"open","path":song}))?;
         let valid=peer.call(json!({"op":"plugin_set","track":id,"token":track["token"],"params":{"filter/cutoff":1200}}))?;
-        let before = client.call(json!({"op":"inspect"}))?;
+        let mut before = client.call(json!({"op":"inspect"}))?;
+        let activity = before.as_object_mut().unwrap().remove("activity").unwrap();
+        assert_eq!(activity["next"], valid["token"]);
         let lib = dir.path().join("missing");
         let mut invalid = vec![];
         for params in [

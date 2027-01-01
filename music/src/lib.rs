@@ -21,9 +21,10 @@ pub use arrange::{arrange, beat_frame, span};
 pub use meter::Meter;
 pub use time::{automated_tempo, Clock};
 pub use workspace::{
-    advance_history, apply_edits, copy_workspace, difference, edit_history, inspect_history,
-    mix_graph, project, project_edits, project_with_registry, render, reserve_import,
-    retained_inputs, save_as, track_channels, vacant_workspace, write_stem, Playback, SavedSong,
+    advance_history, apply_edits, copy_workspace, difference, edit_base, edit_history,
+    inspect_history, mix_graph, project, project_edits, project_with_registry, rebase_edits,
+    rebase_score, render, reserve_import, retained_inputs, save_as, track_channels,
+    vacant_workspace, write_stem, ConcurrentEdit, Playback, SavedSong,
 };
 mod audio;
 mod evidence;
@@ -31,6 +32,7 @@ mod meter;
 mod rides;
 mod score;
 mod store;
+pub use store::operation_receipt;
 mod time;
 
 use anyhow::{bail, ensure, Context, Result};

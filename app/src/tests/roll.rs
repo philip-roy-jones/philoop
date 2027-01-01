@@ -1068,7 +1068,7 @@ fn a_peers_hit_survives_a_press_started_on_an_empty_cell() {
 }
 
 #[test]
-fn a_peer_between_receipts_cannot_receive_our_queued_tail() {
+fn a_peer_between_receipts_keeps_their_hit_and_our_independent_queued_hits() {
     let mut d = roll("kick.1");
     let (tx, rx) = std::sync::mpsc::channel();
     let original = std::mem::replace(&mut d.app.bridge.events, rx);
@@ -1094,20 +1094,115 @@ fn a_peer_between_receipts_cannot_receive_our_queued_tail() {
     d.app.bridge.events = original;
     pages::saved(&mut d);
     assert_eq!(events(&d, "kick.1")["peer"].velocity, 111);
-    assert_eq!(events(&d, "kick.1").len(), 5);
-    assert_eq!(d.app.pages.history(true).as_deref(), token.as_str());
-    assert_eq!(d.app.unconfirmed.len(), 2);
-    assert!(d.app.display_status().contains("Check edits"));
+    assert_eq!(events(&d, "kick.1").len(), 7);
+    assert_eq!(d.app.pages.history(true), Some(pages::token(&d)));
+    assert!(d.app.unconfirmed.is_empty());
     assert_eq!(
         philoop::snapshot(&path, None).unwrap()["token"],
-        peer["token"]
+        pages::token(&d)
     );
-    assert!(d.draw_frame(vec![], true));
-    assert!(d.app.dialog == Dialog::Recovery);
-    d.key(Key::Escape, Modifiers::NONE);
-    tap_kick(&mut d, 5);
+    for count in (4..7).rev() {
+        undo(&mut d);
+        assert_eq!(events(&d, "kick.1").len(), count);
+        assert_eq!(events(&d, "kick.1")["peer"].velocity, 111);
+    }
+}
+
+#[test]
+fn a_queued_lane_change_keeps_a_peers_move_after_an_earlier_edit_rebases() {
+    let mut d = keys();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let original = std::mem::replace(&mut d.app.bridge.events, rx);
+    let mut clip = data(&d).score["playlist"]["placements"]["keys.1"].clone();
+    let tick = clip["tick"].as_u64().unwrap() + STEP;
+    clip["row"] = json!(12);
+    for (name, tick) in [("Earlier", 240), ("Later", 480)] {
+        assert!(d.app.edit(Edit::Marker { name, tick }));
+    }
+    assert!(d.app.edit(json!({"op":"arrange","edits":[
+        {"path":["playlist","placements","keys.1"],"value":clip}
+    ]})));
+    let first = original.recv_timeout(Duration::from_secs(10)).unwrap();
+    fixtures::edit(
+        &d.workspace(),
+        json!([{
+            "path":["playlist","placements","keys.1","tick"],"value":tick
+        }]),
+    )
+    .unwrap();
+    tx.send(first).unwrap();
+    d.frame(vec![]);
+    d.app.bridge.events = original;
     pages::saved(&mut d);
-    assert_eq!(events(&d, "kick.1").len(), 6);
+    assert!(d.app.unconfirmed.is_empty(), "{}", d.app.pages.failed);
+    let placed = &data(&d).score["playlist"]["placements"]["keys.1"];
+    assert_eq!(placed["tick"], tick);
+    assert_eq!(placed["row"], 12);
+    undo(&mut d);
+    assert_eq!(
+        data(&d).score["playlist"]["placements"]["keys.1"]["tick"],
+        tick
+    );
+}
+
+#[test]
+fn a_queued_lane_change_cannot_target_a_clip_recreated_during_the_wait() {
+    let mut d = keys();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let original = std::mem::replace(&mut d.app.bridge.events, rx);
+    let path = json!(["playlist", "placements", "keys.1"]);
+    let clip = data(&d).score["playlist"]["placements"]["keys.1"].clone();
+    let mut moved = clip.clone();
+    moved["row"] = json!(12);
+    for (name, tick) in [("Earlier", 240), ("Later", 480)] {
+        assert!(d.app.edit(Edit::Marker { name, tick }));
+    }
+    assert!(d
+        .app
+        .edit(json!({"op":"arrange","edits":[{"path":path,"value":moved}]})));
+    let first = original.recv_timeout(Duration::from_secs(10)).unwrap();
+    let other = json!(["playlist", "placements", "temporary"]);
+    fixtures::edit(
+        &d.workspace(),
+        json!([{"path":path},{"path":other,"value":clip}]),
+    )
+    .unwrap();
+    fixtures::edit(
+        &d.workspace(),
+        json!([{"path":other},{"path":path,"value":clip}]),
+    )
+    .unwrap();
+    tx.send(first).unwrap();
+    d.frame(vec![]);
+    d.app.bridge.events = original;
+    d.wait(|s| !s.bridge.unsettled() && !s.pages.needs_refresh && !s.reloading);
+    assert_eq!(d.app.unconfirmed.len(), 1);
+    assert_eq!(data(&d).score["playlist"]["placements"]["keys.1"], clip);
+}
+
+#[test]
+fn a_lost_acknowledgement_recovers_the_original_hit_and_receipt_once() {
+    let mut d = roll("kick.1");
+    let initial = events(&d, "kick.1").len();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let original = std::mem::replace(&mut d.app.bridge.events, rx);
+    tap_kick(&mut d, 1);
+    let mut first = original.recv_timeout(Duration::from_secs(10)).unwrap();
+    let receipt = first.receipt.take().unwrap();
+    let id = receipt["operation_id"].as_str().unwrap();
+    let saved = philoop_music::operation_receipt(&d.workspace(), id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved["token"], receipt["token"]);
+    tx.send(first).unwrap();
+    d.frame(vec![]);
+    d.app.bridge.events = original;
+    pages::saved(&mut d);
+    assert_eq!(events(&d, "kick.1").len(), initial + 1);
+    assert_eq!(token(&d), receipt["token"]);
+    assert!(d.app.unconfirmed.is_empty());
+    undo(&mut d);
+    assert_eq!(events(&d, "kick.1").len(), initial);
 }
 
 #[test]

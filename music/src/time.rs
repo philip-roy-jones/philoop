@@ -148,6 +148,33 @@ pub fn automated_tempo(score: &Value) -> Result<Option<Value>> {
 }
 
 #[test]
+fn section_edges_follow_exact_meter_and_tempo_boundaries_without_rounding_into_bars() -> Result<()>
+{
+    let mut score = json!({"tempo":[[0,98.125],[6,143]],"meter":[7,8],"playlist":{}});
+    let clock = Clock::new(48000, u64::MAX, &score)?;
+    let start = clock.tick_frame(3360)?;
+    let end = clock.tick_frame(10080)?;
+    let frames = json!([start, end]);
+    let section = clock.section_span(&score, &frames, false)?;
+    assert_eq!(clock.span(&score, &section)?, [start, end]);
+    assert_eq!(clock.section_span(&score, &frames, true)?, frames);
+    for offset in [json!([start + 1, end]), json!([start, end - 1])] {
+        assert_eq!(clock.section_span(&score, &offset, false)?, offset);
+    }
+    score["regions"] = json!({"Legacy":frames,"Verse":section});
+    assert_eq!(clock.section_span(&score, &json!("Legacy"), false)?, frames);
+    assert_eq!(clock.section_span(&score, &json!("Verse"), false)?, section);
+    score["tempo"] = json!([[0, 164]]);
+    let changed = Clock::new(48000, u64::MAX, &score)?;
+    assert_eq!(changed.span(&score, &json!("Legacy"))?, [start, end]);
+    assert_eq!(
+        changed.span(&score, &json!("Verse"))?,
+        [changed.tick_frame(3360)?, changed.tick_frame(10080)?]
+    );
+    Ok(())
+}
+
+#[test]
 fn tempo_curve_uses_the_same_clock_for_drawing_and_playback() -> Result<()> {
     let mut score = json!({"tempo":[[0,120]],"playlist":{"automation":{"backing":{"tempo":{
         "points":[[960,120],[1920,60],[2880,120]]
@@ -217,14 +244,37 @@ impl Clock {
     /// position on the grid keeps it through any number of changes.
     pub fn follow(&self, frame: u64, next: &Clock) -> Result<u64> {
         let beat = self.beat_at(frame);
-        let ppq = Q::from_integer(crate::playlist::PPQ.into());
-        let tick = (&beat * &ppq).round() / &ppq;
-        let beat = if self.frame_at(&tick)? == frame {
-            tick
-        } else {
-            beat
-        };
-        next.frame_at(&beat)
+        let tick = self.on_grid(frame, &beat, 1)?;
+        next.frame_at(tick.as_ref().unwrap_or(&beat))
+    }
+    fn on_grid(&self, frame: u64, beat: &Q, ticks: u64) -> Result<Option<Q>> {
+        let unit = Q::new(ticks.into(), crate::playlist::PPQ.into());
+        let nearest = (beat / &unit).round() * &unit;
+        Ok((self.frame_at(&nearest)? == frame).then_some(nearest))
+    }
+    /// Keep explicit beat positions and the units of any copied section.
+    /// A new Playlist range drawn exactly between two bar lines follows
+    /// those beats through tempo changes. Never snap an off-grid endpoint.
+    pub fn section_span(&self, score: &Value, value: &Value, fixed: bool) -> Result<Value> {
+        let frames = self.span(score, value)?;
+        if fixed {
+            return Ok(json!(frames));
+        }
+        if let Some(name) = value.as_str() {
+            return Ok(score["regions"][name].clone());
+        }
+        if score["playlist"].is_object() && value[0].is_u64() && value[1].is_u64() {
+            let bar = crate::Meter::read(score)?.bar();
+            let mut bounds = vec![];
+            for frame in frames {
+                let Some(beat) = self.on_grid(frame, &self.beat_at(frame), bar)? else {
+                    return Ok(value.clone());
+                };
+                bounds.push(json!({"beat":format!("{}/{}",beat.numer(),beat.denom())}));
+            }
+            return Ok(Value::Array(bounds));
+        }
+        Ok(value.clone())
     }
     /// Resolve a frame or beat position without rebuilding the tempo map.
     pub fn position(&self, value: &Value) -> Result<u64> {

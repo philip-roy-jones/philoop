@@ -5,14 +5,30 @@ use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub(crate) struct Saves {
-    commands: VecDeque<PendingEdit>,
-    lineage: VecDeque<String>,
+    pub(super) commands: VecDeque<PendingEdit>,
+    pub(super) lineage: VecDeque<String>,
     started: Option<Instant>,
     riding: bool,
     preview_from: Option<usize>,
+    verifying: bool,
+    original: Option<Value>,
+    preview_origin: Option<String>,
 }
 
 impl Saves {
+    fn waiting_for_receipt(&self, token: &str) -> bool {
+        let Some((song, observed)) = token.rsplit_once('.') else {
+            return false;
+        };
+        let Some((expected, final_sequence)) = self.lineage.back().and_then(|s| s.rsplit_once('.'))
+        else {
+            return false;
+        };
+        song == expected
+            && matches!((observed.parse::<u64>(), final_sequence.parse::<u64>()),
+            (Ok(observed), Ok(final_sequence)) if observed < final_sequence)
+    }
+
     pub(crate) fn mixer_only(&self) -> bool {
         self.riding
             && self
@@ -31,6 +47,60 @@ impl Saves {
 
     pub(crate) fn progress(&self) -> Option<&'static str> {
         self.slow().then_some("Still saving edits…")
+    }
+
+    /// A receipt can include another editor's changes that were never in our
+    /// optimistic preview. Check the next command against what we actually saw.
+    fn check_next(&mut self, last: &PendingEdit, receipt: &Value, song: &Song) -> Result<()> {
+        let data = song
+            .pages
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Missing Playlist"))?;
+        let before = self.original.take();
+        let sequence = |v: &Value| v.as_str()?.rsplit_once('.')?.1.parse::<u64>().ok();
+        let crossed = receipt["token"] != song.token
+            || receipt["token"] != receipt["base"]
+                && (receipt["reversible"] != true
+                    || sequence(&receipt["base"]).and_then(|i| i.checked_add(1))
+                        != sequence(&receipt["token"]));
+        if crossed && self.preview_origin.is_none() {
+            self.preview_origin = Some(
+                receipt["base"]
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("Missing preview revision"))?
+                    .to_owned(),
+            );
+        }
+        if self.preview_origin.is_none() {
+            self.original = Some(data.score.clone());
+            return Ok(());
+        }
+        let next = self.commands.front_mut().unwrap();
+        anyhow::ensure!(
+            last.previewable() && next.previewable(),
+            "Review the updated song before continuing this edit."
+        );
+        let before = before.ok_or_else(|| anyhow::anyhow!("Missing earlier Playlist"))?;
+        let plan = |score: &Value, command: &Value| {
+            let clock = philoop_music::Clock::new(data.clock.rate(), u64::MAX, score)?;
+            philoop::ArrangementEdit::plan(score, &clock, command)
+        };
+        let seen = philoop_music::project_edits(&before, &plan(&before, &last.command)?.edits)?;
+        let expected = plan(&seen, &next.command)?;
+        let edits =
+            philoop_music::rebase_score(&seen, &data.score, &expected.edits, &next.command)?;
+        let merged = philoop_music::project_edits(&data.score, &edits)?;
+        let current = plan(&data.score, &next.command)?;
+        if philoop_music::project_edits(&data.score, &current.edits)? != merged {
+            anyhow::ensure!(
+                matches!(next.command["op"].as_str(), Some("notes" | "arrange"))
+                    && !edits.is_empty(),
+                "Review the changed selection before continuing this edit."
+            );
+            next.delivery = Some(json!({"op":"arrange","edits":edits}));
+        }
+        self.original = Some(seen);
+        Ok(())
     }
 }
 
@@ -103,6 +173,38 @@ impl Editor {
 }
 
 impl Studio {
+    pub(super) fn retry_edit(&mut self, index: usize) {
+        let entry = &self.unconfirmed[index];
+        let (Some(song), Some(base), Some(id), Ok(mut edit)) = (
+            self.song.as_ref(),
+            entry["base"].as_str(),
+            entry["operation_id"].as_str(),
+            PendingEdit::new(entry["edit"].clone()),
+        ) else {
+            return;
+        };
+        if self.pending()
+            || self.pages.needs_refresh
+            || self.reloading
+            || self.opening()
+            || self.gesture.is_some()
+            || entry["retry"] != true
+            || entry["workspace"] != json!(song.workspace)
+            || self.control.as_ref().is_none_or(|c| c.blocked || !c.ready)
+        {
+            return;
+        }
+        let saves = &mut self.pages.saves;
+        saves.lineage.push_back(base.to_owned());
+        saves.verifying = true;
+        id.clone_into(&mut edit.id);
+        saves.commands.push_back(edit);
+        self.unconfirmed.remove(index);
+        self.pages.failed.clear();
+        self.keep_recovery();
+        self.dispatch_page();
+    }
+
     pub(crate) fn edit<'a>(&mut self, edit: impl Into<Edit<'a>>) -> bool {
         let edit = edit.into();
         let Edit::Control(control) = edit else {
@@ -165,9 +267,11 @@ impl Studio {
         {
             if edit.kind == EditKind::File {
                 self.unconfirmed.push(
-                    json!({"workspace":song.workspace,"base":song.token,"edit":edit.command}),
+                    json!({"workspace":song.workspace,"base":song.token,"edit":edit.command,"operation_id":edit.id,"retry":true,
+                           "reason":"The editor was still catching up when the file was selected."}),
                 );
                 self.pages.failed = "Edit not applied. See FILE › Review unconfirmed edits.".into();
+                self.keep_recovery();
             }
             self.status =
                 "Waiting for the current revision. Try this edit again when it finishes.".into();
@@ -177,12 +281,17 @@ impl Studio {
             saves.lineage.push_back(song.token.clone());
         }
         let first = saves.commands.is_empty();
+        if first {
+            saves.original = Some(pages.score.clone());
+            saves.preview_origin = None;
+        }
         self.pages.failed.clear();
         if edit.previewable() {
             saves.preview_from.get_or_insert(saves.commands.len());
         }
         saves.riding |= edit.kind == EditKind::Control;
         saves.commands.push_back(edit);
+        self.keep_recovery();
         if first {
             self.dispatch_page();
         }
@@ -194,7 +303,12 @@ impl Studio {
         let edit = saves.commands.front().unwrap();
         let token = saves.lineage.back().unwrap();
         saves.started.get_or_insert_with(Instant::now);
-        if let Err(e) = self.bridge.send_edit(edit, token) {
+        if let Err(e) = self.bridge.send_edit(
+            edit,
+            token,
+            saves.verifying,
+            saves.preview_origin.as_deref(),
+        ) {
             self.reject_pages(e.to_string());
         }
     }
@@ -229,12 +343,16 @@ impl Studio {
             self.stop();
         }
         let song = self.song.as_ref().unwrap();
-        for edit in saves.commands {
+        for (i, edit) in saves.commands.into_iter().enumerate() {
             self.unconfirmed.push(
-                json!({"workspace":song.workspace,"base":saves.lineage.back(),"edit":edit.command}),
+                json!({"workspace":song.workspace,"base":saves.lineage.back(),"edit":edit.command,
+                       "operation_id":edit.id,
+                       "retry":i == 0 && saves.preview_origin.is_none() && edit.delivery.is_none(),
+                       "reason":if i == 0 { &error } else { "Waiting for the preceding edit." }}),
             );
         }
         self.pages.failed = format!("Check edits in FILE › Review unconfirmed edits. {error}");
+        self.keep_recovery();
         self.refresh_projection();
     }
 
@@ -245,7 +363,21 @@ impl Studio {
             r["base"] == json!(self.pages.saves.lineage.back())
                 && r["path"] == json!(song.workspace)
                 && r["token"].is_string()
+                && self
+                    .pages
+                    .saves
+                    .commands
+                    .front()
+                    .is_some_and(|c| r["operation_id"] == c.id)
         }) else {
+            if ev.error.is_none()
+                && !self.pages.saves.verifying
+                && !self.pages.saves.commands.is_empty()
+            {
+                self.pages.saves.verifying = true;
+                self.dispatch_page();
+                return false;
+            }
             self.reject_pages(
                 ev.error
                     .take()
@@ -255,7 +387,9 @@ impl Studio {
         };
         self.pages.record(&receipt);
         let saves = &mut self.pages.saves;
-        if saves.commands.pop_front().is_some_and(|c| !c.previewable()) {
+        let last = saves.commands.pop_front().unwrap();
+        saves.verifying = false;
+        if !last.previewable() {
             self.pages.cancel_drag();
         }
         let saves = &mut self.pages.saves;
@@ -273,9 +407,20 @@ impl Studio {
                 self.reject_pages("Session unavailable. Reopen the song before editing.".into());
                 return false;
             }
+            let prepared = ev
+                .song
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("Missing updated Playlist"))
+                .and_then(|song| saves.check_next(&last, &receipt, song));
+            if let Err(e) = prepared {
+                self.reject_pages(format!("{e:#}"));
+                return false;
+            }
             self.dispatch_page();
             return false;
         }
+        saves.original = None;
+        self.keep_recovery();
         let Some(next) = &mut ev.song else {
             self.reject_pages("Saved, but the score was missing from the reply.".into());
             return false;
@@ -307,7 +452,7 @@ impl Studio {
                 }
                 self.resume_pending_play();
             }
-        } else if saves.commands.is_empty() {
+        } else if saves.commands.is_empty() && !saves.waiting_for_receipt(token) {
             *saves = Saves::default();
             self.send_ride(editor::Ride::reject());
             self.stop();
@@ -451,6 +596,8 @@ mod tests {
         let control = PendingEdit {
             kind: EditKind::Control,
             command: json!({"op":"track","track":"keys","gain":0.8}),
+            id: uuid::Uuid::now_v7().to_string(),
+            delivery: None,
         };
         saves.commands.push_back(control);
         assert!(!saves.mixer_only());
@@ -495,7 +642,15 @@ mod tests {
     #[test]
     fn only_the_save_queue_supplies_revision_and_dispatch_fields() {
         let command = json!({"op":"notes","clip":"keys.1","remove":["first"]});
-        for field in ["token", "direct", "gesture", "preview"] {
+        for field in [
+            "token",
+            "direct",
+            "gesture",
+            "preview",
+            "operation_id",
+            "verify_delivery",
+            "preview_origin",
+        ] {
             let mut forged = command.clone();
             forged[field] = json!(true);
             assert!(PendingEdit::new(forged).is_err(), "{field}");
@@ -504,6 +659,10 @@ mod tests {
         let request = edit.request("current");
         assert_eq!(request["token"], "current");
         assert_eq!(request["direct"], true);
+        assert_eq!(
+            request["operation_id"],
+            edit.request("updated")["operation_id"]
+        );
         assert_eq!(edit.command, command);
     }
 }

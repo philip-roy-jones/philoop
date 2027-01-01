@@ -133,7 +133,8 @@ impl Desk {
                 );
             }
             self.check_monitor_replacement()?;
-            let mut session = music::Session::open_native(&path, "agent", music::Stop::default())?;
+            let mut session =
+                music::Session::open_native(&path, &self.agent.0, music::Stop::default())?;
             let state = session.status();
             ensure!(state["token"] == token, "stale workspace token");
             let mut play = json!({"op":"play","epoch":state["epoch"]});
@@ -245,7 +246,11 @@ impl Desk {
                     m.problem.is_none(),
                     "Check monitor_status for pending edits and rejection details"
                 );
-                let mut saved = snapshot(&path, Some(field(&m.session.status(), "token")?))?;
+                let mut saved = inspect_as(
+                    &path,
+                    Some(field(&m.session.status(), "token")?),
+                    &self.agent.0,
+                )?;
                 saved["changed"] = json!(receipt["operation"].is_string());
                 saved["edit_token"] = if receipt["operation"].is_string() {
                     saved["token"].clone()

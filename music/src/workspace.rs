@@ -7,6 +7,8 @@ mod preview;
 pub use preview::mix_graph;
 mod layout;
 mod playback;
+mod rebase;
+pub use rebase::{edit_base, rebase_edits, rebase_score};
 pub(crate) mod reversal;
 pub use reversal::{advance_history, edit_history};
 mod revision;
@@ -332,7 +334,7 @@ fn read_base(path: &Path, shift: i64) -> Result<(Value, Value, Value)> {
 }
 
 fn read_checkpoint(path: &Path, shift: i64, actor: Option<&str>) -> Result<(Value, Value, Value)> {
-    let state = read_state(path, shift, actor, None, Access::Read)?;
+    let state = read_state(path, shift, actor, None, Access::Read, None)?;
     Ok((state.view, state.pins, state.base))
 }
 
@@ -344,8 +346,9 @@ pub fn inspect_history(
     actor: Option<&str>,
 ) -> Result<(Value, Option<[Vec<String>; 2]>)> {
     let path = path.canonicalize()?;
-    let state =
-        store::retry_journal(|| read_state(&path, 0, Some("agent"), Some(actor), Access::Read))?;
+    let state = store::retry_journal(|| {
+        read_state(&path, 0, Some("agent"), Some(actor), Access::Read, None)
+    })?;
     Ok((state.view, state.history))
 }
 
@@ -355,6 +358,7 @@ fn read_state(
     actor: Option<&str>,
     history_actor: Option<Option<&str>>,
     access: Access,
+    expected: Option<&str>,
 ) -> Result<Checkpoint> {
     let mut db = admission::open(path, access)?;
     let tx = db.transaction()?;
@@ -366,9 +370,14 @@ fn read_state(
         pins,
         position,
         end,
-    } = admission::verify(&tx, shift)?;
-    let token = format!("{id}.{last}");
-    let actions = reversal::describe(&tx, &score, actor, shift)?;
+    } = admission::verify_at(&tx, shift, expected)?;
+    let head = format!("{id}.{last}");
+    let token = expected.unwrap_or(&head);
+    let actions = if token == head {
+        reversal::describe(&tx, &score, actor, shift)?
+    } else {
+        None
+    };
     let history = match history_actor {
         Some(owner) if score.get("playlist").is_some() => {
             Some(reversal::stacks(&tx, &id, last, owner)?)
@@ -388,9 +397,11 @@ fn read_state(
     let mut v = view(p, files)?;
     v["token"] = json!(token);
     v["schema"] = json!(store::SCHEMA);
-    v["can_undo"] = json!(position > 0);
-    v["can_redo"] = json!(position < end);
-    reversal::availability(&mut v, actions);
+    if token == head {
+        v["can_undo"] = json!(position > 0);
+        v["can_redo"] = json!(position < end);
+        reversal::availability(&mut v, actions);
+    }
     Ok(Checkpoint {
         view: v,
         pins,
@@ -402,7 +413,7 @@ pub(crate) fn load(path: &Path, access: Access) -> Result<Value> {
     let path = path.canonicalize()?;
     let Checkpoint {
         view: mut v, base, ..
-    } = store::retry_journal(|| read_state(&path, 0, None, None, access))?;
+    } = store::retry_journal(|| read_state(&path, 0, None, None, access, None))?;
     import(&mut v, &root(&path)?)?;
     v["floor"] = json!(crate::length::floor(&base["project"])?);
     Ok(v)
@@ -543,16 +554,37 @@ pub(crate) fn reserve(path: &Path) -> Result<std::fs::File> {
         options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
     }
     let file = options.open(name)?;
-    file.try_lock()
-        .context("Song is being saved. Try again or use Save As.")?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            bail!(ConcurrentEdit(
+                "Song is being saved. Try again or use Save As."
+            ))
+        }
+        Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+    }
     Ok(file)
 }
 
+/// A writer advanced the song or still holds its reservation. Only a caller
+/// able to check an edit against the new song can safely retry it.
+#[derive(Debug)]
+pub struct ConcurrentEdit(&'static str);
+
+impl ConcurrentEdit {
+    const STALE: Self = Self("stale workspace token");
+}
+
+impl std::fmt::Display for ConcurrentEdit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for ConcurrentEdit {}
+
 fn exact(v: &Value, r: &Value) -> Result<()> {
-    ensure!(
-        v["token"] == string(r, "expected")?,
-        "stale workspace token"
-    );
+    ensure!(v["token"] == string(r, "expected")?, ConcurrentEdit::STALE);
     Ok(())
 }
 fn save(
@@ -569,7 +601,26 @@ fn save(
     let _reservation = reserve(&path.canonicalize()?)?;
     let mut db = connect(path, true)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    ensure!(token(&tx)? == r["expected"], "stale workspace token");
+    ensure!(token(&tx)? == r["expected"], ConcurrentEdit::STALE);
+    let operation = r
+        .get("operation_id")
+        .map(|_| string(r, "operation_id"))
+        .transpose()?;
+    if let Some(id) = operation {
+        ensure!(
+            v["score"].get("playlist").is_some()
+                && uuid::Uuid::try_parse(id).is_ok_and(|uuid| uuid.to_string() == id),
+            "Expected a Playlist operation UUID"
+        );
+        ensure!(
+            !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM operations WHERE id=?)",
+                [id],
+                |row| row.get::<_, bool>(0)
+            )?,
+            "This operation was already committed"
+        );
+    }
     if shift == 0 && edits.is_empty() {
         let mut unchanged = v.clone();
         unchanged["changed"] = json!(false);
@@ -655,6 +706,20 @@ fn save(
         }
         result["reversible"] = json!(true);
     }
+    if let Some(id) = operation {
+        let action = string(r, "op")?;
+        let target = r["target"].as_str().unwrap_or(id);
+        ensure!(
+            tx.execute(
+                "INSERT INTO operations(id,sequence,actor,action,target,edits,inverse)
+                 SELECT ?,c.sequence,c.actor,?,?,c.edits,i.inverse FROM changes c
+                 JOIN sound_inverses i USING(sequence) WHERE c.sequence=?",
+                params![id, action, target, seq + 1],
+            )? == 1,
+            "Could not verify the edit receipt"
+        );
+        result["operation_id"] = json!(id);
+    }
     result["token"] = json!(format!("{id}.{}", seq + 1));
     result["edit_token"] = result["token"].clone();
     result["changed"] = json!(true);
@@ -669,6 +734,43 @@ fn save(
     reversal::availability(&mut result, actions);
     tx.commit()?;
     Ok(result)
+}
+
+fn check_timing(request: &Value, before: &Value, after: &Value) -> Result<()> {
+    if request["keep_timing"] != true {
+        return Ok(());
+    }
+    fn linked_tempo(score: &Value) -> Option<(&str, &Value, &Value)> {
+        score["playlist"]["curves"]
+            .as_object()?
+            .iter()
+            .find_map(|(id, curve)| {
+                curve["targets"]
+                    .get("backing/tempo")
+                    .map(|_| (id.as_str(), &curve["lane"], &curve["unplaced"]))
+            })
+    }
+    ensure!(
+        ["/tempo", "/meter", "/playlist/swing", "/playlist/automation/backing/tempo"]
+            .iter()
+            .all(|path| crate::score::same(before.pointer(path), after.pointer(path)))
+            && linked_tempo(before) == linked_tempo(after),
+        "Song timing is locked for this request. Keep tempo, meter and main swing unchanged. Adjust notes or the instrument's swing_mix instead."
+    );
+    Ok(())
+}
+
+#[test]
+fn timing_lock_protects_unplaced_tempo_points_but_allows_other_links() {
+    let request = json!({"keep_timing":true});
+    let mut score = json!({"playlist":{"curves":{"1":{
+        "targets":{"backing/tempo":{}}, "lane":{"points":[]}, "unplaced":{"points":[[0,0.5]]}
+    }}}});
+    let current = score.clone();
+    score["playlist"]["curves"]["1"]["targets"]["piano/gain"] = json!({});
+    assert!(check_timing(&request, &current, &score).is_ok());
+    score["playlist"]["curves"]["1"]["unplaced"]["points"][0][1] = json!(0.8);
+    assert!(check_timing(&request, &current, &score).is_err());
 }
 
 fn change(path: &Path, r: &Value, registry: Registry, op: &str) -> Result<Value> {
@@ -711,7 +813,14 @@ fn change(path: &Path, r: &Value, registry: Registry, op: &str) -> Result<Value>
             ensure!(
                 object(r)?.keys().all(|k| matches!(
                     k.as_str(),
-                    "op" | "expected" | "target" | "actor" | "checked" | "playable" | "gesture"
+                    "op" | "expected"
+                        | "target"
+                        | "actor"
+                        | "checked"
+                        | "playable"
+                        | "gesture"
+                        | "keep_timing"
+                        | "operation_id"
                 )),
                 "revert accepts only a receipt, not extra edits"
             );
@@ -767,6 +876,7 @@ fn change(path: &Path, r: &Value, registry: Registry, op: &str) -> Result<Value>
             revision::check_pact_edits(&v["score"], &raw, &dir, &files)?;
         }
         let mut next = view(p, files)?;
+        check_timing(r, &v["score"], &next["score"])?;
         edits = difference(&v["score"], &next["score"]);
         if reversing || raw.get("playlist").is_some() || reversal::controls(&edits, &raw) {
             inverse = Some(difference(&next["score"], &v["score"]));
@@ -780,6 +890,7 @@ fn change(path: &Path, r: &Value, registry: Registry, op: &str) -> Result<Value>
     } else {
         let (prior, _) = read(path, 0)?;
         exact(&prior, r)?;
+        check_timing(r, &prior["score"], &v["score"])?;
         edits = difference(&prior["score"], &v["score"]);
     }
     if let Some(checked) = r.get("checked") {
@@ -1041,12 +1152,20 @@ fn history_request(path: &Path, r: &Value) -> Result<Value> {
         return Ok(json!({"token":token}));
     }
     if r["op"] == "changes" {
+        if let Some(expected) = r.get("expected") {
+            ensure!(expected == &token, ConcurrentEdit::STALE);
+        }
         let since = string(r, "since")?
             .strip_prefix(&format!("{id}."))
             .context("different workspace")?
             .parse::<u64>()?;
         ensure!(since <= last, "future token");
-        let mut stmt=tx.prepare("SELECT sequence,action,actor,gesture,edits FROM changes WHERE sequence>? ORDER BY sequence LIMIT 100")?;
+        let mut stmt = tx.prepare(
+            "SELECT c.sequence,c.action,c.actor,c.gesture,c.edits,o.id,r.target
+             FROM changes c LEFT JOIN operations o USING(sequence)
+             LEFT JOIN playlist_reversals r USING(sequence)
+             WHERE c.sequence>? ORDER BY c.sequence LIMIT 100",
+        )?;
         let mut rows = stmt.query([since])?;
         let mut changes = vec![];
         let mut position = since;
@@ -1054,7 +1173,14 @@ fn history_request(path: &Path, r: &Value) -> Result<Value> {
             position += 1;
             ensure!(row.get::<_, u64>(0)? == position, "history gap");
             let edits: Value = serde_json::from_str(&row.get::<_, String>(4)?)?;
-            changes.push(json!({"sequence":position,"action":row.get::<_,String>(1)?,"actor":row.get::<_,String>(2)?,"gesture":row.get::<_,Option<String>>(3)?,"edits":edits}));
+            let mut change = json!({"sequence":position,"action":row.get::<_,String>(1)?,"actor":row.get::<_,String>(2)?,"gesture":row.get::<_,Option<String>>(3)?,"edits":edits});
+            if let Some(operation) = row.get::<_, Option<String>>(5)? {
+                change["operation_id"] = json!(operation);
+            }
+            if let Some(target) = row.get::<_, Option<u64>>(6)? {
+                change["reverses"] = json!(format!("{id}.{target}"));
+            }
+            changes.push(change);
         }
         ensure!(position == last || changes.len() == 100, "missing history");
         return Ok(json!({"token":token,"next":format!("{id}.{position}"),"changes":changes}));
