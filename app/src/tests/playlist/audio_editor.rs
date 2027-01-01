@@ -122,6 +122,7 @@ fn pasting_cut_audio_follows_source_changes_and_preserves_each_trim_and_lane() {
     d.key(Key::X, Modifiers::COMMAND);
     settle(&mut d, &old);
     assert!(data(&d).view.audio.is_empty());
+    assert_eq!(d.app.editor.clipboard.audio_clips.len(), 2);
     let next = d.dir.path().join("Lead.wav");
     wav(&next, 72000, 0.4);
     let old = token(&d);
@@ -133,6 +134,7 @@ fn pasting_cut_audio_follows_source_changes_and_preserves_each_trim_and_lane() {
         .edit(json!({"op":"audio_source","track":track,"speed":2.0,"reverse":true,"pan":0.25}));
     settle(&mut d, &old);
     d.tap(ruler(&d, 2. * TICKS));
+    assert!(data(&d).score["takes"]["Lead"].is_string());
     let old = token(&d);
     d.key(Key::V, Modifiers::COMMAND);
     settle(&mut d, &old);

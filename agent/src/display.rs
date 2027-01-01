@@ -195,7 +195,7 @@ pub fn song(path: &Path, view: &Value) -> Result<Value> {
     let pages = if playlist {
         let mut data = json!({"score":{"playlist":score["playlist"],"tracks":score["tracks"],"regions":score["regions"],"clips":score["clips"]},
             "clock":[rate, u64::MAX, grid_tempo]});
-        for key in ["meter", "tempo"] {
+        for key in ["meter", "tempo", "takes"] {
             if let Some(v) = score.get(key) {
                 data["score"][key] = v.clone();
             }
