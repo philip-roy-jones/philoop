@@ -139,7 +139,9 @@ fn bars(
             .or_insert_with(|| Pattern {
                 name: name.into(),
                 events: events.clone(),
+                parts: Default::default(),
                 color: None,
+                ..Default::default()
             });
         list.placements.insert(
             id,

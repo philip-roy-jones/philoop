@@ -1,4 +1,5 @@
 use crate::automation::Lane;
+use crate::parameter::Mixer;
 use crate::time::Clock;
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
@@ -69,6 +70,10 @@ pub(crate) fn automation_frames(
             }
             lane.points = points;
             lane.bends = bends;
+            let param = match param.strip_prefix("send:") {
+                Some(dst) => Mixer::Output(dst).key(),
+                None => param,
+            };
             result
                 .entry(track.clone())
                 .or_default()
@@ -92,7 +97,7 @@ fn automation_preserves_beat_slopes_through_tempo_changes() -> Result<()> {
         [(0, 0.), (24000, 0.5), (72000, 1.)]
     );
     assert_eq!(lanes["backing"]["gain"].value(48000), Some(0.75));
-    let curved = &lanes["backing"]["send:bus"];
+    let curved = &lanes["backing"]["output:bus"];
     assert_eq!(curved.bends, BTreeMap::from([(0, 0.375), (24000, 0.375)]));
     for (frame, fraction) in [(12000, 0.25), (24000, 0.5), (48000, 0.75)] {
         let expected = philoop_engine::automation::bend_fraction(fraction, 0.75);
@@ -121,10 +126,14 @@ pub(crate) fn track_field(key: &str, playlist: bool) -> bool {
                 key,
                 "kind"
                     | "position"
+                    | "insert"
                     | "folded"
                     | "output"
                     | "sends"
                     | "pre_sends"
+                    | "outputs"
+                    | "pre_outputs"
+                    | "group"
                     | "cut_self"
                     | "cut_by"
                     | "swing_mix"
@@ -240,9 +249,93 @@ impl Layout {
     }
 }
 
+/// Time-varying routing is applied after the shared instrument processor.
+/// A destination can take pre-fader audio in one clip and post-fader in another.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub(crate) enum TapKind {
+    Track,
+    LegacyDry,
+    Pattern(bool),
+}
+
+pub(crate) struct OutputTap {
+    pub dst: String,
+    pub pre: bool,
+    pub gain: f64,
+    pub kind: TapKind,
+    pub gate: Option<Arc<Lane>>,
+}
+
+#[derive(PartialEq)]
+struct PatternOutputs {
+    inherit: Arc<Lane>,
+    levels: BTreeMap<(String, bool), Arc<Lane>>,
+}
+
+impl PatternOutputs {
+    fn compile(raw: &Value, clock: &Clock) -> Result<BTreeMap<String, Self>> {
+        use crate::automation::Mode;
+        use crate::mixer::{has_pattern_outputs, pattern_timeline};
+        let mut result = BTreeMap::new();
+        if !has_pattern_outputs(raw) {
+            return Ok(result);
+        }
+        let list = crate::playlist::Playlist::read(raw)?;
+        let step = |initial| Lane {
+            mode: Mode::Step,
+            points: vec![(0, initial)],
+            ..Default::default()
+        };
+        for (id, changes) in pattern_timeline(&list) {
+            let mut inherit = step(1.);
+            let mut levels = BTreeMap::<(&str, bool), Lane>::new();
+            let mut previous = BTreeMap::new();
+            for (tick, pattern) in changes {
+                let at = clock.tick_frame(tick)?;
+                let inherited = if pattern.outputs.is_none() { 1. } else { 0. };
+                if inherit.points.last().unwrap().1 != inherited {
+                    inherit.set(at, inherited);
+                }
+                let active: BTreeMap<_, _> = pattern
+                    .outputs
+                    .iter()
+                    .flatten()
+                    .map(|(dst, gain)| ((dst.as_str(), pattern.pre_outputs.contains(dst)), *gain))
+                    .collect();
+                for key in previous.keys().filter(|k| !active.contains_key(*k)) {
+                    levels.get_mut(key).unwrap().set(at, 0.);
+                }
+                for (&key, &gain) in &active {
+                    if previous.get(&key) != Some(&gain) {
+                        levels.entry(key).or_insert_with(|| step(0.)).set(at, gain);
+                    }
+                }
+                previous = active;
+            }
+            let levels = levels
+                .into_iter()
+                .map(|((dst, pre), lane)| ((dst.to_owned(), pre), Arc::new(lane)))
+                .collect();
+            result.insert(
+                id.to_owned(),
+                Self {
+                    inherit: Arc::new(inherit),
+                    levels,
+                },
+            );
+        }
+        Ok(result)
+    }
+
+    fn inherited(&self) -> bool {
+        self.inherit.points.len() > 1 || self.inherit.points[0].1 != 0.
+    }
+}
+
 pub struct Score {
     pub(crate) rides: crate::rides::Rides,
     pub(crate) automation: Automation,
+    pattern_outputs: BTreeMap<String, PatternOutputs>,
     pub(crate) sampler_notes: crate::playlist::SamplerNotes,
     pub raw: Value,
     omitted_maps: [bool; 2],
@@ -303,8 +396,10 @@ pub(crate) fn visual(e: &Value) -> bool {
     let seg = |i: usize| p.get(i).and_then(Value::as_str);
     match (seg(0), seg(1), p.len()) {
         (Some("playlist"), Some("order"), 2) => true,
-        (Some("playlist"), Some("markers"), 2..=3) => true,
+        (Some("playlist"), Some("markers" | "graph_positions"), 2..=3) => true,
         (Some("playlist"), Some("patterns"), 4) => matches!(seg(3), Some("name" | "color")),
+        (Some("playlist"), Some("placements"), 4) => seg(3) == Some("row"),
+        (Some("clips"), Some(_), 3) => seg(2) == Some("row"),
         (Some("tracks"), Some(id), 3) => {
             id != "backing" && matches!(seg(2), Some("position" | "folded"))
         }
@@ -419,6 +514,7 @@ impl Score {
         let mut sampler_notes = Default::default();
         let (muted_clips, automation) =
             crate::playlist::expand(&mut raw, &clock, frames, &mut sampler_notes)?;
+        let pattern_outputs = PatternOutputs::compile(&raw, &clock)?;
         let silenced = crate::mixer::silenced(&raw);
         let pan_law = if raw.get("playlist").is_some() {
             raw["playlist"]
@@ -431,6 +527,7 @@ impl Score {
         Ok(Self {
             rides: Default::default(),
             automation,
+            pattern_outputs,
             sampler_notes,
             omitted_maps,
             layout: Layout::new(data["layout"].take(), &raw)?,
@@ -548,6 +645,65 @@ impl Score {
 
     pub(crate) fn effective_send_gain(&self, src: &str, dst: &str, base: f64) -> f32 {
         self.rides.level("sends", src, dst, base).max(0.0) as f32
+    }
+
+    /// Keep the original parallel path untouched on tracks without MIDI overrides.
+    pub(crate) fn parallel_dry(&self, id: &str) -> Option<&str> {
+        if self.pattern_outputs.contains_key(id) {
+            None
+        } else {
+            crate::mixer::parallel_dry(&self.raw, id)
+        }
+    }
+
+    pub(crate) fn output_taps(&self, id: &str) -> Vec<OutputTap> {
+        let schedule = self.pattern_outputs.get(id);
+        let mut taps = vec![];
+        if schedule.is_none_or(PatternOutputs::inherited) {
+            let pre = crate::mixer::pre_outputs(&self.raw, id);
+            let gate = schedule.map(|s| s.inherit.clone());
+            if let (Some(_), Some(dst)) = (schedule, crate::mixer::parallel_dry(&self.raw, id)) {
+                taps.push(OutputTap {
+                    dst: dst.into(),
+                    pre: false,
+                    gain: 1.,
+                    kind: TapKind::LegacyDry,
+                    gate: gate.clone(),
+                });
+            }
+            for (dst, gain) in crate::mixer::controlled_outputs(&self.raw, id) {
+                taps.push(OutputTap {
+                    pre: pre.contains(&dst),
+                    dst,
+                    gain,
+                    kind: TapKind::Track,
+                    gate: gate.clone(),
+                });
+            }
+        }
+        if let Some(schedule) = schedule {
+            for ((dst, pre), level) in &schedule.levels {
+                taps.push(OutputTap {
+                    dst: dst.clone(),
+                    pre: *pre,
+                    gain: 1.,
+                    kind: TapKind::Pattern(*pre),
+                    gate: Some(level.clone()),
+                });
+            }
+        }
+        taps
+    }
+
+    /// An automated implicit Master connection also needs a controlled tap.
+    pub(crate) fn routed(&self) -> bool {
+        self.raw["playlist"].is_object()
+            && (crate::mixer::routed(&self.raw)
+                || self.automation.values().any(|lanes| {
+                    lanes
+                        .keys()
+                        .any(|key| matches!(Mixer::parse(key), Some(Mixer::Output(_))))
+                }))
     }
 
     pub(crate) fn pre_send_gain(&self, src: &str, dst: &str, base: f64) -> f32 {
@@ -706,15 +862,31 @@ impl Score {
         if !playlist {
             return (!keys.is_empty()).then_some(keys);
         }
-        if self.track_ids() != next.track_ids()
-            || crate::mixer::routed(&self.raw) != crate::mixer::routed(&next.raw)
-        {
+        if self.track_ids() != next.track_ids() || self.routed() != next.routed() {
             return None;
+        }
+        if self.pattern_outputs != next.pattern_outputs {
+            if !self.pattern_outputs.keys().eq(next.pattern_outputs.keys()) {
+                return None;
+            }
+            for (track, schedule) in &self.pattern_outputs {
+                let after = &next.pattern_outputs[track];
+                if schedule == after {
+                    continue;
+                }
+                if schedule.inherited() != after.inherited()
+                    || !schedule.levels.keys().eq(after.levels.keys())
+                {
+                    return None;
+                }
+                keys.insert(("sends".into(), track.clone()));
+            }
         }
         for track in self.track_ids() {
             if self.automation.get(track) != next.automation.get(track) {
                 let rebuild = |(name, _): &(&String, &Arc<Lane>)| {
-                    !matches!(name.as_str(), "gain" | "pan") && !name.starts_with("send:")
+                    !matches!(name.as_str(), "gain" | "pan")
+                        && !matches!(Mixer::parse(name), Some(Mixer::Output(_)))
                 };
                 let before = self
                     .automation
@@ -733,32 +905,24 @@ impl Score {
                 }
                 keys.insert(("automation".into(), track.into()));
             }
-            if track != "backing" {
-                let old_sends: BTreeSet<&str> = self.raw["tracks"][track]["sends"]
-                    .as_object()
-                    .into_iter()
-                    .flatten()
-                    .map(|(k, _)| k.as_str())
-                    .collect();
-                let new_sends: BTreeSet<&str> = next.raw["tracks"][track]["sends"]
-                    .as_object()
-                    .into_iter()
-                    .flatten()
-                    .map(|(k, _)| k.as_str())
-                    .collect();
-                if crate::mixer::track_output(&self.raw, track)
-                    != crate::mixer::track_output(&next.raw, track)
-                    || old_sends != new_sends
-                {
-                    return None;
-                }
-            }
             let old = &self.raw["tracks"][track];
             let new = &next.raw["tracks"][track];
             if old["instruments"] != new["instruments"] || old["kind"] != new["kind"] {
                 return None;
             }
-            if old["sends"] != new["sends"] || old["pre_sends"] != new["pre_sends"] {
+            if ["output", "sends", "pre_sends", "outputs", "pre_outputs"]
+                .iter()
+                .any(|field| old.get(*field) != new.get(*field))
+            {
+                if old["output"] != new["output"]
+                    || !crate::mixer::controlled_outputs(&self.raw, track)
+                        .keys()
+                        .eq(crate::mixer::controlled_outputs(&next.raw, track).keys())
+                    || crate::mixer::parallel_dry(&self.raw, track)
+                        != crate::mixer::parallel_dry(&next.raw, track)
+                {
+                    return None;
+                }
                 keys.insert(("sends".into(), track.into()));
             }
             if [
@@ -940,10 +1104,11 @@ impl Score {
                 || (v["sampler"] == true && matches!(k.as_str(), "sampler_stop" | "sampler_swap"))
                 || (matches!(
                     k.as_str(),
-                    "sampler" | "mute" | "group" | "color" | "reverse"
+                    "sampler" | "mute" | "group" | "color" | "reverse" | "row"
                 ) && raw["playlist"].is_object())),
             "unknown clip field"
         );
+        crate::playlist::clip_row(v)?;
         let take = v["take"].as_str().context("take")?;
         ensure!(raw["takes"][take].is_string(), "unknown take {take}");
         if let Some(track) = v.get("track") {
@@ -1008,6 +1173,12 @@ impl Score {
         );
         let p = edit["path"].as_array().unwrap();
         let (kind, id) = (p[0].as_str().unwrap(), p[1].as_str().unwrap());
+        if kind == "clips" && visual(edit) {
+            ensure!(
+                self.raw["playlist"].is_object(),
+                "Clip rows require a Playlist"
+            );
+        }
         if self.raw.get("playlist").is_some() && matches!(kind, "clips" | "notes") {
             ensure!(!crate::playlist::generated(id), "Edit the source clip");
             ensure!(
@@ -1159,7 +1330,8 @@ impl Score {
 
 fn timed_edit(e: &Value) -> bool {
     let p = &e["path"];
-    matches!(p[0].as_str(), Some("notes" | "clips" | "regions"))
+    matches!(p[0].as_str(), Some("notes" | "regions"))
+        || (p[0] == "clips" && p[2] != "row")
         || (p[0] == "playlist" && p[1] == "markers")
 }
 

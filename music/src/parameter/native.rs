@@ -130,7 +130,7 @@ controls!(Slot {
 pub enum Mixer<'a> {
     Track(Strip),
     Eq(usize, EqField),
-    Send(&'a str),
+    Output(&'a str),
     Slot(&'a str, Slot),
 }
 
@@ -139,8 +139,11 @@ impl<'a> Mixer<'a> {
         if let Some(field) = Strip::parse(key) {
             return Some(Self::Track(field));
         }
-        if let Some(bus) = key.strip_prefix("send:") {
-            return (!bus.is_empty()).then_some(Self::Send(bus));
+        if let Some(bus) = key
+            .strip_prefix("output:")
+            .or_else(|| key.strip_prefix("send:"))
+        {
+            return (!bus.is_empty()).then_some(Self::Output(bus));
         }
         if let Some((id, field)) = crate::automation::slot_target(key) {
             return Some(Self::Slot(id, Slot::parse(field)?));
@@ -159,7 +162,7 @@ impl<'a> Mixer<'a> {
         match self {
             Self::Track(field) => field.key().into(),
             Self::Eq(i, field) => format!("eq/{i}/{}", field.key()),
-            Self::Send(id) => format!("send:{id}"),
+            Self::Output(id) => format!("output:{id}"),
             Self::Slot(id, field) => format!("slot/{id}/{}", field.key()),
         }
     }
@@ -172,7 +175,7 @@ impl<'a> Mixer<'a> {
                 ..EqField::Hz.scale()
             },
             Self::Eq(_, field) => field.scale(),
-            Self::Send(_) => Strip::Gain.scale(),
+            Self::Output(_) => Strip::Gain.scale(),
             Self::Slot(_, field) => field.scale(),
         }
     }
@@ -181,7 +184,7 @@ impl<'a> Mixer<'a> {
         match self {
             Self::Track(field) => json!(["tracks", track, field.key()]),
             Self::Eq(i, field) => json!(["tracks", track, "eq", i.to_string(), field.key()]),
-            Self::Send(bus) => json!(["tracks", track, "sends", bus]),
+            Self::Output(bus) => json!(["tracks", track, "outputs", bus]),
             Self::Slot(effect, field) => json!(["playlist", "fx", effect, field.key()]),
         }
     }
@@ -197,7 +200,7 @@ impl<'a> Mixer<'a> {
             Self::Eq(i, field) => {
                 json!({"op":"track_eq","track":track,"band":i,(field.key()):value})
             }
-            Self::Send(bus) => json!({"op":"send","track":track,"to":bus,"gain":value}),
+            Self::Output(bus) => json!({"op":"connect","track":track,"to":bus,"gain":value}),
             Self::Slot(effect, Slot::Mix) => json!({"op":"effect_mix","effect":effect,"mix":value}),
             Self::Slot(effect, Slot::Bypass) => {
                 json!({"op":"route_effect","track":track,"effect":effect,"connected":value==false})

@@ -200,7 +200,7 @@ pub(crate) fn resolve(
             let p = &edit["path"];
             ensure!(
                 !(p[0]=="playlist" && p[1]=="patterns" && p[2].as_str().is_some_and(|id|reattach.contains(id))
-                && (p[3].is_null() || p[3] == "events")),
+                && (p[3].is_null() || p[3] == "events" || p[3] == "parts" || p[3] == "track")),
                 "sound reversal conflict at sequence {pos}. Undo the later note edit before linking this clip to those notes again"
             );
             let overlap = (1..=k.len()).any(|n| keys.contains(&k[..n]))

@@ -337,13 +337,10 @@ fn tracks_and_master_play_live_as_rendered() -> Result<()> {
     )?;
     assert_eq!(quiet, fresh);
     let muted = variant(dir, &song, "muted", mute(&["hat"]))?;
-    let hatless = variant(
-        dir,
-        &song,
-        "hatless",
-        json!([{"path":["playlist","placements","hat.1"]},
-            {"path":["playlist","placements","hat.2"]}]),
-    )?;
+    let list = Playlist::read(&song["score"])?;
+    let mut cuts = list.delete_clip_edits("hat.1")?;
+    cuts.extend(list.delete_clip_edits("hat.2")?);
+    let hatless = variant(dir, &song, "hatless", json!(cuts))?;
     assert_ne!(muted, fresh);
     assert_eq!(muted, hatless);
     let solo = variant(
@@ -842,9 +839,16 @@ fn a_feedback_loop_is_refused_untouched() -> Result<()> {
     )
     .is_err());
     assert_eq!(project(&db, json!({"op":"inspect"}))?["token"], v["token"]);
-    let error = playlist::send_edits(&v["score"], "group", "drums", None, None, false)
-        .unwrap_err()
-        .to_string();
+    let error = playlist::connect_edits(
+        &v["score"],
+        "group",
+        &playlist::ConnectionChange {
+            to: Some("drums".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap_err()
+    .to_string();
     assert!(error.contains("feedback loop"), "{error}");
     Ok(())
 }
@@ -886,10 +890,28 @@ fn sends_mutes_and_solos_change_live_as_fresh_renders() -> Result<()> {
     )?;
     settle(&mut s)?;
     heard.extend(s.pull(30000)?);
-    let drums = playlist::send_edits(&saved()?, "drums", "verb", None, Some(false), false)?;
+    let drums = playlist::connect_edits(
+        &saved()?,
+        "drums",
+        &playlist::ConnectionChange {
+            to: Some("verb".into()),
+            pre: Some(false),
+            ..Default::default()
+        },
+    )?
+    .1;
     peer(&mut s, drums)?;
     heard.extend(s.pull(30000)?);
-    let bass = playlist::send_edits(&saved()?, "bass", "verb", Some(0.8), None, false)?;
+    let bass = playlist::connect_edits(
+        &saved()?,
+        "bass",
+        &playlist::ConnectionChange {
+            to: Some("verb".into()),
+            gain: Some(0.8),
+            ..Default::default()
+        },
+    )?
+    .1;
     peer(&mut s, bass)?;
     heard.extend(s.pull(40000)?);
     commit(
@@ -1614,6 +1636,55 @@ fn songs_with_an_earlier_playlist_are_refused_untouched() -> Result<()> {
 }
 
 #[test]
+fn multi_instrument_midi_clip_keeps_each_sampler_independent_in_playback_and_export() -> Result<()>
+{
+    let _render = RENDERS.shared();
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("parts.phlp");
+    let low = wav(dir.path(), "low.wav", [0.25; 3000])?;
+    let high = wav(dir.path(), "high.wav", [-0.125; 3000])?;
+    let song = json!({
+        "files":{"low.wav":low,"high.wav":high},
+        "score":{
+            "tempo":[[0,120]],
+            "tracks":{"low":track("instrument","Low",0),"high":track("instrument","High",1)},
+            "takes":{"Low":"low.wav","High":"high.wav"},
+            "playlist":{
+                "samplers":{"low":{"take":"Low","frames":3000},"high":{"take":"High","frames":3000}},
+                "patterns":{"chord":{"name":"Chord","events":{"a":note(0,240,60,127)},
+                    "parts":{"high":{"a":note(60,240,60,127)}}}},
+                "placements":{"a":{"pattern":"chord","tick":0,"track":"low"}}
+            }
+        }
+    });
+    let v = create(&db, &song)?;
+    let audio = hear(&db, &v)?;
+    assert_eq!(audio[100], [0.25; 2]);
+    assert_eq!(audio[1600], [0.125; 2]);
+    assert_eq!(audio[3200], [-0.125; 2]);
+    assert_eq!(audio[4500], [0.; 2]);
+    let batch = render_batch(dir.path(), &v, BAR as usize)?;
+    assert_eq!(audio[..batch.len()], batch);
+    let mut live = Session::open_native(&db, "musician", Stop::default())?;
+    live.prepare(128, Output::Manual, Registry::default())?;
+    live.command(json!({"op":"play","epoch":0}))?;
+    assert_eq!(live.pull(4608)?, audio[..4608]);
+    let score = &song["score"];
+    let edits = Playlist::read(score)?.part_note_edits(
+        score,
+        "a",
+        Some("high"),
+        &Default::default(),
+        &["a".into()],
+    )?;
+    let low_only = edit(&db, &v, json!(edits))?;
+    let solo = hear(&db, &low_only)?;
+    assert_eq!(solo[1600], [0.25; 2]);
+    assert_eq!(solo[3200], [0.; 2]);
+    Ok(())
+}
+
+#[test]
 fn sampler_knob_preview_latches_at_the_next_hit_and_cancel_restores_saved_lanes() -> Result<()> {
     let _render = RENDERS.shared();
     let dir = tempfile::tempdir()?;
@@ -1910,7 +1981,7 @@ fn trim_slice_mute_swing_and_a_reversed_sampler() -> Result<()> {
 }
 
 #[test]
-fn adding_or_swapping_a_send_on_an_already_routed_target_rebuilds_live_playback() -> Result<()> {
+fn legacy_duplicate_connections_and_target_swaps_rebuild_live_playback() -> Result<()> {
     let _render = RENDERS.shared();
     let dir = tempfile::tempdir()?;
     let db = dir.path().join("song.phlp");
@@ -1920,7 +1991,7 @@ fn adding_or_swapping_a_send_on_an_already_routed_target_rebuilds_live_playback(
     s.prepare(128, Output::Manual, Registry::default())?;
     s.command(json!({"op": "play", "epoch": 0}))?;
     s.pull(4800)?;
-    let add_send = playlist::send_edits(&v["score"], "kick", "drums", Some(0.5), None, false)?;
+    let add_send = vec![json!({"path":["tracks","kick","sends"],"value":{"drums":0.5}})];
     let v2 = edit(&db, &v, json!(add_send))?;
     let start = std::time::Instant::now();
     while s.status()["token"] != v2["token"] {

@@ -1,9 +1,9 @@
 use super::*;
-use crate::controls::{self, Fader, Knob, Light, Meter, Toggle, GREEN, ORANGE, RED};
+use crate::controls::{self, Fader, Knob, Light, Meter, GREEN, ORANGE, RED};
 use philoop::{FxSlotView, Strip, TrackView};
 use philoop_music::parameter::{Mixer as Binding, Slot as SlotField, Strip as StripField};
 use philoop_music::playlist::{
-    EqBand, Kind, Routes, EQ_MAX_DB, EQ_MAX_HZ, EQ_MIN_HZ, FX_SLOTS, MAX_DELAY_SAMPLES,
+    EqBand, Kind, EQ_MAX_DB, EQ_MAX_HZ, EQ_MIN_HZ, FX_SLOTS, MAX_DELAY_SAMPLES,
 };
 use std::f32::consts::FRAC_PI_2;
 
@@ -14,8 +14,6 @@ const STRIP_WIDE: f32 = 62.;
 const SEP_BAR: f32 = 8.;
 const BAR: f32 = 9.;
 const HEAD: f32 = 18.;
-const GROUP_STEP: f32 = 7.;
-const GROUP_SPACE: f32 = 42.;
 const FOOT: f32 = 27.;
 const VISIBLE_SLOTS: usize = 10;
 pub(super) const EFFECTS: [(&str, &str); 2] = [("gain", "Gain"), ("lowpass", "Lowpass")];
@@ -36,36 +34,25 @@ pub(crate) struct State {
     slot_drag: Option<(String, usize)>,
     delay_dialog: Option<(String, String, bool)>,
     selected_offset: Option<f32>,
-    hidden: BTreeSet<String>,
+    source: Option<String>,
+    pub(super) pending_insert: Option<String>,
     pub(super) drops: Vec<(Rect, String, Option<usize>)>,
-    pub(super) empty: Option<Rect>,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Route {
-    Output,
-    Send,
+pub(super) fn inserts(d: &Pages) -> impl Iterator<Item = &TrackView> {
+    d.view.tracks.iter().filter(|t| t.kind == Kind::Bus)
 }
 
-struct StripDrag(String);
-
-fn track<'a>(d: &'a Pages, key: &str) -> Option<&'a TrackView> {
+pub(super) fn track<'a>(d: &'a Pages, key: &str) -> Option<&'a TrackView> {
     d.view.tracks.iter().find(|t| t.id == key)
 }
 
-fn visible_tracks(d: &Pages) -> impl Iterator<Item = &TrackView> {
-    let mut folded_depth = None;
-    d.view.tracks.iter().filter(move |t| {
-        if folded_depth.is_some_and(|depth| t.depth > depth) {
-            return false;
-        }
-        folded_depth = t.folded.then_some(t.depth);
-        true
-    })
-}
-
-fn strip_number(t: Option<&TrackView>) -> String {
-    t.map_or_else(|| "M".into(), |t| (t.index + 1).to_string())
+fn strip_label(t: Option<&TrackView>) -> &'static str {
+    match t {
+        None => "M",
+        Some(t) if t.kind == Kind::Bus => ph::SLIDERS_HORIZONTAL,
+        Some(_) => "SRC",
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -248,7 +235,7 @@ fn italic(ui: &Ui, text: &str, size: f32, color: Color32) -> Arc<Galley> {
     ui.fonts(|f| f.layout_job(job))
 }
 
-fn field(p: &Painter, r: Rect, glyph: &str, text: &str, quiet: bool) {
+fn field(p: &Painter, r: Rect, glyph: &str, text: &str) {
     p.label(
         pos2(r.left() + 9., r.center().y),
         Align2::CENTER_CENTER,
@@ -264,7 +251,7 @@ fn field(p: &Painter, r: Rect, glyph: &str, text: &str, quiet: bool) {
         Align2::LEFT_CENTER,
         text,
         12.5,
-        if quiet { QUIET } else { WHITE },
+        WHITE,
     );
 }
 
@@ -427,13 +414,44 @@ impl Studio {
                 ..Default::default()
             };
         }
-        self.mixer_follow_folds(d);
+        if let Some(id) = self.editor.mixer.pending_insert.take() {
+            if track(d, &id).is_some() {
+                self.select_track(&id);
+            } else if self.pending() || self.pages.saves.active() {
+                self.editor.mixer.pending_insert = Some(id);
+            }
+        }
+    }
+
+    pub(crate) fn inspect_mixer(&mut self, id: &str) {
+        self.editor.mixer.source = Some(id.into());
+        self.editor.mixer.inspector_hidden = false;
+        self.select_track(id);
+        self.show_pane(Pane::Mixer);
     }
 
     pub(super) fn mixer(&mut self, ui: &mut Ui, bar: &mut TitleBar, s: &Song, d: &Pages) {
         self.editor.mixer.drops.clear();
-        self.editor.mixer.empty = None;
-        bar.title(format!("Mixer - {}", track_name(d, &self.editor.track)));
+        if self.editor.mixer.source.as_ref() != Some(&self.editor.track) {
+            self.editor.mixer.source = None;
+        }
+        let selected = track(d, &self.editor.track);
+        bar.title(format!(
+            "Mixer - {}",
+            selected.map_or("Master", |t| t.name.as_str())
+        ));
+        let routing = bar.tool(
+            ph::GRAPH,
+            "Routing   F8",
+            self.editor.windows.is_visible(&Win::Routing),
+        );
+        self.pages.probe("mixer-routing", routing.rect.center());
+        if routing.clicked() {
+            self.toggle_window(Win::Routing);
+        }
+        if routing.hovered() {
+            self.hint("Routing   F8");
+        }
         let insp_tool = bar.tool(
             ph::SLIDERS_HORIZONTAL,
             "Toggle track inspector   Ctrl+Enter (right-click swaps side)",
@@ -466,7 +484,7 @@ impl Studio {
         }
 
         bar.menu(|ui| {
-            if let Some(t) = track(d, &self.editor.track) {
+            if let Some(t) = selected {
                 let rename = ui.button("Rename & color…");
                 self.pages.probe("mixer-menu-rename", rename.rect.center());
                 if rename.clicked() {
@@ -497,8 +515,9 @@ impl Studio {
                 ui.close_menu();
             }
         });
+        let strips: Vec<_> = inserts(d).collect();
         if bar.focused() {
-            self.mixer_keys(ui, d);
+            self.mixer_keys(ui, d, &strips);
         }
 
         let r = ui.max_rect();
@@ -536,10 +555,8 @@ impl Studio {
                 self.inspector(ui, s, d, r)
             });
         }
-        let levels = visible_tracks(d).map(|t| t.depth).max().unwrap_or(0) as f32;
-        let step = GROUP_STEP.min(GROUP_SPACE / levels.max(1.));
-        Self::mixer_panel(ui, strips_rect, 278. + step * levels, "strips", |ui, r| {
-            self.strips(ui, s, d, r, step)
+        Self::mixer_panel(ui, strips_rect, 278., "strips", |ui, r| {
+            self.strips(ui, s, d, r, &strips)
         });
         self.show_delay_dialog(ui.ctx(), d);
     }
@@ -573,18 +590,6 @@ impl Studio {
             t.name.clone(),
             t.strip.color.clone(),
         );
-    }
-
-    fn mixer_group(&mut self) {
-        let tracks: Vec<_> = self
-            .editor
-            .tracks
-            .iter()
-            .filter(|id| *id != "backing")
-            .collect();
-        if !tracks.is_empty() {
-            self.edit(json!({"op":"group_tracks","tracks":tracks}));
-        }
     }
 
     pub(super) fn track_light(
@@ -659,42 +664,21 @@ impl Studio {
         self.edit(json!({"op":"solo","tracks":tracks}));
     }
 
-    fn mixer_follow_folds(&mut self, d: &Pages) {
-        let mut now = BTreeSet::new();
-        let focused = self.active_pane() == Some(Pane::Mixer);
-        for bus in visible_tracks(d).filter(|t| t.folded && t.members > 0) {
-            for hidden in d.view.tracks[bus.index + 1..]
-                .iter()
-                .take_while(|t| t.depth > bus.depth)
-            {
-                now.insert(hidden.id.clone());
-                if !focused || self.editor.mixer.hidden.contains(&hidden.id) {
-                    continue;
-                }
-                self.editor.tracks.remove(&hidden.id);
-                if self.editor.track == hidden.id {
-                    self.editor.track.clone_from(&bus.id);
-                    self.editor.tracks.insert(bus.id.clone());
-                    if matches!(self.editor.focus, Focus::Track(_)) {
-                        self.focus(Focus::Track(bus.id.clone()));
-                    }
-                }
-            }
-        }
-        self.editor.mixer.hidden = now;
-    }
-
     fn mixer_select(&mut self, d: &Pages, key: &str, mods: Modifiers) {
         if mods.shift {
-            let position = |id| track(d, id).map_or(0, |t| t.index + 1);
-            let a = position(&self.editor.track);
-            let b = position(key);
-            if a == 0 || b == 0 {
+            let index = |id: &str| {
+                track(d, id)
+                    .filter(|t| t.kind == Kind::Bus)
+                    .map_or(0, |t| t.index + 1)
+            };
+            let a = index(&self.editor.track);
+            let b = index(key);
+            let range = a.min(b)..=a.max(b);
+            if range.contains(&0) {
                 self.editor.tracks.insert("backing".into());
             }
-            let range = a.min(b)..=a.max(b);
             self.editor.tracks.extend(
-                visible_tracks(d)
+                inserts(d)
                     .filter(|t| range.contains(&(t.index + 1)))
                     .map(|t| t.id.clone()),
             );
@@ -727,7 +711,7 @@ impl Studio {
         }
     }
 
-    fn mixer_keys(&mut self, ui: &Ui, d: &Pages) {
+    fn mixer_keys(&mut self, ui: &Ui, d: &Pages, strips: &[&TrackView]) {
         if self.editing_paused()
             || ui.ctx().wants_keyboard_input()
             || self.editor.rename.target.is_some()
@@ -765,25 +749,6 @@ impl Studio {
             }
 
             let current = track(d, &self.editor.track);
-            if alt && !ctrl && !shift && matches!(key, Key::ArrowLeft | Key::ArrowRight) {
-                if let Some(t) = current {
-                    let to = if key == Key::ArrowLeft {
-                        t.index.checked_sub(1)
-                    } else if t.parent.is_some()
-                        || d.view.tracks[t.index + 1..]
-                            .iter()
-                            .any(|row| row.depth <= t.depth)
-                    {
-                        Some(t.index + 1)
-                    } else {
-                        None
-                    };
-                    if let Some(to) = to {
-                        self.edit(json!({"op":"move_track","track":t.id,"to":to}));
-                    }
-                }
-                continue;
-            }
             if !ctrl && !alt && !shift {
                 let step = match key {
                     Key::ArrowLeft => -1,
@@ -792,21 +757,22 @@ impl Studio {
                     Key::ArrowDown => 4,
                     _ => 0,
                 };
-                if step != 0 || key == Key::Home {
-                    let order: Vec<_> = std::iter::once("backing")
-                        .chain(visible_tracks(d).map(|t| t.id.as_str()))
-                        .collect();
-                    let index = order
+                if step != 0 || matches!(key, Key::Home | Key::End) {
+                    let count = strips.len();
+                    let index = strips
                         .iter()
-                        .position(|&id| id == self.editor.track)
-                        .unwrap_or(0);
-                    let next = if key == Key::Home {
-                        0
-                    } else {
-                        index.saturating_add_signed(step).min(order.len() - 1)
+                        .position(|t| t.id == self.editor.track)
+                        .map_or(0, |i| i + 1);
+                    let next = match key {
+                        Key::Home => 0,
+                        Key::End => count,
+                        _ => index.saturating_add_signed(step).min(count),
                     };
-                    let next_key = order[next];
-                    self.select_track(next_key);
+                    if next == 0 {
+                        self.select_track("backing");
+                    } else {
+                        self.select_track(&strips[next - 1].id);
+                    }
                     continue;
                 }
                 if key == Key::S && !repeat {
@@ -816,20 +782,16 @@ impl Studio {
                     continue;
                 }
             }
-            if ctrl && !shift && !alt && !repeat {
-                if key == Key::G {
-                    self.mixer_group();
+            if ctrl && !shift && !alt && !repeat && key == Key::A {
+                let Some(first) = strips.first() else {
+                    self.select_track("backing");
                     continue;
+                };
+                if current.is_none_or(|t| t.kind != Kind::Bus) {
+                    self.select_track(&first.id);
                 }
-                if key == Key::A {
-                    if let Some(first) = d.view.tracks.first() {
-                        if current.is_none() {
-                            self.select_track(&first.id);
-                        }
-                        self.editor.tracks = visible_tracks(d).map(|t| t.id.clone()).collect();
-                    }
-                    continue;
-                }
+                self.editor.tracks = strips.iter().map(|t| t.id.clone()).collect();
+                continue;
             }
             if !repeat && !alt && !shift {
                 let strip = current.map_or(&d.view.master, |t| &t.strip);
@@ -890,191 +852,6 @@ impl Studio {
         }
     }
 
-    fn route_menu(&mut self, ui: &mut Ui, d: &Pages, t: &TrackView, route: Route) {
-        ui.set_min_width(146.);
-        ui.spacing_mut().interact_size.y = 22.;
-        let routes = Routes::read(&d.score);
-        let mut destination = None;
-        ScrollArea::vertical().max_height(310.).show(ui, |ui| {
-            let mut entry = |ui: &mut Ui, id: &str, label: &str| {
-                let present = match route {
-                    Route::Output => t.output == id,
-                    Route::Send => t.sends.iter().any(|s| s.bus == id),
-                };
-                let feedback = routes.would_loop(&t.id, id);
-                let b = ui.add_enabled(!feedback && !present, Button::new(label).selected(present));
-                self.pages
-                    .probe(&format!("mixer-route-{id}"), b.rect.center());
-                if feedback {
-                    b.on_disabled_hover_text("This route would create a feedback loop.");
-                } else if b.clicked() {
-                    destination = Some(id.to_owned());
-                }
-            };
-            if route == Route::Output {
-                entry(ui, "backing", "Master");
-            }
-            for bus in d.view.tracks.iter().filter(|b| b.kind == Kind::Bus) {
-                entry(ui, &bus.id, &bus.name);
-            }
-        });
-        let new = ui.button("New bus…");
-        self.pages.probe("mixer-route-new", new.rect.center());
-        if new.clicked() {
-            if route == Route::Output {
-                self.edit(json!({"op":"group_tracks","tracks":[t.id]}));
-            } else {
-                self.edit(Edit::SendToNewBus(&t.id));
-            }
-        } else if let Some(to) = destination {
-            self.edit(match route {
-                Route::Output => Edit::Output {
-                    track: &t.id,
-                    to: &to,
-                },
-                Route::Send => Edit::Send {
-                    track: &t.id,
-                    to: &to,
-                },
-            });
-        } else {
-            return;
-        }
-        ui.close_menu();
-        ui.memory_mut(|m| m.close_popup());
-    }
-
-    fn route_button(
-        &mut self,
-        ui: &mut Ui,
-        d: &Pages,
-        t: &TrackView,
-        rect: Rect,
-        route: Route,
-        probe: &str,
-    ) {
-        let r = ui
-            .interact(rect, Id::new((probe, &t.id)), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand);
-        let popup = r.id.with("routes");
-        let (text, hint) = match route {
-            Route::Output => (
-                t.output_name.as_str(),
-                format!("{} output → {}", t.name, t.output_name),
-            ),
-            Route::Send => ("Add send ▸", format!("Send {} to a bus", t.name)),
-        };
-        self.pages.probe(probe, rect.center());
-        let p = ui.painter();
-        p.block(
-            rect,
-            3,
-            if r.hovered() {
-                rgb(0x373a42)
-            } else {
-                rgb(0x151619)
-            },
-        );
-        p.outline(rect, 3, rgb(0x3a3c43));
-        p.with_clip_rect(rect.shrink(2.).intersect(ui.clip_rect()))
-            .label(rect.center(), Align2::CENTER_CENTER, text, 11., WHITE);
-        if r.hovered() {
-            self.hint(hint);
-        }
-        if r.clicked() {
-            self.select_if_needed(&t.id);
-            ui.memory_mut(|m| m.toggle_popup(popup));
-        }
-        popup_below_widget(
-            ui,
-            popup,
-            &r,
-            PopupCloseBehavior::CloseOnClickOutside,
-            |ui| self.route_menu(ui, d, t, route),
-        );
-    }
-
-    fn sends(&mut self, ui: &mut Ui, d: &Pages, t: &TrackView, area: Rect) {
-        let add = Rect::from_min_size(pos2(area.right() - 77., area.top()), vec2(77., 20.));
-        ui.painter().label(
-            area.left_top() + vec2(2., 10.),
-            Align2::LEFT_CENTER,
-            "Sends",
-            12.,
-            QUIET,
-        );
-        self.route_button(ui, d, t, add, Route::Send, "mixer-add-send");
-        if t.sends.is_empty() {
-            return;
-        }
-        let list = Rect::from_min_max(pos2(area.left(), add.bottom() + 2.), area.max);
-        let mut child = ui.new_child(
-            UiBuilder::new()
-                .id_salt(("mixer-sends", &t.id))
-                .max_rect(list)
-                .layout(Layout::top_down(Align::Min)),
-        );
-        child.set_clip_rect(ui.clip_rect().intersect(list));
-        child.spacing_mut().item_spacing.y = 2.;
-        child.spacing_mut().scroll.floating = false;
-        child.spacing_mut().scroll.bar_width = 5.;
-        ScrollArea::vertical()
-            .max_height(list.height())
-            .min_scrolled_height(0.)
-            .auto_shrink([false, false])
-            .drag_to_scroll(false)
-            .show(&mut child, |ui| {
-                for send in &t.sends {
-                    let bus = &send.bus;
-                    let id = ui.id().with(bus);
-                    let (row, _) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), 24.), Sense::hover());
-                    let remove =
-                        Rect::from_center_size(row.right_center() - vec2(11., 0.), vec2(19., 19.));
-                    let pre = Rect::from_center_size(
-                        remove.left_center() - vec2(18., 0.),
-                        vec2(32., 19.),
-                    );
-                    let knob =
-                        Rect::from_center_size(pre.left_center() - vec2(14., 0.), vec2(20., 20.));
-                    let name = Rect::from_min_max(row.min, pos2(knob.left() - 2., row.bottom()));
-                    let p = ui.painter();
-                    p.block(row, 2, rgb(0x2e3035));
-                    p.with_clip_rect(name.intersect(ui.clip_rect())).label(
-                        name.left_center() + vec2(4., 0.),
-                        Align2::LEFT_CENTER,
-                        &send.name,
-                        12.,
-                        WHITE,
-                    );
-                    if ui.rect_contains_pointer(name) {
-                        self.hint(format!("Send to {} · {}", send.name, db(send.gain as f32)));
-                    }
-                    let label = format!("Send to {}", send.name);
-                    let level = Parameter::Send(t.id.clone(), bus.clone());
-                    let live = level
-                        .knob(&label, level.reading(self, send.gain))
-                        .probe(&format!("mixer-send-{bus}"))
-                        .show(ui, id.with("level"), knob);
-                    level.show(self, ui, &label, live);
-                    let toggle = Toggle::new("Pre", send.pre)
-                        .probe(&format!("mixer-pre-{bus}"))
-                        .show(ui, id.with("pre"), pre)
-                        .on_hover_text("Send before the fader");
-                    if toggle.clicked() {
-                        self.edit(json!({"op":"send","track":t.id,"to":bus,"pre":!send.pre}));
-                    }
-                    let cut = Toggle::new("×", false)
-                        .probe(&format!("mixer-remove-{bus}"))
-                        .show(ui, id.with("remove"), remove)
-                        .on_hover_text("Remove send");
-                    if cut.clicked() {
-                        self.edit(json!({"op":"send","track":t.id,"to":bus,"remove":true}));
-                    }
-                }
-            });
-    }
-
     fn inspector(&mut self, ui: &mut Ui, s: &Song, d: &Pages, r: Rect) {
         let key = self.editor.track.clone();
         let selected = track(d, &key);
@@ -1090,62 +867,16 @@ impl Studio {
 
         let inner = r.shrink2(vec2(6., 5.));
         let input = Rect::from_min_size(inner.min, vec2(inner.width(), 22.));
-        let output = Rect::from_min_max(pos2(inner.left(), inner.bottom() - 22.), inner.max);
-
-        let sources: Vec<String> = match selected {
-            Some(t) if t.kind == Kind::Audio => d
-                .view
-                .audio
-                .iter()
-                .filter(|a| a.track == key)
-                .map(|a| a.take.clone())
-                .collect(),
-            Some(t) if t.kind == Kind::Instrument => {
-                t.instrument.iter().map(|i| i.label.clone()).collect()
-            }
-            _ => track.inputs.iter().map(|id| track_name(d, id)).collect(),
+        let text = selected.map_or("Master", |t| t.name.as_str());
+        let glyph = match selected.map(|t| t.kind) {
+            Some(Kind::Instrument) => ph::PIANO_KEYS,
+            Some(Kind::Audio) => ph::WAVEFORM,
+            _ => ph::SLIDERS_HORIZONTAL,
         };
-        let in_text = if sources.is_empty() {
-            "(none)".to_owned()
-        } else {
-            sources.join(", ")
-        };
-        field(&p, input, ph::SIGN_IN, &in_text, sources.is_empty());
+        field(&p, input, glyph, text);
         self.pages.probe("mixer-input", input.center());
-        if ui
-            .interact(input, Id::new("mixer-input"), Sense::hover())
-            .hovered()
-        {
-            self.hint(format!("Input: {in_text}"));
-        }
         let mid_top = input.bottom() + 5.;
-        let mut mid_bot = output.top() - 5.;
-        if let Some(t) = selected {
-            p.label(
-                pos2(output.left() + 9., output.center().y),
-                Align2::CENTER_CENTER,
-                ph::SIGN_OUT,
-                14.,
-                QUIET,
-            );
-            self.route_button(
-                ui,
-                d,
-                t,
-                Rect::from_min_max(output.min + vec2(22., 0.), output.max),
-                Route::Output,
-                "mixer-output",
-            );
-            let rows = t.sends.len().min(if r.height() >= 440. { 3 } else { 2 });
-            let sends = Rect::from_min_max(
-                pos2(inner.left(), mid_bot - 22. - 26. * rows as f32),
-                pos2(inner.right(), mid_bot),
-            );
-            self.sends(ui, d, t, sends);
-            mid_bot = sends.top() - 5.;
-        } else {
-            field(&p, output, ph::SIGN_OUT, "Out 1 - Out 2", false);
-        }
+        let mid_bot = inner.bottom();
         let eq_h = ((mid_bot - mid_top) * 0.44).clamp(106., 136.);
         let slots_h = mid_bot - mid_top - eq_h - 6.;
         let slots_rect =
@@ -1743,7 +1474,7 @@ impl Studio {
         }
     }
 
-    fn strips(&mut self, ui: &mut Ui, s: &Song, d: &Pages, area: Rect, step: f32) {
+    fn strips(&mut self, ui: &mut Ui, s: &Song, d: &Pages, area: Rect, inserts: &[&TrackView]) {
         let strip_w = if self.editor.mixer.wide {
             STRIP_WIDE
         } else {
@@ -1759,31 +1490,47 @@ impl Studio {
         self.current_column(ui, d, current_rect);
         x = current_rect.right() + 2.;
 
+        if self.editor.mixer.source.as_ref() == Some(&self.editor.track) {
+            if let Some(t) = track(d, &self.editor.track).filter(|t| t.kind != Kind::Bus) {
+                let source = Rect::from_min_size(pos2(x, area.top()), vec2(strip_w, height));
+                self.strip(ui, s, d, Some(t), source, meter_bottom);
+                x = source.right() + 4.;
+            }
+        }
         let master_rect = Rect::from_min_size(pos2(x, area.top()), vec2(strip_w, height));
         self.strip(ui, s, d, None, master_rect, meter_bottom);
-        let lane = Rect::from_min_max(pos2(master_rect.right(), area.top()), area.max);
-        let mut offsets = Vec::with_capacity(d.view.tracks.len());
+        let lane = Rect::from_min_max(pos2(master_rect.right() + 2., area.top()), area.max);
+        if !lane.is_positive() {
+            return;
+        }
         let mut total_w = 0.;
-        for t in visible_tracks(d) {
+        let mut selected = None;
+        let mut offsets = Vec::with_capacity(inserts.len());
+        for t in inserts {
             if t.separator {
                 total_w += SEP_BAR;
             }
-            offsets.push((t, total_w));
+            if t.id == self.editor.track {
+                selected = Some(total_w);
+            }
+            offsets.push(total_w);
             total_w += strip_w;
         }
+        let append_offset = total_w;
+        total_w += strip_w;
         let max_scroll = (total_w - lane.width()).max(0.);
-
-        let selected = offsets
-            .iter()
-            .find(|(t, _)| t.id == self.editor.track)
-            .map(|(_, off)| *off);
         if selected != self.editor.mixer.selected_offset {
             self.editor.mixer.selected_offset = selected;
             if let Some(off) = selected {
+                let end = if off + strip_w == append_offset && lane.width() >= 2. * strip_w {
+                    total_w
+                } else {
+                    off + strip_w
+                };
                 if off < self.editor.mixer.scroll {
                     self.editor.mixer.scroll = off;
-                } else if off + strip_w > self.editor.mixer.scroll + lane.width() {
-                    self.editor.mixer.scroll = off + strip_w - lane.width();
+                } else if end > self.editor.mixer.scroll + lane.width() {
+                    self.editor.mixer.scroll = end - lane.width();
                 }
             }
         }
@@ -1792,48 +1539,60 @@ impl Studio {
 
         let mut inner = ui.new_child(UiBuilder::new().max_rect(lane));
         inner.set_clip_rect(ui.clip_rect().intersect(lane));
-        let mut groups = Vec::new();
-        for (i, &(t, off)) in offsets.iter().enumerate() {
+        for (&t, off) in inserts.iter().zip(offsets) {
             let sx = lane.left() + off - scroll;
-            let top = lane.top() + t.depth as f32 * step;
-            if t.members > 0 && !t.folded {
-                let color = t
-                    .strip
-                    .color
-                    .as_deref()
-                    .and_then(parse_hex_color)
-                    .unwrap_or(rgb(0xc19663));
-                groups.push((pos2(sx + strip_w - 2., top + step * 0.5), color));
-            }
-            let next_depth = offsets.get(i + 1).map_or(0, |(next, _)| next.depth);
-            while groups.len() > next_depth {
-                let (start, color) = groups.pop().unwrap();
-                let end = pos2(sx + strip_w - 3., start.y);
-                let p = inner.painter();
-                p.rule(start, end, color.gamma_multiply(0.75));
-                p.rule(end, end + vec2(0., step * 0.5), color);
-            }
-            if t.separator {
-                let sep_r =
-                    Rect::from_min_max(pos2(sx - SEP_BAR, top), pos2(sx, lane.top() + height));
-                if sep_r.right() >= lane.left() && sep_r.left() <= lane.right() {
-                    paint_separator(inner.painter(), sep_r);
-                }
-            }
-            if sx + strip_w < lane.left() || sx > lane.right() {
+            if sx + strip_w <= lane.left() || sx - SEP_BAR >= lane.right() {
                 continue;
             }
-            let r = Rect::from_min_max(pos2(sx, top), pos2(sx + strip_w, lane.top() + height));
+            if t.separator {
+                let sep_r = rect(sx - SEP_BAR, lane.top(), SEP_BAR, height);
+                paint_separator(inner.painter(), sep_r);
+            }
+            if sx >= lane.right() {
+                continue;
+            }
+            let r = rect(sx, lane.top(), strip_w, height);
             self.strip(&mut inner, s, d, Some(t), r, meter_bottom);
         }
-        let empty = Rect::from_min_max(
-            pos2(lane.left() + total_w - scroll, lane.top()),
-            pos2(lane.right(), lane.bottom() - BAR),
+
+        let append = rect(
+            lane.left() + append_offset - scroll,
+            lane.top(),
+            strip_w,
+            height,
         )
-        .intersect(inner.clip_rect());
-        if empty.is_positive() {
-            self.editor.mixer.empty = Some(empty);
-            self.pages.probe("mixer-empty", empty.center());
+        .shrink2(vec2(1., 0.));
+        if inner.is_rect_visible(append) {
+            let add = inner
+                .interact(append, inner.id().with("append-insert"), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text("Add empty insert");
+            self.pages.probe("mixer-append-insert", append.center());
+            let p = inner.painter();
+            let hovered = add.hovered();
+            p.block(
+                append,
+                2,
+                if hovered {
+                    rgb(0x34363e)
+                } else {
+                    rgb(0x212227)
+                },
+            );
+            p.outline(append, 2, if hovered { DEFAULT_CLIP_COLOR } else { LINE });
+            p.label(
+                append.center(),
+                Align2::CENTER_CENTER,
+                ph::PLUS,
+                22.,
+                if hovered { WHITE } else { QUIET },
+            );
+            if hovered {
+                self.hint("Add empty insert");
+            }
+            if add.clicked() {
+                self.add_insert(d);
+            }
         }
 
         if max_scroll > 0. {
@@ -1884,6 +1643,9 @@ impl Studio {
     }
 
     fn current_column(&mut self, ui: &mut Ui, d: &Pages, r: Rect) {
+        let name = track(d, &self.editor.track)
+            .map_or("Master", |t| t.name.as_str())
+            .to_owned();
         let p = ui.painter().clone();
         p.block(r, 2, rgb(0x1f2024));
         p.outline(r, 2, rgb(0x141518));
@@ -1895,10 +1657,7 @@ impl Studio {
             .interact(head, Id::new("mixer-current-head"), Sense::hover())
             .hovered()
         {
-            self.hint(format!(
-                "Current meter ({})",
-                track_name(d, &self.editor.track)
-            ));
+            self.hint(format!("Current meter ({name})"));
         }
 
         let meter_rect = Rect::from_min_max(
@@ -1909,10 +1668,7 @@ impl Studio {
             .probe("mixer-meter-current")
             .show(ui, Id::new("mixer-current-meter"), meter_rect);
         if let Some(level) = reading.hint {
-            self.hint(format!(
-                "Current ({}) - {level}",
-                track_name(d, &self.editor.track)
-            ));
+            self.hint(format!("Current ({name}) - {level}"));
         }
 
         let inner = meter_rect.shrink(1.);
@@ -1944,11 +1700,10 @@ impl Studio {
             );
         }
 
-        let short = strip_number(track(d, &self.editor.track));
         p.label(
             pos2(r.center().x, r.bottom() - 12.),
             Align2::CENTER_CENTER,
-            &short,
+            strip_label(track(d, &self.editor.track)),
             10.,
             QUIET,
         );
@@ -1972,7 +1727,7 @@ impl Studio {
             t.map(|t| match t.kind {
                 Kind::Instrument => rgb(0x75ad91),
                 Kind::Audio => rgb(0x70a4c7),
-                Kind::Bus => rgb(0xc19663),
+                Kind::Bus => DEFAULT_CLIP_COLOR,
             })
         });
 
@@ -2010,75 +1765,14 @@ impl Studio {
         if let Some(c) = tint {
             p.block(Rect::from_min_size(head.min, vec2(head.width(), 2.)), 1, c);
         }
-        let mut number = head;
-        if let Some(t) = t.filter(|t| t.members > 0) {
-            let arrow = Rect::from_min_size(head.min, vec2(18., HEAD));
-            number.min.x = arrow.right();
-            let fold = ui
-                .interact(arrow, id.with("fold"), Sense::click())
-                .on_hover_cursor(CursorIcon::PointingHand);
-            self.pages
-                .probe(&format!("mixer-fold-{key}"), arrow.center());
-            if fold.hovered() {
-                p.block(arrow.shrink(1.), 2, rgb(0x32343b));
-                let action = if t.folded { "Show" } else { "Hide" };
-                self.hint(format!("{action} members of {} ({})", t.name, t.members));
-            }
-            p.label(
-                arrow.center(),
-                Align2::CENTER_CENTER,
-                if t.folded {
-                    ph::CARET_RIGHT
-                } else {
-                    ph::CARET_DOWN
-                },
-                13.,
-                WHITE,
-            );
-            if fold.clicked() {
-                self.edit(json!({"op":"track","track":key,"folded":!t.folded}));
-            }
-        }
         p.bold(
-            number.center(),
+            head.center(),
             Align2::CENTER_CENTER,
-            &strip_number(t),
+            strip_label(t),
             12.,
             if selected || multi { WHITE } else { QUIET },
         );
-        self.pages.probe(&format!("mixer-{key}"), number.center());
-
-        if let Some(t) = t {
-            if back.hovered() && ui.rect_contains_pointer(number) {
-                self.hint(format!("{label} · Drag onto a bus or Master to set Output"));
-            }
-            if back.drag_started_by(PointerButton::Primary)
-                && ui.input(|i| {
-                    i.pointer
-                        .press_origin()
-                        .is_some_and(|pos| number.contains(pos))
-                })
-            {
-                back.dnd_set_drag_payload(StripDrag(t.id.clone()));
-            }
-        }
-        if t.is_none_or(|t| t.kind == Kind::Bus) && ui.rect_contains_pointer(head) {
-            if let Some(source) =
-                DragAndDrop::payload::<StripDrag>(ui.ctx()).and_then(|drag| track(d, &drag.0))
-            {
-                let feedback = Routes::read(&d.score).would_loop(&source.id, key);
-                if feedback {
-                    self.hint("This route would create a feedback loop.");
-                } else if source.output != key {
-                    p.outline(head.shrink(1.), 2, GREEN);
-                    self.hint(format!("Route {} to {label}", source.name));
-                    if ui.input(|i| i.pointer.primary_released()) {
-                        self.select_track(&source.id);
-                        self.edit(json!({"op":"track","track":source.id,"output":key}));
-                    }
-                }
-            }
-        }
+        self.pages.probe(&format!("mixer-{key}"), head.center());
 
         if selected {
             p.outline(b, 2, GREEN);
@@ -2094,22 +1788,10 @@ impl Studio {
             vec2(if wide { 14. } else { 12. }, meter_h),
         );
 
-        let mut column = Rect::from_min_max(
+        let column = Rect::from_min_max(
             pos2(b.left() + 2., meter.top()),
             pos2(meter.left() - 1., meter.bottom()),
         );
-        if let Some(bus) = t.filter(|t| t.folded && t.members > 0) {
-            let count = Rect::from_min_size(column.min, vec2(column.width(), 14.));
-            p.block(count, 2, head_bg);
-            p.bold(
-                count.center(),
-                Align2::CENTER_CENTER,
-                &format!("+{}", bus.members),
-                10.,
-                WHITE,
-            );
-            column.min.y = count.bottom() + 2.;
-        }
         let ink = if selected || multi {
             WHITE
         } else {
@@ -2207,23 +1889,25 @@ impl Studio {
         vol_live.hint = vol_live.hint.map(|h| format!("{label} - {h}"));
         gain.show(self, ui, &format!("{label} Volume"), vol_live);
 
-        if let Some(t) = t {
-            self.route_button(
-                ui,
-                d,
-                t,
-                foot.shrink(3.),
-                Route::Output,
-                &format!("mixer-output-{key}"),
-            );
-        } else {
-            p.label(
-                foot.center(),
-                Align2::CENTER_CENTER,
-                ph::SIGN_OUT,
-                14.,
-                QUIET,
-            );
+        let fx = target(ui, foot.shrink(3.), ("mixer-fx", key))
+            .on_hover_text(format!("Inspect {label} effects and EQ"));
+        self.pages
+            .probe(&format!("mixer-fx-{key}"), fx.rect.center());
+        let count = row.slots.iter().flatten().count();
+        p.block(fx.rect, 3, if fx.hovered() { LINE } else { BG });
+        p.label(
+            fx.rect.center(),
+            Align2::CENTER_CENTER,
+            &if count == 0 {
+                "FX".into()
+            } else {
+                format!("FX {count}")
+            },
+            11.,
+            if count == 0 { QUIET } else { WHITE },
+        );
+        if fx.clicked() {
+            self.inspect_mixer(key);
         }
         if back.clicked() {
             self.mixer_select(d, key, ui.input(|i| i.modifiers));
@@ -2252,44 +1936,12 @@ impl Studio {
                 ui.close_menu();
             }
             self.save_instrument_item(ui, t, "mixer-track-save-library");
-            let output = ui.menu_button("Output", |ui| self.route_menu(ui, d, t, Route::Output));
-            self.pages
-                .probe("mixer-item-output", output.response.rect.center());
-            ui.menu_button("Add send", |ui| self.route_menu(ui, d, t, Route::Send));
-            let group = ui.add(Button::new("Group selected").shortcut_text("Ctrl+G"));
-            self.pages.probe("mixer-item-group", group.rect.center());
-            if group.clicked() {
-                self.mixer_group();
-                ui.close_menu();
-            }
-        }
-        let add = ui.menu_button("Add track", |ui| {
-            ui.menu_button("Instrument track", |ui| {
-                if ui.button("Sampler").clicked() {
-                    self.load_track_instrument(None, None);
-                    ui.close_menu();
-                }
-                for (name, path) in self.editor.browser.pact_instruments() {
-                    if ui.button(name).clicked() {
-                        self.load_track_instrument(None, Some(path));
-                        ui.close_menu();
-                    }
-                }
-            });
-            for (kind, label) in [(Kind::Audio, "Audio track"), (Kind::Bus, "Bus")] {
-                let b = ui.button(label);
-                self.pages
-                    .probe(&format!("mixer-add-{}", kind.name()), b.rect.center());
-                if b.clicked() {
-                    self.edit(Edit::AddTrack(kind));
-                    ui.close_menu();
-                }
-            }
-        });
-        self.pages
-            .probe("mixer-item-add", add.response.rect.center());
-        if let Some(t) = t {
-            let delete = ui.button("Delete track");
+            let label = if t.kind == Kind::Bus {
+                "Delete insert"
+            } else {
+                "Delete track"
+            };
+            let delete = ui.button(label);
             self.pages
                 .probe("mixer-item-delete-track", delete.rect.center());
             if delete.clicked() {
@@ -2297,15 +1949,14 @@ impl Studio {
                 ui.close_menu();
             }
         }
+        let key = t.map_or("backing", |t| t.id.as_str());
         let reset = ui.button("Reset");
         self.pages.probe("mixer-item-reset", reset.rect.center());
         if reset.clicked() {
-            self.edit(
-                json!({"op":"track","track":t.map_or("backing",|t|t.id.as_str()),"reset":true}),
-            );
+            self.edit(json!({"op":"track","track":key,"reset":true}));
             ui.close_menu();
         }
-        if let Some(t) = t {
+        if let Some(t) = t.filter(|t| t.kind == Kind::Bus) {
             let mut enabled = t.separator;
             let sep = ui.checkbox(&mut enabled, "Separator");
             self.pages.probe("mixer-item-separator", sep.rect.center());
@@ -2568,19 +2219,6 @@ impl Studio {
             .into_iter()
             .filter_map(browser::Item::from_file)
             .collect();
-        if self.editor.mixer.empty.is_some_and(|r| r.contains(point)) {
-            let mut loaded = false;
-            for item in items {
-                if let browser::Item::PactInstrument(file) = item {
-                    self.load_track_instrument(None, Some(file));
-                    loaded = true;
-                }
-            }
-            if !loaded {
-                self.status = "Drop an instrument plugin on empty Mixer space".into();
-            }
-            return;
-        }
         let Some((_, key, mut slot)) = self
             .editor
             .mixer

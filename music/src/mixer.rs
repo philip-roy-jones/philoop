@@ -443,8 +443,7 @@ pub fn swap_stereo_patch() -> Value {
     })
 }
 
-/// Where a track's output goes: a bus's ID, or `backing` for Master. Master
-/// itself goes nowhere and returns `backing`.
+/// The single dry path in a legacy song. Use [`track_outputs`] for routing.
 pub fn track_output(score: &Value, id: &str) -> String {
     score["tracks"][id]["output"]
         .as_str()
@@ -452,13 +451,16 @@ pub fn track_output(score: &Value, id: &str) -> String {
         .to_owned()
 }
 
-/// A track's sends: each bus it sends to and the send's linear gain. Master
-/// has none.
+/// Additional paths in a legacy song.
 pub fn track_sends(score: &Value, id: &str) -> BTreeMap<String, f64> {
+    gains(score, id, "sends")
+}
+
+fn gains(score: &Value, id: &str, field: &str) -> BTreeMap<String, f64> {
     if id == "backing" {
         return BTreeMap::new();
     }
-    score["tracks"][id]["sends"]
+    score["tracks"][id][field]
         .as_object()
         .into_iter()
         .flatten()
@@ -466,10 +468,13 @@ pub fn track_sends(score: &Value, id: &str) -> BTreeMap<String, f64> {
         .collect()
 }
 
-/// The buses a track sends to before its fader, from the stem. The others
-/// tap after the fader.
+/// Legacy sends taken before the fader.
 pub fn pre_sends(score: &Value, id: &str) -> BTreeSet<String> {
-    score["tracks"][id]["pre_sends"]
+    pre(score, id, "pre_sends")
+}
+
+fn pre(score: &Value, id: &str, field: &str) -> BTreeSet<String> {
+    score["tracks"][id][field]
         .as_array()
         .into_iter()
         .flatten()
@@ -477,43 +482,127 @@ pub fn pre_sends(score: &Value, id: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// Whether any track outputs to a bus or sends anywhere. Without, every
-/// track plays straight into Master through the pairwise sum tree.
-pub fn routed(score: &Value) -> bool {
-    score["tracks"]
-        .as_object()
-        .into_iter()
-        .flatten()
-        .any(|(id, row)| {
-            id != "backing"
-                && (row.get("output").is_some()
-                    || row["sends"].as_object().is_some_and(|m| !m.is_empty()))
-        })
+/// All destinations with their linear gains, including Master as `backing`.
+/// A missing legacy output means Master. An explicit empty map means silence.
+/// A legacy dry path and send to the same destination add at unity fader gain.
+pub fn track_outputs(score: &Value, id: &str) -> BTreeMap<String, f64> {
+    let mut outputs = controlled_outputs(score, id);
+    if let Some(dst) = parallel_dry(score, id) {
+        *outputs.entry(dst.to_owned()).or_default() += 1.;
+    }
+    outputs
 }
 
-/// The tracks each track's sound reaches directly: its output (Master when
-/// absent) and every bus it sends to, even at zero gain. Master reaches none.
+/// Destinations fed before this track's fader.
+pub fn pre_outputs(score: &Value, id: &str) -> BTreeSet<String> {
+    if id == "backing" {
+        BTreeSet::new()
+    } else if score["tracks"][id].get("outputs").is_some() {
+        pre(score, id, "pre_outputs")
+    } else {
+        pre_sends(score, id)
+    }
+}
+
+/// Keep a legacy parallel dry path separate so automation and pre-fader
+/// switches continue to affect only the adjustable signal.
+pub(crate) fn parallel_dry<'a>(score: &'a Value, id: &str) -> Option<&'a str> {
+    let track = &score["tracks"][id];
+    let dst = track["output"].as_str().unwrap_or("backing");
+    (id != "backing" && track.get("outputs").is_none() && track["sends"].get(dst).is_some())
+        .then_some(dst)
+}
+
+pub(crate) fn controlled_outputs(score: &Value, id: &str) -> BTreeMap<String, f64> {
+    if score["tracks"][id].get("outputs").is_some() {
+        return gains(score, id, "outputs");
+    }
+    let mut outputs = track_sends(score, id);
+    if id != "backing" {
+        outputs.entry(track_output(score, id)).or_insert(1.);
+    }
+    outputs
+}
+
+pub(crate) fn has_pattern_outputs(score: &Value) -> bool {
+    let list = &score["playlist"];
+    list["placements"].as_object().is_some_and(|placements| {
+        placements.values().any(|place| {
+            place["pattern"]
+                .as_str()
+                .is_some_and(|id| list["patterns"][id].get("outputs").is_some())
+        })
+    })
+}
+
+/// A shared instrument follows its last unmuted placement, including in gaps
+/// and release tails. Overlapping placements are validated to agree.
+pub(crate) fn pattern_timeline(
+    list: &crate::playlist::Playlist,
+) -> BTreeMap<&str, BTreeMap<u64, &crate::playlist::Pattern>> {
+    let mut timeline = BTreeMap::<_, BTreeMap<_, _>>::new();
+    for place in list.placements.values().filter(|p| !p.mute) {
+        let Some(pattern) = list.patterns.get(&place.pattern) else {
+            continue;
+        };
+        for (id, _) in place.instruments(pattern) {
+            timeline.entry(id).or_default().insert(place.tick, pattern);
+        }
+    }
+    timeline.retain(|_, changes| changes.values().any(|p| p.outputs.is_some()));
+    timeline
+}
+
+/// Explicit routing, including a disconnected track, requires a routing graph.
+/// Legacy songs with only default paths use the original pairwise sum tree.
+pub fn routed(score: &Value) -> bool {
+    has_pattern_outputs(score)
+        || score["tracks"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .any(|(id, row)| {
+                id != "backing"
+                    && (row.get("outputs").is_some()
+                        || row.get("output").is_some()
+                        || row["sends"].as_object().is_some_and(|m| !m.is_empty()))
+            })
+}
+
+/// All direct destinations, even at zero gain. Master reaches none.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Routes {
     targets: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Routes {
+    /// The union of all destinations an instrument can feed over the song,
+    /// used for graph ordering, stems and solo.
     pub fn read(score: &Value) -> Self {
         let mut targets = BTreeMap::from([("backing".to_owned(), BTreeSet::new())]);
-        for (id, row) in score["tracks"].as_object().into_iter().flatten() {
+        for (id, _) in score["tracks"].as_object().into_iter().flatten() {
             if id == "backing" {
                 continue;
             }
-            let mut to = BTreeSet::from([row["output"].as_str().unwrap_or("backing").to_owned()]);
-            to.extend(
-                row["sends"]
-                    .as_object()
-                    .into_iter()
-                    .flatten()
-                    .map(|(k, _)| k.clone()),
-            );
-            targets.insert(id.clone(), to);
+            let outputs = controlled_outputs(score, id);
+            targets.insert(id.clone(), outputs.into_keys().collect());
+        }
+        if has_pattern_outputs(score) {
+            if let Ok(list) = crate::playlist::Playlist::read(score) {
+                for (id, changes) in pattern_timeline(&list) {
+                    let Some(to) = targets.get_mut(id) else {
+                        continue;
+                    };
+                    if changes.contains_key(&0) && changes.values().all(|p| p.outputs.is_some()) {
+                        to.clear();
+                    }
+                    for pattern in changes.values() {
+                        if let Some(outputs) = &pattern.outputs {
+                            to.extend(outputs.keys().cloned());
+                        }
+                    }
+                }
+            }
         }
         Self { targets }
     }
@@ -523,7 +612,7 @@ impl Routes {
         self.targets.keys().map(String::as_str)
     }
 
-    /// Where `id` outputs and sends.
+    /// Direct destinations of `id`.
     pub fn targets(&self, id: &str) -> impl Iterator<Item = &str> {
         self.targets
             .get(id)
@@ -610,7 +699,7 @@ impl Routes {
         }
         ensure!(
             order.len() == self.targets.len(),
-            "These outputs and sends make a feedback loop"
+            "These connections make a feedback loop"
         );
         Ok(order)
     }

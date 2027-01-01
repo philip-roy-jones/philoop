@@ -54,7 +54,7 @@ fn signature(v: &Value) -> Result<String> {
     digest(&json!([p, v["files"]]))
 }
 
-/// Mix a bank of pre-fader stems as a song without buses or sends does:
+/// Mix a bank of pre-fader stems as a song without custom connections does:
 /// each track's stem at its fader, summed pairwise. Like FL Studio's
 /// Master, `backing` adds its own stem to that sum and its fader scales the
 /// whole mix.
@@ -377,7 +377,7 @@ pub(super) fn request(path: &Path, r: &Value, registry: Registry) -> Result<Valu
         );
         ensure!(
             !crate::mixer::routed(&v["score"]),
-            "Buses and sends mix tracks into each other. Use preview or export instead of a bank."
+            "Custom routing mixes tracks into each other. Use preview or export instead of a bank."
         );
         let c = tracks(&v)?;
         let graph = mix_graph_with(&c, score_pan_law(&v["score"]))?;

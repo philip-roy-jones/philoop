@@ -251,13 +251,17 @@ impl Mixer<'_> {
                     value,
                 )
             }
-            Self::Send(to) => {
-                let value = row["sends"][to]
-                    .as_f64()
-                    .with_context(|| format!("Track {track} has no send to {to}"))?;
+            Self::Output(to) => {
+                let value = crate::mixer::track_outputs(score, track)
+                    .remove(to)
+                    .with_context(|| format!("Track {track} has no connection to {to}"))?;
                 (
-                    Some("Send to"),
-                    score["tracks"][to]["name"].as_str().unwrap_or(to),
+                    Some("Output to"),
+                    if to == "backing" {
+                        "Master"
+                    } else {
+                        score["tracks"][to]["name"].as_str().unwrap_or(to)
+                    },
                     value,
                 )
             }
@@ -375,8 +379,8 @@ pub fn parameters(
             add(&Mixer::Eq(i, field).key())?;
         }
     }
-    for (id, _) in row["sends"].as_object().into_iter().flatten() {
-        add(&Mixer::Send(id).key())?;
+    for id in crate::mixer::track_outputs(score, track).keys() {
+        add(&Mixer::Output(id).key())?;
     }
     if score["playlist"]["samplers"].get(track).is_some() {
         for field in sampler::Field::ALL {

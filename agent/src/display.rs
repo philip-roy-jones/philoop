@@ -1,5 +1,5 @@
 use super::*;
-use music::playlist::{EqBand, Kind, PanLaw, Playlist};
+use music::playlist::{EqBand, Kind, PanLaw, Pattern, Playlist};
 use philoop_engine::Wave;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -195,7 +195,7 @@ pub fn song(path: &Path, view: &Value) -> Result<Value> {
     let pages = if playlist {
         let mut data = json!({"score":{"playlist":score["playlist"],"tracks":score["tracks"],"regions":score["regions"],"clips":score["clips"]},
             "clock":[rate, u64::MAX, grid_tempo]});
-        for key in ["meter", "tempo"] {
+        for key in ["meter", "tempo", "takes"] {
             if let Some(v) = score.get(key) {
                 data["score"][key] = v.clone();
             }
@@ -246,6 +246,21 @@ pub fn song(path: &Path, view: &Value) -> Result<Value> {
         let mut projection = PlaylistView::new(&clock, &data["score"])?;
         let root = path.parent().unwrap();
         if let Ok(list) = Playlist::read(score) {
+            for (id, source) in &list.audio_sources {
+                let Some(file) = score["takes"][&source.take].as_str() else {
+                    continue;
+                };
+                if let Some(peaks) = waves
+                    .entry(file)
+                    .or_insert_with(|| Peaks::read(root, file).ok())
+                    .as_ref()
+                {
+                    projection.audio_waves.insert(
+                        id.clone(),
+                        peaks.cut(&json!({}), source.frames, source.rate),
+                    );
+                }
+            }
             for track in &mut projection.tracks {
                 let Some(instrument) = track.instrument.as_mut() else {
                     continue;
@@ -350,7 +365,7 @@ pub struct Strip {
     pub gain: f64,
     /// From -1, hard left, to 1, hard right, with the project pan law.
     pub pan: f64,
-    /// Silences the strip, its pre-fader sends included.
+    /// Silences the strip, including its pre-fader outputs.
     pub mute: bool,
     pub color: Option<String>,
     pub fx_enabled: bool,
@@ -363,9 +378,7 @@ pub struct Strip {
     pub slots: Vec<Option<FxSlotView>>,
     /// The playing effects in chain order, each with its kind.
     pub effects: Vec<(String, String)>,
-    /// The tracks playing straight into it through their outputs or sends,
-    /// left to right: a bus's inputs, or for Master every track whose
-    /// output is Master. Other tracks have none.
+    /// Source track IDs connected directly to this strip, in track order.
     pub inputs: Vec<String>,
 }
 
@@ -393,46 +406,42 @@ pub struct InstrumentView {
     pub missing: bool,
 }
 
-/// A send from a track to a bus.
+/// One cable from a track to a Mixer insert or Master.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct SendView {
+pub struct ConnectionView {
+    /// The destination track ID, or `backing` for Master.
     pub bus: String,
-    /// The bus's name.
+    /// The destination's display name.
     pub name: String,
-    /// Linear send level from 0 to `MAX_VOLUME`, 1 for 0 dB.
+    /// Linear level from 0 to `MAX_VOLUME`, 1 for 0 dB.
     pub gain: f64,
     /// Taps before the fader instead of after it.
     pub pre: bool,
 }
 
-/// A Mixer strip, optionally associated with a Playlist row.
+/// A source or a bus, including its mix settings and output cables.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TrackView {
     pub id: String,
     pub kind: Kind,
     pub name: String,
-    /// Its 0-based place after Master in the expanded Mixer tree.
+    /// Its 0-based place in the expanded track tree.
     pub index: usize,
     /// 0 on the top level, one more inside each bus.
     pub depth: usize,
-    /// The bus it outputs to and shows under, `None` on the top level.
+    /// Its parent in track order, `None` on the top level.
     pub parent: Option<String>,
-    /// A bus whose members, and theirs, the Mixer hides.
+    /// Whether this bus is folded in the track tree.
     pub folded: bool,
-    /// How many tracks output to it directly. A bus with members has a fold
-    /// arrow.
+    /// Number of immediate children in track order.
     pub members: usize,
     /// An instrument track's instrument. Audio and bus tracks have none.
     pub instrument: Option<InstrumentView>,
     pub solo: bool,
     /// A solo elsewhere leaves it audible. Mute is separate.
     pub heard: bool,
-    /// The bus it outputs to, or `backing` for Master.
-    pub output: String,
-    /// That bus's name, or "Master".
-    pub output_name: String,
-    /// Its sends in track order.
-    pub sends: Vec<SendView>,
+    /// All outbound cables in track order, starting with Master if connected.
+    pub outputs: Vec<ConnectionView>,
     pub separator: bool,
     pub cut_self: Option<u8>,
     pub cut_by: Option<u8>,
@@ -440,11 +449,42 @@ pub struct TrackView {
     pub strip: Strip,
 }
 
-/// A MIDI clip on its instrument track.
+impl TrackView {
+    fn empty_midi_source() -> Self {
+        Self {
+            id: String::new(),
+            kind: Kind::Instrument,
+            name: String::new(),
+            index: 0,
+            depth: 0,
+            parent: None,
+            folded: false,
+            members: 0,
+            instrument: None,
+            solo: false,
+            heard: true,
+            outputs: vec![],
+            separator: false,
+            cut_self: None,
+            cut_by: None,
+            swing_mix: 1.,
+            strip: Strip::default(),
+        }
+    }
+}
+
+/// A MIDI placement or an unplaced pattern in the picker.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MidiClip {
     pub id: String,
+    /// Primary instrument, or empty until the first note assigns one.
     pub track: String,
+    /// Instruments with notes, primary first when it has notes.
+    #[serde(default)]
+    pub instruments: Vec<String>,
+    /// Additional instruments with stored note maps.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<String>,
     /// The notes it plays, shared with any linked copy.
     pub pattern: String,
     pub tick: u64,
@@ -460,8 +500,30 @@ pub struct MidiClip {
     pub color: Option<String>,
     /// Another clip shares its notes.
     pub linked: bool,
-    /// How many notes it has.
+    /// Note count across all instruments.
     pub notes: usize,
+}
+
+impl MidiClip {
+    fn from_pattern(id: &str, pattern_id: &str, pattern: &Pattern, track: &str) -> Self {
+        let mut instruments = Vec::new();
+        let mut notes = 0;
+        for (instrument, part) in pattern.instruments(track) {
+            instruments.push(instrument.to_owned());
+            notes += part.len();
+        }
+        Self {
+            id: id.into(),
+            track: track.into(),
+            instruments,
+            parts: pattern.parts.keys().cloned().collect(),
+            pattern: pattern_id.into(),
+            name: pattern.name.clone(),
+            color: pattern.color.clone(),
+            notes,
+            ..Default::default()
+        }
+    }
 }
 
 /// A Playlist marker, which counts ticks.
@@ -501,12 +563,18 @@ pub struct AudioClip {
 pub struct PlaylistView {
     /// Source IDs, direct owner/parameter lanes and /id curves in Playlist order.
     pub playlist_order: Vec<String>,
-    /// All Mixer strips left to right, including folded members.
+    /// Project tracks in tree order. The Mixer displays buses in this order after Master.
     pub tracks: Vec<TrackView>,
     /// Master's strip, always there.
     pub master: Strip,
     /// MIDI clips by track and tick.
     pub clips: Vec<MidiClip>,
+    /// Patterns without a placement use midi/<pattern> as their editor ID.
+    #[serde(default)]
+    pub unplaced: Vec<MidiClip>,
+    /// One routing node per MIDI pattern, shared by every linked placement.
+    #[serde(default)]
+    pub midi_sources: Vec<TrackView>,
     /// Markers in order.
     pub markers: Vec<Marker>,
     /// Audio clips by track and start.
@@ -521,6 +589,9 @@ pub struct PlaylistView {
     pub swing: f64,
     /// Downsampled waveform bins of each Sampler's sample (display only).
     pub sampler_waves: HashMap<String, Vec<f32>>,
+    /// Native waveform of the shared sound, even with no placements.
+    #[serde(default)]
+    pub audio_waves: HashMap<String, Vec<f32>>,
 }
 
 const PACT: &str = "PACT instrument";
@@ -561,6 +632,22 @@ fn instrument(score: &Value, list: &Playlist, id: &str) -> InstrumentView {
 }
 
 impl PlaylistView {
+    /// All MIDI editor targets, including patterns outside the timeline.
+    pub fn midi_clips(&self) -> impl Iterator<Item = &MidiClip> {
+        self.clips.iter().chain(&self.unplaced)
+    }
+
+    pub fn midi_clip(&self, id: &str) -> Option<&MidiClip> {
+        self.midi_clips().find(|clip| clip.id == id)
+    }
+
+    /// The cables available in the Routing window. Rack entries provide the instruments.
+    pub fn routing_tracks(&self) -> impl Iterator<Item = &TrackView> {
+        self.midi_sources
+            .iter()
+            .chain(self.tracks.iter().filter(|t| t.kind != Kind::Instrument))
+    }
+
     /// Use the same exact beat boundaries for drafts and saved projections.
     pub fn new(clock: &music::Clock, score: &Value) -> Result<Self> {
         let list = Playlist::read(score)?;
@@ -632,20 +719,26 @@ impl PlaylistView {
             master: strip("backing"),
             ..Default::default()
         };
-        for (i, row) in tree.iter().enumerate() {
-            let (id, t) = (&row.id, &row.track);
-            let output = t.output.clone().unwrap_or_else(|| "backing".into());
-            let mut sends: Vec<SendView> = t
-                .sends
-                .iter()
-                .map(|(bus, gain)| SendView {
-                    bus: bus.clone(),
-                    name: name(bus),
-                    gain: *gain,
-                    pre: t.pre_sends.contains(bus),
+        let cables = |outputs: std::collections::BTreeMap<String, f64>,
+                      pre: std::collections::BTreeSet<String>| {
+            let mut outputs: Vec<_> = outputs
+                .into_iter()
+                .map(|(bus, gain)| ConnectionView {
+                    name: name(&bus),
+                    pre: pre.contains(&bus),
+                    bus,
+                    gain,
                 })
                 .collect();
-            sends.sort_by_key(|s| (place(&s.bus), s.bus.clone()));
+            outputs.sort_by_key(|c| index.get(c.bus.as_str()).copied());
+            outputs
+        };
+        for (i, row) in tree.iter().enumerate() {
+            let (id, t) = (&row.id, &row.track);
+            let outputs = cables(
+                music::mixer::track_outputs(score, id),
+                music::mixer::pre_outputs(score, id),
+            );
             view.tracks.push(TrackView {
                 id: id.clone(),
                 kind: t.kind,
@@ -658,9 +751,7 @@ impl PlaylistView {
                 instrument: (t.kind == Kind::Instrument).then(|| instrument(score, &list, id)),
                 solo: t.solo,
                 heard: !silenced.contains(id),
-                output_name: name(&output),
-                output,
-                sends,
+                outputs,
                 separator: t.separator,
                 cut_self: t.cut_self,
                 cut_by: t.cut_by,
@@ -682,11 +773,15 @@ impl PlaylistView {
             }
             Ok(boundaries[&tick])
         };
+        let mut routing_instruments = HashMap::new();
         for (id, p) in &list.placements {
             let pattern = list
                 .patterns
                 .get(&p.pattern)
                 .context("Unknown clip notes")?;
+            routing_instruments
+                .entry(p.pattern.as_str())
+                .or_insert_with(|| p.routing_instrument(pattern));
             let length = p.span_ticks(pattern, bar);
             let end = p
                 .tick
@@ -694,8 +789,8 @@ impl PlaylistView {
                 .context("Clip position overflow")?;
             view.bounds.insert(id.clone(), [at(p.tick)?, at(end)?]);
             let win_end = p.offset.saturating_add(length);
-            let mut miniatures = Vec::with_capacity(pattern.events.len());
-            for note in pattern.events.values() {
+            let mut miniatures = Vec::new();
+            for note in pattern.all_notes() {
                 if note.mute || note.tick < p.offset || note.tick >= win_end {
                     continue;
                 }
@@ -708,24 +803,55 @@ impl PlaylistView {
             }
             view.miniatures.insert(id.clone(), miniatures);
             view.clips.push(MidiClip {
-                id: id.clone(),
-                track: p.track.clone(),
-                pattern: p.pattern.clone(),
                 tick: p.tick,
                 length,
                 offset: p.offset,
                 length_override: p.length,
                 mute: p.mute,
                 group: p.group.clone(),
-                name: pattern.name.clone(),
-                color: pattern.color.clone(),
                 linked: list.linked(id),
-                notes: pattern.events.len(),
+                ..MidiClip::from_pattern(id, &p.pattern, pattern, &p.track)
             });
         }
         view.clips.sort_by(|a, b| {
             (place(&a.track), a.tick, &a.id).cmp(&(place(&b.track), b.tick, &b.id))
         });
+        for (id, pattern) in &list.patterns {
+            let std::collections::hash_map::Entry::Vacant(entry) =
+                routing_instruments.entry(id.as_str())
+            else {
+                continue;
+            };
+            entry.insert(pattern.routing_instrument(&pattern.track));
+            view.unplaced.push(MidiClip {
+                length: pattern.length(bar),
+                ..MidiClip::from_pattern(&format!("midi/{id}"), id, pattern, &pattern.track)
+            });
+        }
+        for clip in view.clips.iter().chain(&view.unplaced) {
+            let Some(instrument) = routing_instruments.remove(clip.pattern.as_str()) else {
+                continue;
+            };
+            let pattern = &list.patterns[&clip.pattern];
+            let source = if instrument.is_empty() {
+                TrackView::empty_midi_source()
+            } else {
+                let i = index.get(instrument).context("Missing MIDI instrument")?;
+                view.tracks[*i].clone()
+            };
+            let (outputs, pre) = pattern.routing(score, instrument);
+            view.midi_sources.push(TrackView {
+                id: format!("midi/{}", clip.pattern),
+                name: clip.name.clone(),
+                index: view.midi_sources.len(),
+                outputs: cables(outputs, pre),
+                strip: Strip {
+                    color: clip.color.clone(),
+                    ..Default::default()
+                },
+                ..source
+            });
+        }
         for (name, &tick) in &list.markers {
             view.markers.push(Marker {
                 name: name.clone(),
@@ -825,6 +951,77 @@ fn waveform_keeps_an_isolated_transient_between_columns() -> Result<()> {
 }
 
 #[test]
+fn new_buses_share_the_default_name_but_keep_distinct_ids_and_track_order() -> Result<()> {
+    let mut score = json!({"tempo":[[0,120]],"tracks":{},"playlist":Playlist::default()});
+    let clock = music::Clock::new(48000, u64::MAX, &score)?;
+    let empty = PlaylistView::new(&clock, &score)?;
+    assert!(empty.tracks.is_empty());
+    assert!(empty.master.inputs.is_empty());
+    let op = json!({"op":"add_track","kind":"bus"});
+    let add = ArrangementEdit::plan(&score, &clock, &op)?;
+    assert_eq!(add.id.as_deref(), Some("insert"));
+    score = music::project_edits(&score, &add.edits)?;
+    let view = PlaylistView::new(&clock, &score)?;
+    assert_eq!(view.tracks.len(), 1);
+    let bus = &view.tracks[0];
+    assert_eq!(bus.kind, Kind::Bus);
+    assert_eq!(bus.index, 0);
+    assert_eq!(bus.id, "insert");
+    assert_eq!(bus.name, "Insert");
+    assert_eq!(view.master.inputs, ["insert"]);
+    assert_eq!(bus.outputs[0].bus, "backing");
+    assert_eq!(bus.strip.gain, 1.);
+    assert!(bus.strip.fx_enabled);
+    assert_eq!(bus.strip.eq, EqBand::defaults());
+    assert_eq!(bus.strip.slots, vec![None; music::playlist::FX_SLOTS]);
+    let another = ArrangementEdit::plan(&score, &clock, &op)?;
+    assert_eq!(another.id.as_deref(), Some("insert-2"));
+    score = music::project_edits(&score, &another.edits)?;
+    let view = PlaylistView::new(&clock, &score)?;
+    assert_eq!(view.master.inputs, ["insert", "insert-2"]);
+    for bus in &view.tracks {
+        assert_eq!(bus.name, "Insert");
+        assert!(serde_json::to_value(bus)?.get("insert").is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn routing_projects_every_cable_at_both_ends_and_preserves_disconnected_tracks() -> Result<()> {
+    let score = json!({
+        "tempo":[[0,120]],
+        "tracks":{
+            "keys":{"kind":"instrument","name":"Keys","position":0,
+                "outputs":{"room":0.25,"backing":0.75,"delay":0.5},"pre_outputs":["backing"]},
+            "loop":{"kind":"audio","name":"Loop","position":1,"outputs":{}},
+            "room":{"kind":"bus","name":"Room","position":2},
+            "delay":{"kind":"bus","name":"Delay","position":3}
+        },
+        "playlist":{"samplers":{"keys":{}},"patterns":{},"placements":{},"markers":{}}
+    });
+    let clock = music::Clock::new(48000, u64::MAX, &score)?;
+    let view = PlaylistView::new(&clock, &score)?;
+    let row = |id: &str| view.tracks.iter().find(|t| t.id == id).unwrap();
+    let keys = serde_json::to_value(row("keys"))?;
+    assert_eq!(
+        keys["outputs"],
+        json!([
+            {"bus":"backing","name":"Master","gain":0.75,"pre":true},
+            {"bus":"room","name":"Room","gain":0.25,"pre":false},
+            {"bus":"delay","name":"Delay","gain":0.5,"pre":false}
+        ])
+    );
+    for old in ["output", "output_name", "sends"] {
+        assert!(keys.get(old).is_none());
+    }
+    assert_eq!(row("room").strip.inputs, ["keys"]);
+    assert_eq!(row("delay").strip.inputs, ["keys"]);
+    assert_eq!(view.master.inputs, ["keys", "room", "delay"]);
+    assert!(row("loop").outputs.is_empty());
+    Ok(())
+}
+
+#[test]
 fn the_playlist_view_shows_tracks_routing_and_clips_on_the_tempo_map() -> Result<()> {
     let note =
         |tick: u64, pitch: u8| json!({"tick":tick,"duration":960,"pitch":pitch,"velocity":90});
@@ -863,6 +1060,14 @@ fn the_playlist_view_shows_tracks_routing_and_clips_on_the_tempo_map() -> Result
     });
     let clock = music::Clock::new(48000, u64::MAX, &score)?;
     let view = PlaylistView::new(&clock, &score)?;
+    assert_eq!(
+        view.tracks
+            .iter()
+            .filter(|t| t.kind == Kind::Bus)
+            .map(|t| t.id.as_str())
+            .collect::<Vec<_>>(),
+        ["drums", "verb"]
+    );
     let rows: Vec<_> = view
         .tracks
         .iter()
@@ -871,8 +1076,8 @@ fn the_playlist_view_shows_tracks_routing_and_clips_on_the_tempo_map() -> Result
                 t.id.as_str(),
                 t.kind,
                 t.index,
-                t.output.as_str(),
-                t.output_name.as_str(),
+                t.outputs[0].bus.as_str(),
+                t.outputs[0].name.as_str(),
                 t.heard,
             )
         })
@@ -910,13 +1115,21 @@ fn the_playlist_view_shows_tracks_routing_and_clips_on_the_tempo_map() -> Result
     );
     let keys = &view.tracks[2];
     assert_eq!(
-        keys.sends,
-        [SendView {
-            bus: "verb".into(),
-            name: "Verb".into(),
-            gain: 0.5,
-            pre: true
-        }]
+        keys.outputs,
+        [
+            ConnectionView {
+                bus: "drums".into(),
+                name: "Drums".into(),
+                gain: 1.,
+                pre: false
+            },
+            ConnectionView {
+                bus: "verb".into(),
+                name: "Verb".into(),
+                gain: 0.5,
+                pre: true
+            }
+        ]
     );
     assert_eq!(keys.strip.effects, [("warm".into(), "patch".into())]);
     assert_eq!(keys.strip.slots.len(), 25);
@@ -1112,6 +1325,45 @@ fn playlist_view_keeps_mixer_nesting_separate_from_playlist_rows() -> Result<()>
     assert_eq!(json["master"]["inputs"], json!(["keys", "drums", "verb"]));
     let read: PlaylistView = serde_json::from_value(json)?;
     assert_eq!(read, view);
+    Ok(())
+}
+
+#[test]
+fn midi_graph_and_first_cable_edit_inherit_the_instrument_with_notes() -> Result<()> {
+    let mut score = json!({
+        "tempo":[[0,120]],
+        "tracks":{
+            "kick":{"kind":"instrument","name":"Kick","position":0},
+            "snare":{"kind":"instrument","name":"Snare","position":1,
+                "outputs":{"room":0.5},"pre_outputs":["room"]},
+            "room":{"kind":"bus","name":"Room","position":2}
+        },
+        "playlist":{
+            "samplers":{"kick":{},"snare":{}},
+            "patterns":{"kit":{"name":"Kit","events":{},
+                "parts":{"snare":{"hit":{"tick":0,"duration":240,"pitch":60,"velocity":100}}}}},
+            "placements":{"first":{"pattern":"kit","tick":0,"track":"kick"}},
+            "markers":{}
+        }
+    });
+    let clock = music::Clock::new(48000, u64::MAX, &score)?;
+    let view = PlaylistView::new(&clock, &score)?;
+    assert_eq!(view.midi_sources[0].outputs, view.tracks[1].outputs);
+    let change = music::playlist::ConnectionChange {
+        from: Some("room".into()),
+        to: Some("master".into()),
+        ..Default::default()
+    };
+    let (_, edits) = music::playlist::connect_edits(&score, "midi/kit", &change)?;
+    let next = music::project_edits(&score, &edits)?;
+    let kit = &next["playlist"]["patterns"]["kit"];
+    assert_eq!(kit["outputs"], json!({"backing":0.5}));
+    assert_eq!(kit["pre_outputs"], json!(["backing"]));
+    assert_eq!(next["tracks"], score["tracks"]);
+
+    score["playlist"]["patterns"]["kit"]["parts"] = json!({});
+    let silent = PlaylistView::new(&clock, &score)?;
+    assert_eq!(silent.midi_sources[0].outputs, silent.tracks[0].outputs);
     Ok(())
 }
 

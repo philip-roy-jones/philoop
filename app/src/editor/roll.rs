@@ -935,13 +935,15 @@ pub(crate) struct State {
     vzoom: f32,
     active_color: u8,
     scale_highlight: bool,
+    ghost_notes: bool,
     scale_root: u8,
     scale_kind: ScaleKind,
     lane_height: f32,
     lane_compact: bool,
     lane_target: ControlTarget,
-    shown: Option<String>,
+    shown: Option<(String, String)>,
     shown_offset: u64,
+    refusal: Option<(String, f64)>,
     picked: BTreeSet<String>,
     chose: bool,
     template: Option<Hit>,
@@ -971,6 +973,7 @@ impl Default for State {
             vzoom: 0.,
             active_color: 0,
             scale_highlight: false,
+            ghost_notes: true,
             scale_root: 0,
             scale_kind: ScaleKind::Major,
             lane_height: LANE_DEFAULT,
@@ -978,6 +981,7 @@ impl Default for State {
             lane_target: ControlTarget::Velocity,
             shown: None,
             shown_offset: 0,
+            refusal: None,
             picked: BTreeSet::new(),
             chose: false,
             template: None,
@@ -1785,31 +1789,25 @@ fn menu_rows(ui: &mut Ui) {
 }
 
 impl Studio {
-    pub(super) fn roll(&mut self, ui: &mut Ui, bar: &mut TitleBar, s: &Song, d: &Pages) {
-        let clip = d
-            .view
-            .clips
-            .iter()
-            .find(|c| self.editor.clip.as_ref() == Some(&c.id));
-        let title = clip.map_or_else(
-            || "Piano roll".to_owned(),
-            |c| {
-                format!(
-                    "Piano roll - {} › {}{}",
-                    track_name(d, &c.track),
-                    c.name,
-                    if c.linked { " (linked)" } else { "" }
-                )
-            },
-        );
-        bar.title(title);
+    pub(super) fn roll(
+        &mut self,
+        ui: &mut Ui,
+        bar: &mut TitleBar,
+        s: &Song,
+        d: &Pages,
+        clip: &MidiClip,
+    ) {
         let menu_action = self.roll_window_menu(bar);
         let tool_action = self.roll_tools(ui, bar);
         let st = &mut self.editor.roll;
-        let shown = clip.map(|c| c.id.clone());
-        let shown_offset = clip.map_or(0, |c| c.offset);
+        let shown = Some((
+            clip.id.clone(),
+            self.editor.part.as_ref().unwrap_or(&clip.track).clone(),
+        ));
+        let shown_offset = clip.offset;
         if st.shown != shown {
             st.shown = shown;
+            st.refusal = None;
             st.shown_offset = shown_offset;
             st.picked.clear();
             st.chose = true;
@@ -1833,25 +1831,40 @@ impl Studio {
         }
         st.stopped = stop;
         let before = st.picked.clone();
-        if let Some(clip) = clip {
-            if !bar.minimized() {
-                self.piano_roll(ui, bar.focused(), s, d, clip, menu_action.or(tool_action));
-            }
-            self.roll_focus(&clip.id, &before);
-        } else if !bar.minimized() {
-            ui.painter().label(
-                ui.max_rect().center(),
-                Align2::CENTER_CENTER,
-                "Double-click a clip in the Playlist to edit its notes.",
-                13.,
-                QUIET,
+        self.piano_roll(ui, bar.focused(), s, d, clip, menu_action.or(tool_action));
+        self.roll_focus(clip, &before);
+        if let Some((message, _)) = self
+            .editor
+            .roll
+            .refusal
+            .as_ref()
+            .filter(|(_, until)| ui.input(|i| i.time) < *until)
+        {
+            let area = ui.max_rect().shrink(8.);
+            let galley = ui.painter().layout(
+                message.clone(),
+                FontId::proportional(12.),
+                WHITE,
+                (area.width() - 20.).max(1.),
             );
+            let warning = Rect::from_center_size(
+                area.center_top() + vec2(0., 8. + galley.size().y / 2.),
+                galley.size() + vec2(20., 14.),
+            );
+            ui.painter().block(warning, 3, HEADER);
+            ui.painter().outline(warning, 3, ACCENT);
+            ui.painter()
+                .galley(warning.min + vec2(10., 7.), galley, WHITE);
         }
     }
 
     fn roll_window_menu(&mut self, bar: &mut TitleBar) -> Option<RollAction> {
         let mut action = None;
         bar.menu(|ui| {
+            ui.checkbox(
+                &mut self.editor.roll.ghost_notes,
+                "Ghost notes from other instruments",
+            );
             let mut scale_on = self.editor.roll.scale_highlight;
             let s_resp = ui.checkbox(&mut scale_on, "Scale highlighting   Alt+B");
             self.pages.probe("roll-menu-scale", s_resp.rect.center());
@@ -1916,7 +1929,7 @@ impl Studio {
         action
     }
 
-    fn roll_focus(&mut self, clip: &str, before: &BTreeSet<String>) {
+    fn roll_focus(&mut self, clip: &MidiClip, before: &BTreeSet<String>) {
         let st = &mut self.editor.roll;
         if !std::mem::take(&mut st.chose) && st.picked == *before {
             return;
@@ -1928,7 +1941,13 @@ impl Studio {
         } else {
             let events = st.picked.iter().cloned().collect();
             self.focus(Focus::Notes {
-                clip: clip.into(),
+                clip: clip.id.clone(),
+                instrument: self
+                    .editor
+                    .part
+                    .as_ref()
+                    .filter(|id| **id != clip.track && !clip.track.is_empty())
+                    .cloned(),
                 events,
             });
         }
@@ -2283,9 +2302,15 @@ impl Studio {
         let meter = s.meter;
         let id = clip.id.as_str();
         let length = clip.length;
+        let instrument = self.editor.part.as_ref().unwrap_or(&clip.track).clone();
+        let audition = |studio: &mut Studio, mut note: Note| {
+            note.tick = clip.tick.saturating_add(note.tick);
+            studio.audition_note(&instrument, note);
+        };
         let own: BTreeMap<String, Hit> = d.playlist.patterns[&clip.pattern]
-            .events
-            .iter()
+            .part(&clip.track, &instrument)
+            .into_iter()
+            .flatten()
             .filter_map(|(k, n)| {
                 let tick = n.tick.checked_sub(clip.offset)?;
                 Some((k.clone(), Hit { tick, ..Hit::of(n) }))
@@ -2371,12 +2396,12 @@ impl Studio {
             .saturating_add(ROOM * meter.bar())
             .max(wide.div_ceil(meter.bar()) * meter.bar());
         let steps = room.div_ceil(STEP);
-        let salt = ("roll", id);
+        let salt = ("roll", id, &instrument);
         let mut scroll = ScrollArea::both()
             .id_salt(salt)
             .auto_shrink([false, false])
             .drag_to_scroll(false);
-        let visited = ui.id().with(("roll-visited", id));
+        let visited = ui.id().with(("roll-visited", id, &instrument));
         let opened = ui.data(|m| m.get_temp::<(f32, f32)>(visited));
         let scrolled_id = ui.make_persistent_id(Id::new(salt));
         let scrolled = opened.is_some_and(|(_, at)| {
@@ -2599,6 +2624,37 @@ impl Studio {
                 p.rule(pos2(x, body.top()), pos2(x, body.bottom()), line);
             }
 
+            if self.editor.roll.ghost_notes {
+                let pattern = &d.playlist.patterns[&clip.pattern];
+                for (track, events) in pattern.instruments(&clip.track) {
+                    if track == instrument || events.is_empty() {
+                        continue;
+                    }
+                    let tint = d
+                        .view
+                        .tracks
+                        .iter()
+                        .find(|t| t.id == track)
+                        .map_or(QUIET, playlist::track_color)
+                        .gamma_multiply(0.25);
+                    for note in events.values() {
+                        if note.mute || !(lo..=hi).contains(&note.pitch) {
+                            continue;
+                        }
+                        let Some(tick) = note.tick.checked_sub(clip.offset) else {
+                            continue;
+                        };
+                        let rect = g.note(&Hit {
+                            tick,
+                            ..Hit::of(note)
+                        });
+                        if rect.intersects(body) {
+                            p.block(rect, 2, tint);
+                        }
+                    }
+                }
+            }
+
             let allow_left = self.editor.allow_left_resize;
             let blank = ui.interact(
                 body,
@@ -2653,10 +2709,15 @@ impl Studio {
                     self.pages.probe(&format!("key-{pitch}"), at);
                 }
             }
+            let placed = d.playlist.placements.contains_key(id);
             let ruler_resp = ui.interact(
                 ruler,
                 ui.id().with(("roll-ruler", id, ep)),
-                Sense::click_and_drag(),
+                if placed {
+                    Sense::click_and_drag()
+                } else {
+                    Sense::hover()
+                },
             );
             self.pages.probe("roll-ruler", ruler.center());
             let velocity = (lane_h > 0.).then(|| {
@@ -2897,7 +2958,7 @@ impl Studio {
                     let mut sounding = BTreeSet::new();
                     for (k, n) in &own {
                         if !n.mute && (n.tick as f64) <= cur_tick && cur_tick < n.end() as f64 {
-                            self.audition_note(&clip.track, n.note());
+                            audition(self, n.note());
                             sounding.insert(k.clone());
                             self.editor.roll.held = Some(n.pitch);
                         }
@@ -2935,7 +2996,7 @@ impl Studio {
                         sc.sounding = now_sounding;
                         scrub_x = Some(now.x.clamp(body.left(), body.right()));
                         for n in to_play {
-                            self.audition_note(&clip.track, n.note());
+                            audition(self, n.note());
                             self.editor.roll.held = Some(n.pitch);
                         }
                         self.hint(format!(
@@ -3347,10 +3408,7 @@ impl Studio {
             if let Some(w) = &mut self.editor.roll.swipe {
                 if ui.input(|i| i.pointer.button_down(w.button)) {
                     if let Some(now) = pointer {
-                        let from = w.last.unwrap_or(now);
-                        let samples = ((now - from).length() / 3.).ceil().max(1.) as usize;
-                        for i in 0..=samples {
-                            let at = from + (now - from) * (i as f32 / samples as f32);
+                        for at in stroke_points(w.last.unwrap_or(now), now) {
                             w.crossed.extend(
                                 hits.iter()
                                     .filter(|h| h.2.contains(at))
@@ -3444,8 +3502,15 @@ impl Studio {
                 }
                 let sounding = holding.map(|n| n.pitch);
                 if sounding != self.editor.roll.held || (pressed && sounding.is_some()) {
-                    if let Some(pitch) = sounding {
-                        self.audition(&clip.track, pitch);
+                    if let Some(hit) = holding {
+                        audition(
+                            self,
+                            Note {
+                                tick: hit.tick,
+                                pitch: hit.pitch,
+                                ..Default::default()
+                            },
+                        );
                     }
                     self.editor.roll.held = sounding;
                 }
@@ -3685,7 +3750,7 @@ impl Studio {
             rp.block(ruler, 0, HEADER);
             let range_ticks = if let Some((a, b)) = self.editor.roll.ruler_drag {
                 (a != b).then_some((a.min(b) as f64, a.max(b) as f64))
-            } else if let Some([fa, fb]) = self.range {
+            } else if let Some([fa, fb]) = self.range.filter(|_| placed) {
                 let base_t = clip.tick as f64;
                 let ta = frame_to_tick(d, fa) - base_t;
                 let tb = frame_to_tick(d, fb) - base_t;
@@ -4413,13 +4478,22 @@ impl Studio {
             return;
         }
         let mut op = json!({"op":"notes","clip":clip.id});
+        if let Some(instrument) = &self.editor.part {
+            op["instrument"] = json!(instrument);
+        }
         if !set.is_empty() {
             op["set"] = json!(set);
         }
         if !remove.is_empty() {
             op["remove"] = json!(remove);
         }
-        self.edit(op);
+        self.editor.roll.refusal = if self.edit(op) {
+            None
+        } else {
+            self.ctx
+                .request_repaint_after(std::time::Duration::from_secs(3));
+            Some((self.status.clone(), self.ctx.input(|i| i.time) + 3.))
+        };
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4674,7 +4748,7 @@ impl Studio {
         if none {
             self.editor.roll.pick([]);
         }
-        if select_time {
+        if select_time && d.playlist.placements.contains_key(&clip.id) {
             let length = clip.length;
             let targets: Vec<&Hit> = if self.editor.roll.picked.is_empty() {
                 own.values().collect()

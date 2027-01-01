@@ -1,11 +1,5 @@
 use super::*;
-
-fn add(d: &mut Desktop) {
-    let old = token(d);
-    click(d, "playlist-add-track");
-    click(d, "track-menu-add-automation");
-    settle(d, &old);
-}
+use crate::tests::mixer::rack_envelopes;
 
 fn link(d: &mut Desktop, track: &str, key: &str) {
     let old = token(d);
@@ -18,16 +12,15 @@ fn link(d: &mut Desktop, track: &str, key: &str) {
 }
 
 #[test]
-fn top_add_menu_creates_a_second_independent_automation_without_a_picker() {
+fn picker_and_top_add_menu_create_independent_automation_channels() {
     let mut d = open();
-    add(&mut d);
     let old = token(&d);
-    click(&mut d, "menu-ADD");
-    d.pause();
-    click(&mut d, "track-menu-add-automation");
+    click(&mut d, "picker-Automation");
+    click(&mut d, "picker-empty");
     settle(&mut d, &old);
-    visible_automation(&mut d, &["curve-1", "curve-2"]);
-    assert_eq!(at(&d, "automation-grid"), at(&d, "automation-grid-curve-2"));
+    add_automation(&mut d);
+    rack_envelopes(&mut d, &["/1", "/2"]);
+    assert!(at(&d, "rack-name-/2").y > at(&d, "rack-name-/1").y);
     assert!(data(&d).playlist.automation.is_empty());
     assert!(data(&d)
         .playlist
@@ -35,7 +28,7 @@ fn top_add_menu_creates_a_second_independent_automation_without_a_picker() {
         .values()
         .all(|c| c.targets.is_empty()));
     undo(&mut d);
-    visible_automation(&mut d, &["curve-1"]);
+    rack_envelopes(&mut d, &["/1"]);
 }
 
 #[test]
@@ -44,35 +37,36 @@ fn add_draw_and_link_one_curve_to_a_folded_bus_and_master() {
     fold(&mut d, "drums");
     let original = d.prefix(4800);
     let tracks = data(&d).view.tracks.clone();
-    add(&mut d);
-    visible_automation(&mut d, &["curve-1"]);
+    add_automation(&mut d);
+    rack_envelopes(&mut d, &["/1"]);
     assert_eq!(data(&d).view.playlist_order.last().unwrap(), "/1");
     assert!(data(&d).playlist.curves["1"].targets.is_empty());
     assert!(data(&d).playlist.curves["1"].lane.points.is_empty());
     assert!(!d.app.pages.probes.contains_key("track-menu-owner-backing"));
-    for (tick, offset) in [(TICKS, -12.), (TICKS * 3., 16.)] {
+    curve_editor::editor(&mut d);
+    curve_editor::tap(&mut d, 0.25, 0.75);
+    curve_editor::tap(&mut d, 0.75, 0.25);
+    curve_editor::close(&mut d);
+    for tick in [TICKS, TICKS * 3.] {
         let old = token(&d);
-        d.tap(pos2(
-            ruler(&d, tick).x,
-            at(&d, "automation-grid-curve-1").y + offset,
-        ));
+        d.tap(spot(&d, 5, tick));
         settle(&mut d, &old);
     }
     let lane = data(&d).playlist.curves["1"].lane.clone();
     assert_eq!(lane.clips.len(), 2);
-    assert_eq!(lane.all_points().count(), 2);
-    assert!(lane.value(TICKS as u64) > lane.value(3 * TICKS as u64));
+    assert_eq!(lane.all_points().count(), 4);
+    assert!(lane.value((1.25 * TICKS) as u64) > lane.value((3.75 * TICKS) as u64));
     assert_eq!(hear(&mut d), original);
     link(&mut d, "kit", "pan");
     link(&mut d, "backing", "gain");
     assert!(d.app.agent.history()[0].contains("Automation 1   2 points · 2 targets"));
-    visible_automation(&mut d, &["curve-1"]);
+    rack_envelopes(&mut d, &["/1"]);
     assert_eq!(data(&d).playlist.linked_curve("kit", "pan"), Some("1"));
     assert_eq!(data(&d).playlist.linked_curve("backing", "gain"), Some("1"));
     assert_eq!(data(&d).view.tracks, tracks);
     assert_ne!(hear(&mut d), original);
     d.app.open_automation("kit".into(), "pan".into());
-    visible_automation(&mut d, &["curve-1"]);
+    rack_envelopes(&mut d, &["/1"]);
     assert_eq!(at(&d, "automation-grid"), at(&d, "automation-grid-curve-1"));
     for (track, key) in [("kit", "pan"), ("backing", "gain")] {
         let old = token(&d);
@@ -91,16 +85,27 @@ fn add_draw_and_link_one_curve_to_a_folded_bus_and_master() {
 #[test]
 fn blank_curve_reorders_reopens_and_survives_erasing_its_last_point() {
     let mut d = open();
+    let old = token(&d);
+    d.app.edit(
+        json!({"op":"automation","track":"master","parameter":"gain","lane":{"points":[[0,1.0]]}}),
+    );
+    settle(&mut d, &old);
+    let master = data(&d).view.playlist_order.len() - 1;
+    assert_eq!(data(&d).view.playlist_order[master], "backing/gain");
     d.key(Key::A, Modifiers::NONE);
-    add(&mut d);
+    add_automation(&mut d);
+    rack_envelopes(&mut d, &["backing/gain", "/1"]);
     let old = token(&d);
     d.sweep(
-        at(&d, "curve-title-1"),
-        at(&d, "track-snare"),
+        at(&d, "rack-name-/1"),
+        at(&d, "rack-name-backing/gain") - vec2(0., 4.),
         Modifiers::NONE,
     );
     settle(&mut d, &old);
-    assert_eq!(data(&d).view.playlist_order[1], "/1");
+    assert_eq!(
+        &data(&d).view.playlist_order[master..],
+        ["/1", "backing/gain"]
+    );
     d.save_song();
     let Desktop { app, dir } = d;
     drop(app);
@@ -112,23 +117,35 @@ fn blank_curve_reorders_reopens_and_survives_erasing_its_last_point() {
     let mut d = Desktop { app, dir };
     d.wait(|s| !s.opening() && s.song.is_some());
     front(&mut d);
-    assert_eq!(data(&d).view.playlist_order[1], "/1");
-    let at_tick = pos2(ruler(&d, TICKS).x, at(&d, "automation-grid-curve-1").y);
+    assert_eq!(
+        &data(&d).view.playlist_order[master..],
+        ["/1", "backing/gain"]
+    );
+    rack_envelopes(&mut d, &["/1", "backing/gain"]);
+    curve_editor::editor(&mut d);
+    curve_editor::tap(&mut d, 0.5, 0.5);
+    assert_eq!(
+        data(&d).playlist.curves["1"].source_lane(3840).points.len(),
+        1
+    );
     let old = token(&d);
-    d.tap(at_tick);
+    d.right_click(curve_editor::point(&d, 0.5, 0.5));
     settle(&mut d, &old);
-    assert_eq!(data(&d).playlist.curves["1"].lane.points.len(), 1);
+    assert!(data(&d).playlist.curves["1"]
+        .source_lane(3840)
+        .points
+        .is_empty());
+    curve_editor::close(&mut d);
     let old = token(&d);
-    d.right_click(at_tick);
-    settle(&mut d, &old);
-    assert!(data(&d).playlist.curves["1"].lane.points.is_empty());
-    let old = token(&d);
-    click(&mut d, "automation-more-curve-1");
+    d.right_click(at(&d, "rack-name-/1"));
     d.pause();
     click(&mut d, "automation-delete-curve-1");
     settle(&mut d, &old);
     assert!(data(&d).playlist.curves.is_empty());
     assert!(!data(&d).view.playlist_order.iter().any(|id| id == "/1"));
     undo(&mut d);
-    assert_eq!(data(&d).view.playlist_order[1], "/1");
+    assert_eq!(
+        &data(&d).view.playlist_order[master..],
+        ["/1", "backing/gain"]
+    );
 }

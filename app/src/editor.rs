@@ -6,17 +6,26 @@ use std::collections::{BTreeSet, HashMap};
 
 mod browser;
 mod instrument;
+mod midi_clip;
 mod mixer;
 mod parameter;
 pub(crate) mod webview;
 use parameter::EqField;
 pub(crate) use parameter::{Control, Gesture, Parameter, Ride, TypeValue};
 mod playlist;
+pub(crate) use playlist::combine;
 mod plugin_ui;
 mod roll;
+mod routing;
 mod toolbar;
 #[cfg(test)]
 pub(crate) use browser::Label;
+
+fn stroke_points(from: Pos2, to: Pos2) -> impl Iterator<Item = Pos2> {
+    let delta = to - from;
+    let steps = (delta.length() / 3.).ceil().max(1.) as usize;
+    (0..=steps).map(move |k| from + delta * (k as f32 / steps as f32))
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) enum Focus {
@@ -25,6 +34,7 @@ pub(crate) enum Focus {
     Track(String),
     Notes {
         clip: String,
+        instrument: Option<String>,
         events: Vec<String>,
     },
     Clip(String),
@@ -43,8 +53,17 @@ enum Act {
 pub(crate) struct Clipboard {
     pub(crate) notes: Vec<philoop_music::playlist::Note>,
     pub(crate) clips: Vec<(philoop_music::playlist::Placement, u64)>,
-    pub(crate) audio_clips: Vec<Value>,
+    pub(crate) audio_clips: Vec<CopiedAudio>,
     pub(crate) value: Option<f64>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CopiedAudio {
+    id: String,
+    rel_tick: f64,
+    len_frames: u64,
+    row: Value,
+    source: Option<philoop_music::playlist::AudioSource>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -119,39 +138,44 @@ pub(crate) fn format_hex_color(c: Color32) -> String {
     format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b())
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Pane {
-    #[serde(skip)]
     Playlist,
-    #[default]
     Mixer,
-    PianoRoll,
 }
 
 #[derive(Default, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Bottom {
-    tab: Pane,
     pub(crate) collapsed: bool,
     pub(crate) height: Option<f32>,
 }
+
+const DIVIDER: f32 = 6.;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct WorkspaceLayout {
     #[serde(flatten)]
     pub(crate) windows: Windows,
     pub(crate) bottom: Bottom,
+    #[serde(default)]
+    pub(crate) rack_width: Option<f32>,
 }
 
 pub(crate) struct State {
     pub(crate) windows: Windows,
     pub(crate) bottom: Bottom,
+    pub(crate) rack_width: Option<f32>,
     active: Pane,
+    pub(crate) rack_rect: Rect,
+    pub(crate) picker_rect: Rect,
     pub(crate) playlist_rect: Rect,
     pub(crate) bottom_rect: Rect,
     resizing: Option<f32>,
     pub(crate) track: String,
     pub(crate) tracks: BTreeSet<String>,
     pub(crate) clip: Option<String>,
+    clip_pattern: Option<String>,
+    part: Option<String>,
     pub(crate) focus: Focus,
     hint: Option<String>,
     pub(crate) clipboard: Clipboard,
@@ -169,6 +193,7 @@ pub(crate) struct State {
     playlist: playlist::State,
     roll: roll::State,
     mixer: mixer::State,
+    routing: routing::State,
     pub(crate) plugins: plugin_ui::State,
 }
 
@@ -177,13 +202,18 @@ impl Default for State {
         Self {
             windows: Windows::default(),
             bottom: Bottom::default(),
+            rack_width: None,
             active: Pane::Playlist,
+            rack_rect: Rect::NOTHING,
+            picker_rect: Rect::NOTHING,
             playlist_rect: Rect::NOTHING,
             bottom_rect: Rect::NOTHING,
             resizing: None,
             track: "backing".into(),
             tracks: ["backing".into()].into(),
             clip: None,
+            clip_pattern: None,
+            part: None,
             focus: Focus::None,
             hint: None,
             clipboard: Clipboard::default(),
@@ -201,6 +231,7 @@ impl Default for State {
             playlist: Default::default(),
             roll: Default::default(),
             mixer: Default::default(),
+            routing: Default::default(),
             plugins: Default::default(),
         }
     }
@@ -219,9 +250,7 @@ pub(crate) fn track_name(d: &Pages, id: &str) -> String {
 
 pub(crate) fn clip_name(d: &Pages, id: &str) -> String {
     d.view
-        .clips
-        .iter()
-        .find(|c| c.id == id)
+        .midi_clip(id)
         .map_or_else(|| id.into(), |c| c.name.clone())
 }
 
@@ -298,7 +327,7 @@ impl Studio {
         match self.active_pane() {
             Some(Pane::Playlist) if !d.view.playlist_order.contains(&self.editor.track) => {}
             Some(Pane::Playlist | Pane::Mixer) => {
-                if let Some(t) = d.view.tracks.iter().find(|t| t.id == self.editor.track) {
+                if let Some(t) = mixer::track(d, &self.editor.track) {
                     self.open_rename_color(
                         RenameTarget::Track(t.id.clone()),
                         t.name.clone(),
@@ -306,12 +335,12 @@ impl Studio {
                     );
                 }
             }
-            Some(Pane::PianoRoll) => {
-                if let Some(c) = d
-                    .view
-                    .clips
-                    .iter()
-                    .find(|c| Some(&c.id) == self.editor.clip.as_ref())
+            None if self.editor.windows.focused() == Some(&Win::MidiClip) => {
+                if let Some(c) = self
+                    .editor
+                    .clip
+                    .as_deref()
+                    .and_then(|id| d.view.midi_clip(id))
                 {
                     self.open_rename_color(
                         RenameTarget::Clip(c.id.clone()),
@@ -408,14 +437,14 @@ impl Studio {
                 let text = self.editor.rename.text.trim().to_owned();
                 let color = self.editor.rename.color.clone();
                 if !text.is_empty() {
-                    self.edit(match target {
+                    match target {
                         RenameTarget::Clip(id) => {
-                            json!({"op":"clip","clip":id,"name":text,"color":color})
+                            self.edit(json!({"op":"clip","clip":id,"name":text,"color":color}));
                         }
                         RenameTarget::Track(id) => {
-                            json!({"op":"track","track":id,"name":text,"color":color})
+                            self.edit(json!({"op":"track","track":id,"name":text,"color":color}));
                         }
-                    });
+                    }
                 }
             }
             if !open {
@@ -567,38 +596,14 @@ impl Studio {
         }
     }
 
-    pub(crate) fn audition(&mut self, track: &str, pitch: u8) {
-        self.audition_note(
-            track,
-            philoop_music::playlist::Note {
-                pitch: pitch.min(127),
-                ..Default::default()
-            },
-        );
-    }
-
     pub(crate) fn select_track(&mut self, id: &str) {
         self.editor.track = id.into();
         self.editor.tracks = [id.into()].into();
         self.focus(Focus::Track(id.into()));
     }
 
-    pub(crate) fn open_clip(&mut self, clip: &str) {
-        let Some(d) = self.song.as_ref().and_then(|s| s.pages.as_ref()) else {
-            return;
-        };
-        let Some(row) = d.playlist.placements.get(clip) else {
-            return;
-        };
-        let track = row.track.clone();
-        self.select_track(&track);
-        self.editor.clip = Some(clip.into());
-        self.focus(Focus::Clip(clip.into()));
-        self.show_pane(Pane::PianoRoll);
-    }
-
     pub(crate) fn open_instrument(&mut self, track: &str) {
-        self.toggle_window(Win::Instrument(track.into()));
+        self.open_window(Win::Instrument(track.into()));
     }
 
     #[cfg(test)]
@@ -634,7 +639,14 @@ impl Studio {
         }
         let w = &mut self.editor.windows;
         match act {
-            Act::Open => w.open(&win),
+            Act::Open => {
+                if !matches!(win, Win::Effect(_))
+                    && w.state(&win) == Some(windows::State::Minimized)
+                {
+                    w.minimize(&win);
+                }
+                w.open(&win);
+            }
             Act::Toggle => self.toggle_window(win),
             Act::Close => w.close(&win),
             Act::Forget => w.forget(&win),
@@ -646,6 +658,7 @@ impl Studio {
     }
 
     pub(crate) fn focus(&mut self, focus: Focus) {
+        self.editor.routing.follow_focus();
         self.editor.focus = focus;
     }
 
@@ -672,7 +685,9 @@ impl Studio {
         let Some(d) = self.song.as_ref().and_then(|s| s.pages.as_ref()) else {
             return;
         };
+        let mut next_part = None;
         let view = &d.view;
+        let open_clip = self.editor.follow_clip(view);
         let exists = |id: &str| id == "backing" || d.score["tracks"].get(id).is_some();
         self.editor.tracks.retain(|id| exists(id));
         if !exists(&self.editor.track) {
@@ -692,13 +707,18 @@ impl Studio {
         if !self.editor.tracks.contains(&self.editor.track) {
             self.editor.tracks.insert(self.editor.track.clone());
         }
-        if self
-            .editor
-            .clip
-            .as_ref()
-            .is_some_and(|id| !d.playlist.placements.contains_key(id))
-        {
-            self.editor.clip = None;
+        if let Some(clip) = open_clip {
+            let current = midi_clip::active_part(d, clip, self.editor.part.as_ref());
+            if current != self.editor.part.as_ref() {
+                self.editor.part = current.cloned();
+                if self.editor.windows.focused() == Some(&Win::MidiClip) {
+                    next_part = self
+                        .editor
+                        .part
+                        .as_ref()
+                        .map(|id| (clip.id.clone(), id.clone()));
+                }
+            }
         }
         let mut gone: Vec<_> = self.editor.windows.instruments().into_iter()
             .filter(|w| matches!(w, Win::Instrument(id) if d.score["tracks"][id]["kind"] != "instrument"))
@@ -710,22 +730,39 @@ impl Studio {
                 .into_iter()
                 .filter(|w| matches!(w, Win::Effect(id) if d.score["effects"].get(id).is_none())),
         );
+        gone.extend(
+            self.editor
+                .windows
+                .source_editors()
+                .into_iter()
+                .filter(|win| match win {
+                    Win::AudioClip(id) => d.score["tracks"][id]["kind"] != "audio",
+                    Win::AutomationClip(id) => !d.playlist.curves.contains_key(id),
+                    _ => false,
+                }),
+        );
         let focus_gone = match &self.editor.focus {
             Focus::None => false,
             Focus::Track(id) => !exists(id),
-            Focus::Notes { clip, events } => d
-                .playlist
-                .placements
-                .get(clip)
-                .and_then(|p| d.playlist.patterns.get(&p.pattern))
-                .is_none_or(|p| events.iter().any(|e| !p.events.contains_key(e))),
-            Focus::Clip(id) => !d.playlist.placements.contains_key(id),
+            Focus::Notes {
+                clip,
+                instrument,
+                events,
+            } => view
+                .midi_clip(clip)
+                .and_then(|p| {
+                    let pattern = d.playlist.patterns.get(&p.pattern)?;
+                    let id = instrument.as_ref().unwrap_or(&p.track);
+                    pattern.part(&p.track, id)
+                })
+                .is_none_or(|part| events.iter().any(|e| !part.contains_key(e))),
+            Focus::Clip(id) => view.midi_clip(id).is_none(),
             Focus::Audio(id) => !view.audio.iter().any(|a| a.id == *id),
         };
         let rename_gone = match &self.editor.rename.target {
             None => false,
             Some(RenameTarget::Track(id)) => !exists(id),
-            Some(RenameTarget::Clip(id)) => !d.playlist.placements.contains_key(id),
+            Some(RenameTarget::Clip(id)) => view.midi_clip(id).is_none(),
         };
         let save_gone = self
             .editor
@@ -746,7 +783,10 @@ impl Studio {
         for win in gone {
             self.window_do(Act::Forget, win);
         }
-        if focus_gone {
+        if let Some((clip, id)) = next_part {
+            self.select_track(&id);
+            self.focus(Focus::Clip(clip));
+        } else if focus_gone {
             self.editor.focus = Focus::None;
         }
         if rename_gone {
@@ -769,6 +809,9 @@ impl Studio {
         self.select_track(track);
         self.editor.focus = Focus::None;
         self.editor.clip = None;
+        self.editor.clip_pattern = None;
+        self.editor.part = None;
+        self.editor.windows.close(&Win::MidiClip);
         self.editor.clipboard.clips.clear();
         self.editor.clipboard.audio_clips.clear();
         self.editor.browser.forget_song();
@@ -786,6 +829,7 @@ impl Studio {
             .instruments()
             .into_iter()
             .chain(self.editor.windows.effects())
+            .chain(self.editor.windows.source_editors())
         {
             self.window_do(Act::Forget, win);
         }
@@ -794,7 +838,7 @@ impl Studio {
     pub(crate) fn studio(&mut self, ui: &mut Ui, s: &Song) {
         let r = ui.max_rect();
         let bar = Rect::from_min_max(r.min, pos2(r.right(), r.top() + TOP));
-        self.toolbar(ui, s, bar);
+        let hints = self.toolbar(ui, s, bar);
         let mut space = Rect::from_min_max(pos2(r.left(), bar.bottom() + 1.), r.max);
         match &s.pages {
             Some(d) => {
@@ -816,7 +860,7 @@ impl Studio {
             }
         }
         self.show_fl_popups(ui.ctx());
-        self.hint_bar(ui);
+        self.hint_bar(ui, s, hints);
     }
 
     pub(crate) fn active_pane(&self) -> Option<Pane> {
@@ -830,23 +874,20 @@ impl Studio {
     pub(crate) fn show_pane(&mut self, pane: Pane) {
         self.editor.windows.blur();
         self.editor.active = pane;
-        if pane != Pane::Playlist
-            && (self.editor.bottom.tab != pane || self.editor.bottom.collapsed)
-        {
-            self.editor.bottom.tab = pane;
+        if pane == Pane::Mixer && self.editor.bottom.collapsed {
             self.editor.bottom.collapsed = false;
             self.remember_layout();
             self.ctx.request_repaint();
         }
     }
 
-    pub(crate) fn toggle_pane(&mut self, pane: Pane) {
-        if self.editor.bottom.tab == pane && !self.editor.bottom.collapsed {
+    pub(crate) fn toggle_mixer(&mut self) {
+        if !self.editor.bottom.collapsed {
             self.editor.bottom.collapsed = true;
             self.show_pane(Pane::Playlist);
             self.remember_layout();
         } else {
-            self.show_pane(pane);
+            self.show_pane(Pane::Mixer);
         }
     }
 
@@ -861,16 +902,68 @@ impl Studio {
         if self.editor.playlist_rect.contains(at) {
             Some(Pane::Playlist)
         } else if !self.editor.bottom.collapsed && self.editor.bottom_rect.contains(at) {
-            Some(self.editor.bottom.tab)
+            Some(Pane::Mixer)
         } else {
             None
         }
     }
 
+    fn dock_divider(
+        &mut self,
+        ui: &Ui,
+        id: &'static str,
+        split: impl Fn(f32) -> Rect,
+        size: f32,
+        limits: std::ops::RangeInclusive<f32>,
+    ) -> Option<f32> {
+        let area = split(size);
+        let vertical = area.height() > area.width();
+        let (cursor, handle) = if vertical {
+            (CursorIcon::ResizeHorizontal, vec2(2., 38.))
+        } else {
+            (CursorIcon::ResizeVertical, vec2(38., 2.))
+        };
+        let response = ui
+            .interact(area, Id::new(id), Sense::drag())
+            .on_hover_cursor(cursor);
+        if response.drag_started() {
+            self.editor.resizing = Some(size);
+        }
+        let next = response.dragged().then(|| {
+            let initial = self.editor.resizing.unwrap_or(size);
+            let delta = ui.input(|i| {
+                i.pointer
+                    .interact_pos()
+                    .zip(i.pointer.press_origin())
+                    .map_or(Vec2::ZERO, |(now, start)| now - start)
+            });
+            (initial + if vertical { delta.x } else { -delta.y })
+                .clamp(*limits.start(), *limits.end())
+                .round()
+        });
+        if response.drag_stopped() {
+            self.editor.resizing = None;
+        }
+        let divider = split(next.unwrap_or(size));
+        self.pages.probe(id, divider.center());
+        let p = ui.painter();
+        p.block(
+            divider,
+            0,
+            if response.dragged() || response.hovered() {
+                LINE
+            } else {
+                BG
+            },
+        );
+        p.block(Rect::from_center_size(divider.center(), handle), 1, QUIET);
+        next
+    }
+
     fn panes(&mut self, ui: &mut Ui, s: &Song, d: &Pages, space: Rect) {
         use windows::BAR;
-        const DIVIDER: f32 = 6.;
         self.mixer_song(s, d);
+        self.playlist_song(s, d);
         let available = (space.height() - DIVIDER).max(0.);
         let min = 145_f32.min(available / 2.);
         let bottom = self.editor.bottom;
@@ -893,42 +986,12 @@ impl Studio {
         };
         let p = ui.painter().clone();
         if !bottom.collapsed {
-            let response = ui
-                .interact(split(height), Id::new("dock-divider"), Sense::drag())
-                .on_hover_cursor(CursorIcon::ResizeVertical);
-            if response.dragged() {
-                let initial = *self.editor.resizing.get_or_insert(height);
-                height = (initial
-                    - ui.input(|i| {
-                        i.pointer
-                            .interact_pos()
-                            .zip(i.pointer.press_origin())
-                            .map_or(0., |(now, start)| now.y - start.y)
-                    }))
-                .clamp(min, available - min)
-                .round();
-                self.editor.bottom.height = Some(height);
+            if let Some(next) =
+                self.dock_divider(ui, "dock-divider", split, height, min..=available - min)
+            {
+                self.editor.bottom.height = Some(next);
+                height = next;
             }
-            if response.drag_stopped() {
-                self.editor.resizing = None;
-                self.remember_layout();
-            }
-            let divider = split(height);
-            self.pages.probe("dock-divider", divider.center());
-            p.block(
-                divider,
-                0,
-                if response.dragged() || response.hovered() {
-                    LINE
-                } else {
-                    BG
-                },
-            );
-            p.block(
-                Rect::from_center_size(divider.center(), vec2(38., 2.)),
-                1,
-                QUIET,
-            );
         }
         let upper = Rect::from_min_max(space.min, split(height).right_top());
         let lower = Rect::from_min_max(split(height).left_bottom(), space.max);
@@ -955,69 +1018,60 @@ impl Studio {
                 |ui, bar| self.playlist(ui, bar, s, d),
             );
         }
-        let mut left = lower.left();
-        for (tab, label, width) in [
-            (Pane::Mixer, "Mixer", 62.),
-            (Pane::PianoRoll, "Piano roll", 84.),
-        ] {
-            let r = rect(left, lower.top(), width, BAR);
-            let response = target(ui, r, ("bottom-tab", label));
-            self.pages.probe(&format!("tab-{label}"), r.center());
-            if response.clicked() {
-                self.show_pane(tab);
-            }
-            let selected = self.editor.bottom.tab == tab;
-            p.block(
-                r,
-                0,
-                if selected || response.hovered() {
-                    HEADER
-                } else {
-                    PANEL
-                },
-            );
-            p.label(
-                r.center(),
-                Align2::CENTER_CENTER,
-                label,
-                13.,
-                if selected { WHITE } else { QUIET },
-            );
-            if selected {
-                p.block(rect(left, r.bottom() - 2., width, 2.), 0, ACCENT);
-            }
-            left = r.right();
+        let toggle = rect(
+            lower.left(),
+            lower.top(),
+            if bottom.collapsed { 84. } else { BAR },
+            BAR,
+        );
+        let button = target(ui, toggle, "mixer-toggle").on_hover_text(if bottom.collapsed {
+            "Show Mixer   F9"
+        } else {
+            "Hide Mixer   F9"
+        });
+        self.pages.probe("mixer-toggle", toggle.center());
+        if button.clicked() {
+            self.toggle_mixer();
         }
-        if self.editor.bottom.collapsed || lower.height() <= BAR + 1. {
-            p.block(
-                Rect::from_min_max(pos2(left, lower.top()), lower.max),
-                0,
-                PANEL,
+        p.block(toggle, 0, if button.hovered() { HEADER } else { PANEL });
+        p.label(
+            toggle.left_center() + vec2(BAR / 2., 0.),
+            Align2::CENTER_CENTER,
+            if bottom.collapsed {
+                ph::CARET_UP
+            } else {
+                ph::CARET_DOWN
+            },
+            14.,
+            if button.hovered() { WHITE } else { QUIET },
+        );
+        if bottom.collapsed || lower.height() <= BAR + 1. {
+            p.block(Rect::from_min_max(toggle.right_top(), lower.max), 0, PANEL);
+            p.label(
+                toggle.left_center() + vec2(BAR, 0.),
+                Align2::LEFT_CENTER,
+                "Mixer",
+                13.,
+                WHITE,
             );
             return;
         }
-        let tab = self.editor.bottom.tab;
-        let focused = self.active_pane() == Some(tab);
-        if tab == Pane::Mixer {
-            self.pages.probe("mixer-body", lower.center());
-            TitleBar::pane(ui, "Mixer", lower, left, focused, |ui, bar| {
-                self.mixer(ui, bar, s, d)
-            });
-        } else {
-            self.pages.probe("roll-body", lower.center());
-            TitleBar::pane(ui, "Piano roll", lower, left, focused, |ui, bar| {
-                self.roll(ui, bar, s, d)
-            });
-        }
+        self.pages.probe("mixer-body", lower.center());
+        let focused = self.active_pane() == Some(Pane::Mixer);
+        TitleBar::pane(ui, "Mixer", lower, toggle.right(), focused, |ui, bar| {
+            self.mixer(ui, bar, s, d)
+        });
     }
 
     fn workspace(&mut self, ui: &mut Ui, s: &Song, d: &Pages, space: Rect) {
         self.apply_queue();
+        let resizing = self.editor.resizing.is_some();
         self.panes(ui, s, d, space);
         let ctx = ui.ctx();
         let mut windows = std::mem::take(&mut self.editor.windows);
         windows.paused = self.editing_paused();
         self.editor.drawing = true;
+        self.editor.rack_rect = Rect::NOTHING;
         let shown = windows.show(ctx, space, |win, ui, bar| self.window(win, ui, bar, s, d));
         self.editor.drawing = false;
         self.editor.windows = windows;
@@ -1026,10 +1080,10 @@ impl Studio {
             self.shortcuts(ctx, s, &shown.keys);
         }
         let had_window_drop = !shown.dropped.is_empty();
-        for Dropped { win, files, .. } in shown.dropped {
+        for Dropped { win, files, at } in shown.dropped {
             let paths: Vec<PathBuf> = files.into_iter().filter_map(|f| f.path).collect();
             if !paths.is_empty() {
-                self.dropped(s, d, &win, paths);
+                self.dropped(s, d, &win, paths, at);
             }
         }
         // EXTERNAL: An unplaced drop, as Windows sends during some drags, joins the
@@ -1058,6 +1112,9 @@ impl Studio {
                     self.prompt_open(files.into_iter().next().unwrap());
                 }
                 Some(at) => match self.pane_at(at) {
+                    Some(Pane::Playlist) if self.editor.picker_rect.contains(at) => {
+                        self.rack_files(browser::RackArea::Picker, d, files, at);
+                    }
                     Some(Pane::Playlist) => self.playlist_drop(s, d, files, Some(at)),
                     Some(Pane::Mixer) => self.mixer_drop(d, files, Some(at)),
                     _ => {}
@@ -1071,7 +1128,7 @@ impl Studio {
                 self.dialog = Dialog::Error(e);
             }
         }
-        if shown.changed {
+        if shown.changed || (resizing && self.editor.resizing.is_none()) {
             self.remember_layout();
         }
     }
@@ -1086,17 +1143,37 @@ impl Studio {
         match win {
             Win::Instrument(id) => self.instrument(id, ui, bar, s, d),
             Win::Effect(id) => self.effect_window(ui, bar, s, d, id),
+            Win::MidiClip => self.midi_clip_editor(ui, bar, s, d),
+            Win::AudioClip(id) => self.audio_clip_editor(ui, bar, s, d, id),
+            Win::AutomationClip(id) => self.automation_clip_editor(ui, bar, s, d, id),
+            Win::Routing => self.routing_window(ui, bar, s, d),
         }
     }
 
-    fn dropped(&mut self, s: &Song, d: &Pages, win: &Win, files: Vec<PathBuf>) {
+    fn dropped(&mut self, s: &Song, d: &Pages, win: &Win, files: Vec<PathBuf>, at: Option<Pos2>) {
         if files.len() == 1 && philoop::is_song_path(&files[0]) {
             self.prompt_open(files.into_iter().next().unwrap());
             return;
         }
         match win {
             Win::Instrument(id) => self.instrument_drop(s, d, id, files),
-            Win::Effect(_) => {}
+            Win::MidiClip => {
+                if let Some(at) = at.filter(|p| self.editor.rack_rect.contains(*p)) {
+                    self.rack_files(browser::RackArea::Instruments, d, files, at);
+                }
+            }
+            Win::AudioClip(id) => match files.as_slice() {
+                [file]
+                    if matches!(
+                        browser::Item::from_file(file.clone()),
+                        Some(browser::Item::Sample(_))
+                    ) =>
+                {
+                    self.load_audio_source(id, file);
+                }
+                _ => self.status = "Drop one WAV or AIFF file into the audio clip".into(),
+            },
+            Win::Effect(_) | Win::Routing | Win::AutomationClip(_) => {}
         }
     }
 
@@ -1104,6 +1181,7 @@ impl Studio {
         match serde_json::to_value(WorkspaceLayout {
             windows: self.editor.windows.clone(),
             bottom: self.editor.bottom,
+            rack_width: self.editor.rack_width,
         }) {
             Ok(layout) => self.remember("windows", layout),
             Err(e) => eprintln!("Could not keep the window layout: {e:#}"),
@@ -1113,6 +1191,7 @@ impl Studio {
     pub(crate) fn default_layout(&mut self) {
         self.editor.windows = Windows::default();
         self.editor.bottom = Bottom::default();
+        self.editor.rack_width = None;
         self.editor.active = Pane::Playlist;
         self.editor.resizing = None;
         self.editor.browser.default_layout();
@@ -1190,7 +1269,7 @@ impl Meters {
     }
 }
 
-pub(crate) const TOP: f32 = 64.;
+pub(crate) const TOP: f32 = 32.;
 
 #[cfg(test)]
 mod tests {

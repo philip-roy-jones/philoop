@@ -209,11 +209,13 @@ fn escape() -> Vec<Input> {
 }
 
 fn footer(d: &mut Desktop) -> String {
-    d.frame_output(vec![], false)
+    let frame = d.frame_output(vec![], false);
+    let hint = super::pages::at(d, "hint-bar");
+    frame
         .shapes
         .into_iter()
         .find_map(|s| match s.shape {
-            Shape::Text(t) if (32.0..64.).contains(&t.pos.y) && (13.0..16.).contains(&t.pos.x) => {
+            Shape::Text(t) if s.clip_rect.center_top().distance(hint) < 1. => {
                 Some(t.galley.text().to_owned())
             }
             _ => None,

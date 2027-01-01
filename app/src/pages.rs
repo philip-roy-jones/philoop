@@ -1,10 +1,17 @@
 use super::*;
-use philoop_music::playlist::{commit_slots_edits, numbered_name, resolve_slots, Kind};
+use philoop_music::playlist::{commit_slots_edits, resolve_slots, Kind};
+use std::collections::BTreeSet;
 use std::path::Path;
 mod saves;
 
 pub(crate) enum Edit<'a> {
     AddTrack(Kind),
+    Disconnect(&'a BTreeSet<(String, String)>),
+    MidiCableLevel {
+        source: &'a str,
+        to: &'a str,
+        gain: f64,
+    },
     LoadSample {
         track: &'a str,
         file: &'a Path,
@@ -13,15 +20,7 @@ pub(crate) enum Edit<'a> {
         path: &'a Path,
         start: u64,
         track: Option<&'a str>,
-    },
-    Send {
-        track: &'a str,
-        to: &'a str,
-    },
-    SendToNewBus(&'a str),
-    Output {
-        track: &'a str,
-        to: &'a str,
+        row: Option<u16>,
     },
     EffectSwitches {
         track: &'a str,
@@ -87,34 +86,44 @@ impl From<Value> for Edit<'_> {
 }
 
 impl Edit<'_> {
-    fn prepare(
-        self,
-        pages: &authoring_bridge::Pages,
-    ) -> anyhow::Result<(PendingEdit, Option<PendingEdit>)> {
-        let send = |track: &str, to: &str| json!({"op":"send","track":track,"to":to});
+    fn prepare(self, pages: &authoring_bridge::Pages) -> anyhow::Result<PendingEdit> {
         let cmd = match self {
             Self::AddTrack(kind) => json!({"op":"add_track","kind":kind}),
+            Self::MidiCableLevel { source, to, gain } => {
+                json!({"op":"connect","track":source,"to":to,"gain":gain})
+            }
+            Self::Disconnect(cables) => {
+                let ops: Vec<_> = cables
+                    .iter()
+                    .map(
+                        |(source, to)| json!({"op":"connect","track":source,"to":to,"remove":true}),
+                    )
+                    .collect();
+                if let [one] = ops.as_slice() {
+                    one.clone()
+                } else {
+                    editor::combine(pages, &ops)?
+                        .ok_or_else(|| anyhow::anyhow!("No cables to disconnect"))?
+                }
+            }
             Self::LoadSample { track, file } => {
                 json!({"op":"load_sample","track":track,"file":file})
             }
-            Self::Import { path, start, track } => {
+            Self::Import {
+                path,
+                start,
+                track,
+                row,
+            } => {
                 let mut cmd = json!({"op":"import","path":path,"start":start});
+                if let Some(row) = row {
+                    cmd["row"] = json!(row);
+                }
                 if let Some(track) = track {
                     cmd["track"] = json!(track);
                 }
                 cmd
             }
-            Self::Send { track, to } => send(track, to),
-            Self::SendToNewBus(track) => {
-                let name = numbered_name(&pages.score, "Bus");
-                let id = pages.playlist.track_id(&pages.score, &name);
-                let bus = json!({"op":"add_track","kind":Kind::Bus,"id":id,"name":name});
-                return Ok((
-                    PendingEdit::new(bus)?,
-                    Some(PendingEdit::new(send(track, &id))?),
-                ));
-            }
-            Self::Output { track, to } => json!({"op":"track","track":track,"output":to}),
             Self::EffectSwitches { track, enabled } => {
                 let list = &pages.playlist;
                 let mut slots = resolve_slots(&pages.score, &list.bypassed, &list.fx, track);
@@ -133,20 +142,17 @@ impl Edit<'_> {
             }
             Self::Tempo(milli) => json!({"op":"tempo","bpm":philoop::tempo_value(milli)}),
             Self::Control(control) => {
-                return Ok((
-                    PendingEdit {
-                        kind: EditKind::Control,
-                        command: control.edit(),
-                    },
-                    None,
-                ));
+                return Ok(PendingEdit {
+                    kind: EditKind::Control,
+                    command: control.edit(),
+                });
             }
             Self::Command(cmd) => {
                 editor::Control::reject_raw(&cmd)?;
                 cmd
             }
         };
-        Ok((PendingEdit::new(cmd)?, None))
+        PendingEdit::new(cmd)
     }
 }
 

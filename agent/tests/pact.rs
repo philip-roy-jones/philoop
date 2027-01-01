@@ -46,13 +46,22 @@ fn pact_automation_tracks_its_plugin_through_clone_reroute_and_replacement() -> 
         env!("CARGO_MANIFEST_DIR"),
         "/../tests/fixtures/pact/signal.pact"
     );
+    edit(json!({"op":"add_track","kind":"instrument"}))?;
     edit(json!({"op":"add_track","kind":"instrument","id":"lead","pact_file":signal}))?;
     edit(json!({"op":"add_effect","track":"lead","pact_file":FX}))?;
     let cutoff = "instrument/filter/cutoff";
     let boost = "effect/gain-drive/drive/boost";
-    let lane =
-        json!({"mode":"linear","points":[[0,500.0],[960,4020.0]],"bends":{"0":0.5},"bypass":false});
-    let fx = json!({"mode":"step","points":[[0,-3.0],[960,6.0]],"bypass":false});
+    let channel = |mode: &str, row: u16, source: Value| {
+        json!({"mode":mode,"bypass":false,"clips":[{
+            "id":"1","tick":0,"length":3840,"row":row,"mute":false,"offset":0,"source":source
+        }]})
+    };
+    let lane = channel(
+        "linear",
+        3,
+        json!({"points":[[0,500.0],[960,4020.0]],"bends":{"0":0.5}}),
+    );
+    let fx = channel("step", 4, json!({"points":[[0,-3.0],[960,6.0]]}));
     let write = |track, parameter, lane: &Value| json!({"op":"automation","track":track,"parameter":parameter,"lane":lane});
     assert!(edit(write("sampler", cutoff, &lane)).is_err());
     assert!(edit(write("master", boost, &fx)).is_err());
@@ -337,6 +346,10 @@ fn removed_plugin_fields_cannot_create_an_empty_sampler_or_alter_a_song() -> Res
         .request(&json!({"op":"describe","operation":"pact_compile"}), false)
         .is_err());
     let new = desk.request(&json!({"op":"new","path":song}), false)?;
+    let sampler = desk.request(
+        &json!({"op":"add_track","kind":"instrument","token":new["token"]}),
+        false,
+    )?;
     let before = fs::read(&song)?;
     assert!(desk
         .request(&json!({"op":"pact_compile","source":"unsupported"}), false)
@@ -347,7 +360,7 @@ fn removed_plugin_fields_cannot_create_an_empty_sampler_or_alter_a_song() -> Res
         json!({"op":"add_effect","track":"sampler","slot":1}),
         json!({"op":"replace_effect","track":"sampler","slot":1}),
     ] {
-        cmd["token"] = new["token"].clone();
+        cmd["token"] = sampler["token"].clone();
         for field in ["pact_source", "pact_ui", "pact_theme", "editor_dir"] {
             let mut bad = cmd.clone();
             bad[field] = json!("unsupported");

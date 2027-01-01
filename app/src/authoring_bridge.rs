@@ -143,6 +143,7 @@ impl Pages {
     }
 
     pub(crate) fn lane(&self, track: &str, key: &str) -> Option<&Lane> {
+        let key = self.playlist.stored_parameter(track, key);
         self.playlist
             .automation
             .get(track)

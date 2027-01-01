@@ -1,7 +1,7 @@
 //! A free curve stores normalized points once. Only its links reach the mixer.
 use super::*;
 use crate::{
-    automation::Mode,
+    automation::{AutomationClip, ClipEdit, ClipSource, Mode},
     parameter::{self, Parameter},
 };
 use philoop_engine::pact::spec::{ParamKind, ParamSpec};
@@ -10,6 +10,9 @@ use philoop_engine::pact::spec::{ParamKind, ParamSpec};
 #[serde(deny_unknown_fields)]
 pub struct Curve {
     pub lane: Lane,
+    /// Local points survive removing the last placement. They never play on their own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unplaced: Option<ClipSource>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub targets: BTreeMap<String, CurveLink>,
 }
@@ -41,6 +44,63 @@ fn validate_lane(lane: &Lane) -> Result<()> {
 }
 
 impl Curve {
+    pub fn source_lane(&self, bar: u64) -> Lane {
+        let clips = self.lane.clips(bar);
+        let source = self
+            .unplaced
+            .as_ref()
+            .or_else(|| clips.first().map(|c| &c.source));
+        Lane {
+            mode: self.lane.mode,
+            bypass: self.lane.bypass,
+            points: source.map(|s| s.points.clone()).unwrap_or_default(),
+            bends: source.map(|s| s.bends.clone()).unwrap_or_default(),
+            ..Lane::default()
+        }
+    }
+
+    pub fn source_length(&self, bar: u64) -> u64 {
+        let bar = bar.max(1);
+        let clips = self.lane.clips(bar);
+        let source = self
+            .unplaced
+            .as_ref()
+            .or_else(|| clips.first().map(|c| &c.source));
+        let end = source.and_then(|s| s.points.last()).map_or(0, |p| p.0);
+        end.div_ceil(bar).max(1).saturating_mul(bar)
+    }
+
+    fn save(&self, id: &str, lane: &Lane, unplaced: Option<&ClipSource>) -> Vec<Value> {
+        let mut edits = vec![];
+        if &self.lane != lane {
+            edits.push(json!({"path":["playlist","curves",id,"lane"],"value":lane}));
+        }
+        if self.unplaced.as_ref() != unplaced {
+            let mut edit = json!({"path":["playlist","curves",id,"unplaced"]});
+            if let Some(source) = unplaced {
+                edit["value"] = json!(source);
+            }
+            edits.push(edit);
+        }
+        edits
+    }
+
+    pub(super) fn timeline_edits(
+        &self,
+        id: &str,
+        lane: &Lane,
+        previous: &[AutomationClip],
+    ) -> Vec<Value> {
+        let unplaced = if lane.clips.is_empty() && lane.points.is_empty() {
+            self.unplaced
+                .as_ref()
+                .or_else(|| previous.first().map(|c| &c.source))
+        } else {
+            None
+        };
+        self.save(id, lane, unplaced.filter(|s| !s.points.is_empty()))
+    }
+
     pub fn record(&self, control: &Parameter, points: &[(u64, f64)]) -> Lane {
         let mut lane = self.lane.clone();
         let normalized: Vec<_> = points
@@ -62,6 +122,54 @@ impl Curve {
 }
 
 impl Playlist {
+    /// Edit one local source, keeping placement positions, trims and mutes intact.
+    pub fn curve_source_edits(&self, id: &str, bar: u64, source: Lane) -> Result<Vec<Value>> {
+        let curve = self.curves.get(id).context("Unknown automation curve")?;
+        ensure!(
+            source.clips.is_empty(),
+            "A curve source cannot contain placements"
+        );
+        validate_lane(&source)?;
+        let shape = ClipSource {
+            points: source.points,
+            bends: source.bends,
+        };
+        let lane = Lane {
+            mode: source.mode,
+            bypass: source.bypass,
+            ..Lane::default()
+        };
+        let mut clips = curve.lane.clips(bar).into_owned();
+        if clips.is_empty() {
+            return Ok(curve.save(id, &lane, (!shape.points.is_empty()).then_some(&shape)));
+        }
+        for clip in &mut clips {
+            clip.source.clone_from(&shape);
+            clip.link = Some("1".into());
+        }
+        Ok(curve.save(id, &lane.commit_clips(clips)?, None))
+    }
+
+    /// Place a fresh instance from the picker, never a trimmed or muted copy.
+    pub fn place_curve_edits(&self, id: &str, bar: u64, mut edit: ClipEdit) -> Result<Vec<Value>> {
+        let curve = self.curves.get(id).context("Unknown automation curve")?;
+        let ClipEdit::Add { source, .. } = &mut edit else {
+            bail!("Expected an automation placement");
+        };
+        *source = curve.source_lane(bar);
+        let mut lane = curve.lane.edit_clip(bar, edit)?;
+        if lane.clips.len() > 1 {
+            let shape = curve.source_lane(bar);
+            for clip in &mut lane.clips {
+                if clip.source.points == shape.points && clip.source.bends == shape.bends {
+                    clip.link = Some("1".into());
+                }
+            }
+            lane.validate_shape()?;
+        }
+        Ok(curve.save(id, &lane, None))
+    }
+
     pub fn next_curve_id(&self) -> String {
         (1..)
             .map(|i: u64| i.to_string())
@@ -92,11 +200,8 @@ impl Playlist {
         let curve = self.curves.get(id).context("Unknown automation curve")?;
         if let Some(lane) = lane {
             validate_lane(lane)?;
-            return Ok(if &curve.lane == lane {
-                vec![]
-            } else {
-                vec![json!({"path":["playlist","curves",id,"lane"],"value":lane})]
-            });
+            let previous = curve.lane.clips(Meter::read(score)?.bar());
+            return Ok(curve.timeline_edits(id, lane, &previous));
         }
         let mut edits = vec![if self.curves.len() == 1 {
             json!({"path":["playlist","curves"]})
@@ -104,8 +209,11 @@ impl Playlist {
             json!({"path":["playlist","curves",id]})
         }];
         let row = format!("/{id}");
+        let tree = track_tree(score)?;
+        let order = self.playlist_order(&tree);
+        edits.extend(self.pin_clip_rows(score, &order, order.iter().filter(|r| *r != &row))?);
         let fallback = self
-            .default_order(&track_tree(score)?)
+            .default_order(&tree)
             .into_iter()
             .filter(|r| r != &row)
             .collect();
@@ -117,6 +225,7 @@ impl Playlist {
         if self.curves.is_empty() {
             return None;
         }
+        let parameter = self.stored_parameter(track, parameter);
         let key = format!("{}/{parameter}", master_key(track));
         self.curves
             .iter()
@@ -134,6 +243,7 @@ impl Playlist {
     ) -> Result<Vec<Value>> {
         let curve = self.curves.get(id).context("Unknown automation curve")?;
         let track = master_key(track);
+        let parameter = self.stored_parameter(track, parameter);
         let key = format!("{track}/{parameter}");
         let mut targets = curve.targets.clone();
         if let Some(control) = control {
@@ -149,7 +259,7 @@ impl Playlist {
                 "{key} already has automation"
             );
             ensure!(
-                control.spec.key == parameter,
+                control.spec.key == parameter || connections::destination(parameter).is_some_and(|dst| connections::destination(&control.spec.key)==Some(dst)),
                 "Expected control {parameter}"
             );
             let pact = parameter::resolve(score, track, parameter)?
@@ -190,12 +300,20 @@ impl Playlist {
         for (id, curve) in &self.curves {
             valid_curve_id(id)?;
             validate_lane(&curve.lane)?;
+            if curve.unplaced.is_some() {
+                ensure!(
+                    curve.lane.points.is_empty() && curve.lane.clips.is_empty(),
+                    "An unplaced automation curve cannot have placements"
+                );
+                validate_lane(&curve.source_lane(1))?;
+            }
             for (key, link) in &curve.targets {
                 let (track, parameter) = key
                     .split_once('/')
                     .context("Expected an automation target owner/parameter")?;
                 ensure!(
-                    links.insert(key)
+                    self.stored_parameter(track, parameter) == parameter
+                        && links.insert(key)
                         && !self
                             .automation
                             .get(track)

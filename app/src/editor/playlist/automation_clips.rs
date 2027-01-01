@@ -22,6 +22,21 @@ pub(super) fn op(row: &str, edit: ClipEdit) -> Value {
     json!({"op":"automation_clip","track":row,"edit":edit})
 }
 
+pub(super) fn curve_length(d: &Pages, row: &str, bar: u64) -> u64 {
+    row.strip_prefix('/')
+        .and_then(|id| d.playlist.curves.get(id))
+        .map_or(bar, |c| c.source_length(bar))
+}
+
+pub(super) fn place_curve(d: &Pages, row: &str, id: String, tick: u64) -> Value {
+    let length = curve_length(d, row, Meter::read(&d.score).unwrap().bar());
+    placement(row, id, tick, length)
+}
+
+fn placement(row: &str, id: String, tick: u64, length: u64) -> Value {
+    json!({"op":"automation_clip","track":row,"edit":{"action":"add","id":id,"tick":tick,"length":length}})
+}
+
 pub(super) fn fresh_id(d: &Pages, row: &str, taken: &mut BTreeSet<String>) -> String {
     let lane = row_lane(d, row).expect("saved automation row");
     let clips = lane.clips(Meter::read(&d.score).unwrap().bar());
@@ -31,17 +46,20 @@ pub(super) fn fresh_id(d: &Pages, row: &str, taken: &mut BTreeSet<String>) -> St
         .unwrap()
 }
 
+pub(super) fn owner_name<'a>(d: &'a Pages, track: &str) -> &'a str {
+    d.view
+        .tracks
+        .iter()
+        .find(|t| t.id == track)
+        .map_or("Master", |t| &t.name)
+}
+
 pub(super) fn label(d: &Pages, row: &str) -> String {
     let (track, key) = row.split_once('/').unwrap();
     if track.is_empty() {
         format!("Automation {key}")
     } else {
-        let owner = d
-            .view
-            .tracks
-            .iter()
-            .find(|t| t.id == track)
-            .map_or("Master", |t| &t.name);
+        let owner = owner_name(d, track);
         let parameter = philoop_music::parameter::resolve(&d.score, track, key)
             .ok()
             .flatten()
@@ -72,15 +90,15 @@ pub(super) fn color(d: &Pages, row: &str) -> Color32 {
 pub(super) fn items<'a>(d: &'a Pages, rows: &'a Rows) -> impl Iterator<Item = Item> + 'a {
     let bar = Meter::read(&d.score).unwrap().bar();
     rows.number
-        .iter()
-        .filter_map(move |(row, &track)| {
+        .keys()
+        .filter_map(move |row| {
             let lane = row_lane(d, row)?;
             Some(
                 lane.clips(bar)
                     .iter()
                     .map(|clip| Item {
                         pick: Pick::Automation(row.clone(), clip.id.clone()),
-                        track,
+                        track: rows.position(row, clip.row).unwrap_or(1),
                         span: [clip.tick as f64, (clip.tick + clip.length) as f64],
                     })
                     .collect::<Vec<_>>(),
@@ -142,27 +160,6 @@ pub(super) fn duplicate(
     )
 }
 
-pub(super) fn compatible(d: &Pages, from: &str, to: &str) -> bool {
-    let (Some(a), Some(b)) = (row_lane(d, from), row_lane(d, to)) else {
-        return false;
-    };
-    if a.mode != b.mode {
-        return false;
-    }
-    if from.starts_with('/') || to.starts_with('/') {
-        return from.starts_with('/') && to.starts_with('/');
-    }
-    let resolve = |row: &str| {
-        let (track, param) = row.split_once('/')?;
-        philoop_music::parameter::resolve(&d.score, track, param)
-            .ok()
-            .flatten()
-    };
-    resolve(from)
-        .zip(resolve(to))
-        .is_some_and(|(a, b)| a.compatible(&b))
-}
-
 pub(super) struct Copied {
     pub row: String,
     pub clip: AutomationClip,
@@ -183,15 +180,23 @@ impl Copied {
         let id = fresh_id(d, row, taken);
         let clip = &self.clip;
         let tick = base.saturating_add(self.relative);
-        ops.push(op(
-            row,
-            ClipEdit::Add {
-                id: id.clone(),
-                tick,
-                length: clip.length,
-                source: clip.lane(lane.mode),
-            },
-        ));
+        ops.push(if row.starts_with('/') {
+            placement(row, id.clone(), tick, clip.length)
+        } else {
+            op(
+                row,
+                ClipEdit::Add {
+                    id: id.clone(),
+                    tick,
+                    length: clip.length,
+                    source: clip.lane(lane.mode),
+                },
+            )
+        });
+        let pick = Pick::Automation(row.clone(), id.clone());
+        if let Some(n) = clip.row {
+            ops.push(lanes::position(&pick, n));
+        }
         let mut offset = clip.offset;
         while offset > 0 {
             let delta = offset.min(i64::MAX as u64);
@@ -213,6 +218,6 @@ impl Copied {
                 },
             ));
         }
-        created.insert(Pick::Automation(row.clone(), id));
+        created.insert(pick);
     }
 }

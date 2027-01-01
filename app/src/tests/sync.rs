@@ -342,7 +342,7 @@ fn closing_defers_queued_refreshes_until_close_is_cancelled() {
 }
 
 #[test]
-fn a_new_bus_and_its_send_are_queued_together_without_previewing_either() {
+fn creating_an_insert_and_connecting_it_are_separately_undoable() {
     let mut d = super::pages::open();
     fn score(d: &Desktop) -> &Value {
         &d.app.song.as_ref().unwrap().pages.as_ref().unwrap().score
@@ -352,21 +352,23 @@ fn a_new_bus_and_its_send_are_queued_together_without_previewing_either() {
         name: "Intro",
         tick: 0
     }));
-    assert!(d.app.edit(Edit::SendToNewBus("kick")));
-    assert!(
-        !d.app.edit(json!({"op":"track","track":"kick","mute":true})),
-        "a preview must wait for every queued file edit"
-    );
-    d.app.show_release();
-    assert_eq!(score(&d)["playlist"]["markers"]["Intro"], 0);
-    assert_eq!(score(&d)["tracks"], before["tracks"]);
-    assert!(!d.app.status.contains("Checking edit"));
+    assert!(d
+        .app
+        .edit(json!({"op":"add_track","kind":"bus","id":"room","name":"Room"})));
     d.saved();
-    assert_eq!(score(&d)["tracks"]["kick"]["sends"]["bus-1"], 1.0);
+    let created = score(&d).clone();
+    assert_eq!(created["playlist"]["markers"]["Intro"], 0);
+    assert_eq!(created["tracks"]["room"]["kind"], "bus");
+    assert_eq!(created["tracks"]["kick"], before["tracks"]["kick"]);
+    assert!(d
+        .app
+        .edit(json!({"op":"connect","track":"kick","to":"room"})));
+    d.saved();
+    assert_eq!(score(&d)["tracks"]["kick"]["outputs"]["room"], 1.0);
+    assert_eq!(score(&d)["tracks"]["kick"]["outputs"]["backing"], 1.0);
     d.key(Key::Z, Modifiers::COMMAND);
     d.saved();
-    assert!(score(&d)["tracks"]["bus-1"].is_object());
-    assert!(score(&d)["tracks"]["kick"]["sends"]["bus-1"].is_null());
+    assert_eq!(score(&d), &created);
     d.key(Key::Z, Modifiers::COMMAND);
     d.saved();
     assert_eq!(score(&d)["tracks"], before["tracks"]);
@@ -503,15 +505,20 @@ fn submitting_a_control_always_ends_its_preview() {
 }
 
 #[test]
-fn a_rejected_new_bus_request_retains_both_steps_in_order() {
+fn a_rejected_effect_edit_retains_only_the_command_for_the_existing_insert() {
     let mut d = super::pages::open();
+    assert!(d
+        .app
+        .edit(json!({"op":"add_track","kind":"bus","id":"room","name":"Room"})));
+    d.saved();
+    let saved = super::pages::token(&d);
     d.app.pages.needs_refresh = true;
-    assert!(!d.app.edit(Edit::SendToNewBus("kick")));
+    let command = json!({"op":"add_effect","track":"room","kind":"gain"});
+    assert!(!d.app.edit(command.clone()));
     let edits = &d.app.unconfirmed;
-    assert_eq!(edits.len(), 2);
-    assert_eq!(edits[0]["edit"]["op"], "add_track");
-    assert_eq!(edits[1]["edit"]["op"], "send");
-    assert_eq!(edits[1]["edit"]["to"], edits[0]["edit"]["id"]);
+    assert_eq!(edits.len(), 1);
+    assert_eq!(edits[0]["edit"], command);
+    assert_eq!(edits[0]["base"], saved);
     assert!(!d.app.pending());
 }
 

@@ -34,6 +34,47 @@ impl Saves {
     }
 }
 
+fn check_midi_routes(pages: &authoring_bridge::Pages, edit: &PendingEdit) -> Result<()> {
+    if edit.kind != EditKind::Planned {
+        return Ok(());
+    }
+    let cmd = &edit.command;
+    let changes_cables = match cmd["op"].as_str() {
+        Some("connect") => cmd["track"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("midi/")),
+        Some("arrange") => cmd["edits"].as_array().is_some_and(|edits| {
+            edits.iter().any(|e| {
+                let path = &e["path"];
+                path[0] == "playlist"
+                    && path[1] == "patterns"
+                    && (path[3] == "outputs"
+                        || path[3] == "pre_outputs"
+                        || e["value"].get("outputs").is_some())
+            })
+        }),
+        _ => false,
+    };
+    if !changes_cables
+        && !pages
+            .playlist
+            .patterns
+            .values()
+            .any(|p| p.outputs.is_some())
+    {
+        return Ok(());
+    }
+    let plan = philoop::ArrangementEdit::plan(&pages.score, &pages.clock, cmd)?;
+    if !plan.edits.iter().any(|e| {
+        let path = &e["path"];
+        path[0] == "playlist" && (path[1] == "patterns" || path[1] == "placements")
+    }) {
+        return Ok(());
+    }
+    let score = philoop_music::project_edits(&pages.score, &plan.edits)?;
+    philoop_music::playlist::Playlist::read(&score)?.check_midi_routes(&score)
+}
+
 impl Editor {
     pub fn can_reverse(&self, undo: bool) -> bool {
         let (mut u, mut r) = (self.undo.len(), self.redo.len());
@@ -83,13 +124,19 @@ impl Studio {
         let Some(pages) = &song.pages else {
             return false;
         };
-        let (edit, follow_up) = match edit.prepare(pages) {
-            Ok(edits) => edits,
+        let edit = match edit.prepare(pages) {
+            Ok(edit) => edit,
             Err(error) => {
                 self.status = error.to_string();
                 return false;
             }
         };
+        if let Err(error) = check_midi_routes(pages, &edit) {
+            let message = error.to_string();
+            self.routing_warning(&message);
+            self.status = message;
+            return false;
+        }
         if edit.kind == EditKind::History {
             if self.gesture.is_some() {
                 self.abort();
@@ -117,10 +164,9 @@ impl Studio {
             || (edit.previewable() && !saves.commands.iter().all(PendingEdit::previewable))
         {
             if edit.kind == EditKind::File {
-                for pending in std::iter::once(edit).chain(follow_up) {
-                    self.unconfirmed
-                        .push(json!({"workspace":song.workspace,"base":song.token,"edit":pending.command}));
-                }
+                self.unconfirmed.push(
+                    json!({"workspace":song.workspace,"base":song.token,"edit":edit.command}),
+                );
                 self.pages.failed = "Edit not applied. See FILE › Review unconfirmed edits.".into();
             }
             self.status =
@@ -137,7 +183,6 @@ impl Studio {
         }
         saves.riding |= edit.kind == EditKind::Control;
         saves.commands.push_back(edit);
-        saves.commands.extend(follow_up);
         if first {
             self.dispatch_page();
         }
@@ -281,6 +326,23 @@ fn preview(song: &mut Song, cmd: &Value) -> Result<()> {
     let view = philoop::PlaylistView::new(&clock, &next)?;
     let mut pages = authoring_bridge::Pages::new(next, clock, view)?;
     let view = &mut pages.view;
+    for (id, source) in &pages.playlist.audio_sources {
+        let from = if cmd["op"] == "clone_track" && plan.id.as_ref() == Some(id) {
+            cmd["track"].as_str().unwrap_or(id)
+        } else {
+            id
+        };
+        if data
+            .playlist
+            .audio_sources
+            .get(from)
+            .is_some_and(|old| old.take == source.take)
+        {
+            if let Some(wave) = data.view.audio_waves.get(from) {
+                view.audio_waves.insert(id.clone(), wave.clone());
+            }
+        }
+    }
     for row in &mut view.tracks {
         let Some(instrument) = &mut row.instrument else {
             continue;
@@ -312,6 +374,13 @@ fn preview(song: &mut Song, cmd: &Value) -> Result<()> {
         .audio
         .iter()
         .map(|a| (&a.take, (a.source_frames, a.source_rate)))
+        .chain(
+            pages
+                .playlist
+                .audio_sources
+                .values()
+                .map(|a| (&a.take, (a.frames, a.rate))),
+        )
         .collect();
     for clip in &mut view.audio {
         if let Some(&(frames, rate)) = sources.get(&clip.take) {
@@ -388,9 +457,9 @@ mod tests {
         saves.riding = true;
         assert!(saves.mixer_only());
         for cmd in [
-            json!({"op":"send","track":"keys","to":"bus-1"}),
-            json!({"op":"send","track":"keys","to":"bus-1","pre":true}),
-            json!({"op":"send","track":"keys","to":"bus-1","remove":true}),
+            json!({"op":"connect","track":"keys","to":"bus-1"}),
+            json!({"op":"connect","track":"keys","to":"bus-1","pre":true}),
+            json!({"op":"connect","track":"keys","to":"bus-1","remove":true}),
             json!({"op":"track_eq","track":"keys","band":0,"reset":true}),
             json!({"op":"track","track":"keys","mute":true}),
             json!({"op":"undo"}),

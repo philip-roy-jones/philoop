@@ -9,11 +9,12 @@ pub(super) enum Scope {
     Track(String, String),
     Notes {
         track: String,
+        instrument: Option<String>,
         clip: String,
         events: Vec<String>,
         name: String,
     },
-    Midi([u64; 2], String, String),
+    Midi(Option<[u64; 2]>, String, String),
     Audio(String, String, [u64; 2]),
     Passage([u64; 2]),
     Sections(Vec<String>),
@@ -32,29 +33,43 @@ impl Scope {
                     return Self::Track(id.clone(), crate::editor::track_name(d, id));
                 }
             }
-            (Focus::Notes { clip, events }, Some(d)) => {
-                if let Some(row) = d.playlist.placements.get(clip) {
+            (
+                Focus::Notes {
+                    clip,
+                    instrument,
+                    events,
+                },
+                Some(d),
+            ) => {
+                if let Some(row) = d.view.midi_clip(clip) {
+                    let track = instrument.as_ref().unwrap_or(&row.track);
                     if !events.is_empty()
                         && d.playlist
                             .patterns
                             .get(&row.pattern)
-                            .is_some_and(|p| events.iter().all(|id| p.events.contains_key(id)))
+                            .and_then(|p| p.part(&row.track, track))
+                            .is_some_and(|part| events.iter().all(|id| part.contains_key(id)))
                     {
                         let mut events = events.clone();
                         events.sort();
                         events.dedup();
                         return Self::Notes {
-                            track: row.track.clone(),
+                            track: track.clone(),
+                            instrument: instrument.clone(),
                             clip: clip.clone(),
                             events,
-                            name: crate::editor::track_name(d, &row.track),
+                            name: crate::editor::track_name(d, track),
                         };
                     }
                 }
             }
             (Focus::Clip(id), Some(d)) => {
-                if let Some(span) = d.view.bounds.get(id) {
-                    return Self::Midi(*span, id.clone(), crate::editor::clip_name(d, id));
+                if let Some(clip) = d.view.midi_clip(id) {
+                    return Self::Midi(
+                        d.view.bounds.get(id).copied(),
+                        id.clone(),
+                        clip.name.clone(),
+                    );
                 }
             }
             (Focus::Audio(id), Some(d)) => {
@@ -79,15 +94,21 @@ impl Scope {
             Self::Track(track, _) => json!({"text":text,"track":track}),
             Self::Notes {
                 track,
+                instrument,
                 clip,
                 events,
                 ..
             } => {
-                json!({"text":text,"track":track,"selection":{"clip":clip,"events":events}})
+                let mut selection = json!({"clip":clip,"events":events});
+                if let Some(id) = instrument {
+                    selection["instrument"] = json!(id);
+                }
+                json!({"text":text,"track":track,"selection":selection})
             }
-            Self::Midi(span, clip, _) => {
+            Self::Midi(Some(span), clip, _) => {
                 json!({"text":text,"frames":span,"selection":{"clip":clip}})
             }
+            Self::Midi(None, clip, _) => json!({"text":text,"selection":{"clip":clip}}),
             Self::Audio(track, id, span) => {
                 json!({"text":text,"track":track,"clips":[id],"frames":span})
             }
@@ -133,7 +154,8 @@ impl Scope {
                 let noun = if n == 1 { "note" } else { "notes" };
                 (format!("{n} {noun} selected"), times([0, song.frames]))
             }
-            Self::Midi(span, ..) => ("Clip selected".into(), times(*span)),
+            Self::Midi(Some(span), ..) => ("Clip selected".into(), times(*span)),
+            Self::Midi(None, ..) => ("MIDI clip selected".into(), "Unplaced".into()),
             Self::Audio(_, _, span) => ("Audio clip selected".into(), times(*span)),
             Self::Passage(span) => ("Time selection   ·   All tracks".into(), times(*span)),
             Self::Sections(names) => {
@@ -193,7 +215,10 @@ mod tests {
                 "patterns":{"glass":{"name":"Glass","events":{
                     "b":{"tick":0,"duration":240,"pitch":64,"velocity":100},
                     "a":{"tick":240,"duration":240,"pitch":60,"velocity":100}
-                }},"empty":{"name":"Empty","events":{}}},
+                }},"empty":{"name":"Empty","events":{}},
+                "idea":{"name":"Idea","track":"keys","events":{
+                    "a":{"tick":0,"duration":240,"pitch":60,"velocity":100}
+                }}},
                 "placements":{"glass.1":{"pattern":"glass","tick":3840,"track":"keys"},
                     "empty.1":{"pattern":"empty","tick":0,"track":"kick"}},
                 "markers":{}
@@ -237,10 +262,30 @@ mod tests {
     }
 
     #[test]
+    fn unplaced_clips_and_notes_have_no_song_range() {
+        let d = pages();
+        let clip = "midi/idea";
+        assert_eq!(
+            request(&Focus::Clip(clip.into()), &d, Some([0, 90])),
+            json!({"text":"test","selection":{"clip":clip}})
+        );
+        let notes = Focus::Notes {
+            clip: clip.into(),
+            instrument: None,
+            events: vec!["a".into()],
+        };
+        assert_eq!(
+            request(&notes, &d, None),
+            json!({"text":"test","track":"keys","selection":{"clip":clip,"events":["a"]}})
+        );
+    }
+
+    #[test]
     fn picked_notes_and_clips_carry_their_selection_and_frames() {
         let d = pages();
         let notes = Focus::Notes {
             clip: "glass.1".into(),
+            instrument: None,
             events: vec!["b".into(), "a".into()],
         };
         assert_eq!(

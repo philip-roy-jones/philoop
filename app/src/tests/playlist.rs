@@ -1,8 +1,14 @@
+mod audio_editor;
 mod automation_clips;
+mod channels;
 mod chooser;
+mod curve_editor;
+mod envelopes;
+mod rack;
+mod rack_curves;
 mod rows;
 
-use super::mixer::envelopes as visible_automation;
+use super::mixer::rack_envelopes as visible_automation;
 use super::pages::{self, at, click, settle, token};
 use super::*;
 use crate::editor::Focus;
@@ -21,7 +27,54 @@ fn open() -> Desktop {
     d
 }
 
+fn midi<'a>(d: &'a Desktop, id: &str) -> &'a philoop::MidiClip {
+    data(d).view.midi_clip(id).unwrap()
+}
+
+fn blank_pattern(d: &Desktop, id: &str) {
+    let song = data(d);
+    assert!(song.playlist.clips_of(id).next().is_none());
+    let c = midi(d, &format!("midi/{id}"));
+    assert_eq!(c.pattern, id);
+    assert!(c.track.is_empty() && c.instruments.is_empty());
+    assert_eq!(c.notes, 0);
+    assert!(!song.view.bounds.contains_key(&c.id));
+}
+
+fn blank_midi(d: &Desktop, id: &str, row: u16) {
+    let song = data(d);
+    let placement = &song.playlist.placements[id];
+    assert!(placement.track.is_empty());
+    assert_eq!(placement.row, Some(row));
+    let clip = midi(d, id);
+    assert!(clip.track.is_empty() && clip.instruments.is_empty());
+    assert_eq!(clip.notes, 0);
+    assert!(song.playlist.patterns[&placement.pattern].events.is_empty());
+}
+
+fn draw_note(d: &mut Desktop, pitch: u8) {
+    let old = token(d);
+    let start = at(d, "roll-bar-1").x + 2.;
+    d.tap(pos2(start, at(d, &format!("key-{pitch}")).y));
+    settle(d, &old);
+}
+
+fn new_midi(d: &mut Desktop) {
+    let old = token(d);
+    pages::menu(d, "ADD", "midi-clip");
+    settle(d, &old);
+}
+
+fn add_automation(d: &mut Desktop) {
+    let old = token(d);
+    click(d, "menu-ADD");
+    d.pause();
+    click(d, "track-menu-add-automation");
+    settle(d, &old);
+}
+
 fn front(d: &mut Desktop) {
+    d.app.close_window(Win::MidiClip);
     d.app.show_pane(crate::editor::Pane::Playlist);
     d.app.editor.bottom.height = Some(165.);
     for _ in 0..3 {
@@ -36,7 +89,7 @@ fn ruler(d: &Desktop, tick: f64) -> Pos2 {
     d.app.playlist_ruler_spot(tick)
 }
 
-trait Hand {
+pub(super) trait Hand {
     fn pause(&mut self);
     fn tap(&mut self, at: Pos2);
     fn tap_with(&mut self, at: Pos2, keys: Modifiers);
@@ -115,12 +168,17 @@ impl Hand for Desktop {
 }
 
 fn on_track(d: &Desktop, row: u16) -> Vec<u64> {
-    let track = &data(d).view.playlist_order[usize::from(row - 1)];
+    let song = data(d);
     data(d)
         .view
         .clips
         .iter()
-        .filter(|c| c.track == *track)
+        .filter(|c| {
+            song.playlist.placements[&c.id].row.map_or_else(
+                || song.view.playlist_order.get(usize::from(row - 1)) == Some(&c.track),
+                |n| n == row,
+            )
+        })
         .map(|c| c.tick)
         .collect()
 }
@@ -147,13 +205,7 @@ fn double(d: &mut Desktop, at: Pos2) {
 }
 
 fn notes(d: &Desktop, clip: &str) -> usize {
-    data(d)
-        .view
-        .clips
-        .iter()
-        .find(|c| c.id == clip)
-        .unwrap()
-        .notes
+    midi(d, clip).notes
 }
 
 fn remove_note(d: &mut Desktop, clip: &str) {
@@ -162,575 +214,6 @@ fn remove_note(d: &mut Desktop, clip: &str) {
         .edit(json!({"op":"notes","clip":clip,"remove":["kick-0"]}));
     settle(d, &old);
     assert_eq!(notes(d, clip), 2);
-}
-
-fn automation_spot(d: &Desktop, tick: f64, offset: f32) -> Pos2 {
-    pos2(ruler(d, tick).x, at(d, "automation-grid").y + offset)
-}
-
-fn automation_grid(d: &mut Desktop, track: &str, parameter: &str) -> Pos2 {
-    d.app.pages.probes.clear();
-    d.frame(vec![]);
-    let grid = at(d, &format!("automation-grid-{track}-{parameter}"));
-    assert_eq!(at(d, "automation-grid"), grid);
-    grid
-}
-
-fn open_lane(d: &mut Desktop, track: &str, parameter: &str) -> Pos2 {
-    d.app.open_automation(track.into(), parameter.into());
-    automation_grid(d, track, parameter)
-}
-
-#[test]
-fn automation_rows_appear_next_to_their_source_without_a_separate_section() {
-    let mut d = open();
-    d.app.select_track("kick");
-    let before = token(&d);
-    let clips = data(&d).playlist.placements.clone();
-    let kick_y = spot(&d, 1, 0.).y;
-    let snare_y = spot(&d, 2, 0.).y;
-    let height = snare_y - kick_y;
-    visible_automation(&mut d, &[]);
-    assert_eq!(spot(&d, 1, 0.).y, kick_y);
-    assert_eq!(spot(&d, 2, 0.).y, snare_y);
-    assert!(!d.app.pages.probes.contains_key("automation-section"));
-    d.frame(vec![Input::PointerGone]);
-    pages::motion::Film("empty-automation", 0).snap(&mut d, "");
-    let kick = open_lane(&mut d, "kick", "gain");
-    assert!(!d.app.pages.probes.contains_key("automation-section"));
-    assert_eq!(spot(&d, 1, 0.).y, kick_y);
-    assert_eq!(spot(&d, 2, 0.).y, kick.y);
-    assert_eq!(spot(&d, 3, 0.).y, snare_y + height);
-    let snare = open_lane(&mut d, "snare", "pan");
-    visible_automation(&mut d, &["kick-gain", "snare-pan"]);
-    assert!(snare.y > kick.y);
-    assert_eq!(open_lane(&mut d, "kick", "gain"), kick);
-    assert_eq!(at(&d, "automation-grid-snare-pan"), snare);
-    let pan = open_lane(&mut d, "kick", "pan");
-    visible_automation(&mut d, &["kick-gain", "kick-pan", "snare-pan"]);
-    let gain = at(&d, "automation-grid-kick-gain");
-    let last_lane = at(&d, "automation-grid-snare-pan");
-    assert_eq!(pan.y - gain.y, height);
-    assert_eq!(last_lane.y - pan.y, 2. * height);
-    assert_eq!(
-        at(&d, "track-snare").y - at(&d, "track-kick").y,
-        3. * height
-    );
-    click(&mut d, "automation-remove-kick-pan");
-    visible_automation(&mut d, &["kick-gain", "snare-pan"]);
-    assert_eq!(
-        at(&d, "automation-grid-snare-pan").y - at(&d, "automation-grid-kick-gain").y,
-        2. * height
-    );
-    click(&mut d, "automation-remove-kick-gain");
-    visible_automation(&mut d, &["snare-pan"]);
-    d.key(Key::A, Modifiers::NONE);
-    visible_automation(&mut d, &[]);
-    assert_eq!(spot(&d, 2, 0.).y, snare_y);
-    assert_eq!(token(&d), before);
-    assert!(data(&d).playlist.automation.is_empty());
-    assert_eq!(data(&d).playlist.placements, clips);
-}
-
-#[test]
-fn automation_tracks_work_without_toolbar_buttons_and_recording_is_explicit() {
-    let mut d = open();
-    open_lane(&mut d, "kick", "pan");
-    for key in ["automation", "automation-write", "automation-draw"] {
-        assert!(!d.app.pages.probes.contains_key(key));
-    }
-    let armed = |d: &mut Desktop| texts(d).iter().any(|s| s == "Automation recording armed");
-    assert!(!armed(&mut d));
-    d.key(Key::A, Modifiers::NONE);
-    visible_automation(&mut d, &[]);
-    pages::menu(&mut d, "OPTIONS", "record-automation");
-    visible_automation(&mut d, &["kick-pan"]);
-    assert!(d.app.automation_armed() && armed(&mut d));
-    pages::menu(&mut d, "OPTIONS", "record-automation");
-    assert!(!d.app.automation_armed() && !armed(&mut d));
-    visible_automation(&mut d, &["kick-pan"]);
-}
-
-#[test]
-fn automation_row_scrolls_with_the_playlist_and_zooms_with_the_ruler() {
-    let mut d = open();
-    d.app.editor.bottom.height = Some(440.);
-    d.app.select_track("keys");
-    let before = token(&d);
-    let grid = open_lane(&mut d, "keys", "gain");
-    let row = spot(&d, 4, 0.);
-    let thumb = at(&d, "playlist-vthumb");
-    d.sweep(thumb, thumb + vec2(0., 10.), Modifiers::NONE);
-    let scrolled = at(&d, "automation-grid-keys-gain");
-    let delta = spot(&d, 4, 0.).y - row.y;
-    assert!(delta < 0.);
-    assert!((scrolled.y - grid.y - delta).abs() < 0.01);
-    let anchor = pos2(ruler(&d, 2. * TICKS).x, scrolled.y);
-    let (zoom, _) = d.app.playlist_zoom();
-    d.motion(anchor);
-    d.frame(vec![Input::Zoom(2.)]);
-    d.frame(vec![]);
-    assert_eq!(d.app.playlist_zoom().0, 2. * zoom);
-    assert!((ruler(&d, 2. * TICKS).x - anchor.x).abs() < 0.01);
-    assert_eq!(token(&d), before);
-    d.tap(anchor);
-    settle(&mut d, &before);
-    let points = &data(&d).playlist.automation["keys"]["gain"].points;
-    assert_eq!(points.len(), 1);
-    assert_eq!(points[0].0, 2 * TICKS as u64);
-}
-
-#[test]
-fn automation_reveals_distant_rows_without_duplicating_them() {
-    let mut d = open_with_send();
-    d.app.editor.bottom.height = Some(440.);
-    d.frame(vec![]);
-    let initial = spot(&d, 1, 0.);
-    let height = spot(&d, 2, 0.).y - initial.y;
-    let before = token(&d);
-    for source in data(&d).view.playlist_order.clone() {
-        open_lane(&mut d, &source, "gain");
-    }
-    let room = open_lane(&mut d, "room", "pan");
-    let master = open_lane(&mut d, "backing", "gain");
-    assert!(at(&d, "automation-grid-room-pan").y < master.y);
-    assert!(!d.app.pages.probes.contains_key("automation-grid-kick-gain"));
-    let first = open_lane(&mut d, "kick", "gain");
-    assert!(!d
-        .app
-        .pages
-        .probes
-        .contains_key("automation-grid-backing-gain"));
-    assert!(first.y < room.y);
-    let thumb = at(&d, "playlist-vthumb");
-    d.sweep(thumb, thumb + vec2(0., 10.), Modifiers::NONE);
-    let ruler_point = ruler(&d, TICKS);
-    let clipped = at(&d, "automation-grid-kick-gain");
-    assert!((clipped.y - ruler_point.y).abs() < height / 2.);
-    d.tap(ruler_point);
-    assert_eq!(d.app.position, BAR);
-    assert!(data(&d).playlist.automation.is_empty());
-    assert_eq!(open_lane(&mut d, "backing", "gain"), master);
-    assert_eq!(at(&d, "automation-grid-room-pan").y + height, master.y);
-    d.key(Key::A, Modifiers::NONE);
-    assert_eq!(spot(&d, 1, 0.), initial);
-    assert_eq!(token(&d), before);
-}
-
-#[test]
-fn automation_keeps_clip_editing_and_keyboard_focus_on_the_same_and_other_tracks() {
-    let mut d = open();
-    open_lane(&mut d, "kick", "gain");
-    open_lane(&mut d, "kick", "pan");
-    let before = token(&d);
-    d.tap(automation_spot(&d, TICKS, 8.));
-    settle(&mut d, &before);
-    let before = token(&d);
-    let gain = at(&d, "automation-grid-kick-gain");
-    d.tap(pos2(ruler(&d, 2. * TICKS).x, gain.y));
-    settle(&mut d, &before);
-    automation_grid(&mut d, "kick", "gain");
-    let automation = data(&d).playlist.automation.clone();
-    assert_eq!(automation["kick"]["pan"].points[0].0, TICKS as u64);
-    assert_eq!(automation["kick"]["gain"].points[0].0, 2 * TICKS as u64);
-    d.tap(spot(&d, 1, TICKS / 2.));
-    assert_eq!(d.app.playlist_picked(), ["kick.1"]);
-    let before = token(&d);
-    d.key(Key::Delete, Modifiers::NONE);
-    settle(&mut d, &before);
-    assert!(!data(&d).playlist.placements.contains_key("kick.1"));
-    assert_eq!(data(&d).playlist.automation, automation);
-    undo(&mut d);
-    assert!(data(&d).playlist.placements.contains_key("kick.1"));
-    let before = token(&d);
-    d.tap(spot(&d, 7, 1000.));
-    settle(&mut d, &before);
-    assert_eq!(on_track(&d, 7), [960]);
-    d.tap(spot(&d, 7, 2200.));
-    let saved = token(&d);
-    d.key(Key::Delete, Modifiers::NONE);
-    settle(&mut d, &saved);
-    assert!(on_track(&d, 7).is_empty());
-    assert_eq!(data(&d).playlist.automation, automation);
-    undo(&mut d);
-    assert_eq!(on_track(&d, 7), [960]);
-    assert_eq!(data(&d).playlist.automation, automation);
-}
-
-#[test]
-fn automation_bends_straightens_and_paints_without_moving_clips() {
-    let mut d = open();
-    let clips = data(&d).playlist.placements.clone();
-    let t = token(&d);
-    d.app.edit(json!({"op":"automation","track":"kick","parameter":"pan","lane":{"points":[[0,-0.9],[7680,0.9],[15360,0.0]]}}));
-    settle(&mut d, &t);
-    d.app.select_track("kick");
-    open_lane(&mut d, "kick", "pan");
-    let top = at(&d, "automation-plot-top").y;
-    let bottom = at(&d, "automation-plot-bottom").y;
-    let mid = pos2(ruler(&d, TICKS).x, (top + bottom) * 0.5);
-    let before = token(&d);
-    d.sweep(mid, mid - vec2(0., 16.), Modifiers::ALT);
-    settle(&mut d, &before);
-    let lane = &data(&d).playlist.automation["kick"]["pan"];
-    assert!(lane.bends[&0] > 0.);
-    let value = lane.value(TICKS as u64).unwrap();
-    assert!(value > 0.);
-    assert_eq!(lane.points.len(), 3);
-    let before = token(&d);
-    d.app.probes.modifiers = Modifiers::ALT;
-    double(&mut d, mid - vec2(0., value as f32 * (bottom - top) * 0.5));
-    d.app.probes.modifiers = Modifiers::NONE;
-    settle(&mut d, &before);
-    assert!(data(&d).playlist.automation["kick"]["pan"].bends.is_empty());
-    d.key(Key::B, Modifiers::NONE);
-    assert_eq!(d.app.playlist_mode().0, "Paint");
-    let before = token(&d);
-    d.sweep(mid - vec2(0., 14.), mid + vec2(96., 17.), Modifiers::NONE);
-    settle(&mut d, &before);
-    assert!(data(&d).playlist.automation["kick"]["pan"].points.len() > 5);
-    d.key(Key::P, Modifiers::NONE);
-    assert_eq!(d.app.playlist_mode().0, "Draw");
-    assert_eq!(data(&d).playlist.placements, clips);
-    undo(&mut d);
-    assert_eq!(data(&d).playlist.automation["kick"]["pan"].points.len(), 3);
-}
-
-#[test]
-fn automation_toggles_all_saved_lanes_and_reveals_one_without_hiding_the_rest() {
-    let mut d = open();
-    let initial = d.app.playlist_picked();
-    for (track, parameter, points, bends) in [
-        (
-            "kick",
-            "gain",
-            json!([
-                [0, 0.15],
-                [3840, 1.],
-                [14400, 1.],
-                [15360, 0.25],
-                [23040, 1.25],
-                [30720, 1.]
-            ]),
-            json!({"0":0.48,"15360":-0.6}),
-        ),
-        (
-            "kick",
-            "pan",
-            json!([
-                [0, 0.],
-                [7680, -0.7],
-                [15360, 0.65],
-                [23040, -0.6],
-                [30720, 0.]
-            ]),
-            json!({"0":-0.4,"7680":0.5,"15360":-0.6}),
-        ),
-        (
-            "keys",
-            "gain",
-            json!([
-                [0, 0.8],
-                [11520, 0.8],
-                [15360, 0.2],
-                [19200, 0.85],
-                [26880, 0.85],
-                [30720, 0.]
-            ]),
-            json!({"11520":-0.45,"15360":0.7}),
-        ),
-    ] {
-        let old = token(&d);
-        assert!(d.app.edit(json!({"op":"automation","track":track,"parameter":parameter,"lane":{"points":points,"bends":bends}})));
-        settle(&mut d, &old);
-    }
-    d.app.select_track("kick");
-    let before = token(&d);
-    let envelopes = data(&d).playlist.automation.clone();
-    let all = ["keys-gain", "kick-gain", "kick-pan"];
-    visible_automation(&mut d, &all);
-    let keys = at(&d, "automation-grid-keys-gain");
-    let gain = at(&d, "automation-grid-kick-gain");
-    let pan = at(&d, "automation-grid-kick-pan");
-    assert!(at(&d, "track-kick").y < gain.y && gain.y < pan.y && pan.y < at(&d, "track-snare").y);
-    assert!(at(&d, "track-keys").y < keys.y && keys.y < at(&d, "track-pad").y);
-    d.frame(vec![Input::PointerGone]);
-    pages::motion::Film("automation-tracks", 0).snap(&mut d, "");
-    d.key(Key::A, Modifiers::NONE);
-    visible_automation(&mut d, &[]);
-    assert!(!d.app.pages.probes.contains_key("automation-section"));
-    assert_eq!(open_lane(&mut d, "kick", "pan"), pan);
-    visible_automation(&mut d, &all);
-    assert_eq!(at(&d, "automation-grid-kick-gain"), gain);
-    assert_eq!(at(&d, "automation-grid-keys-gain"), keys);
-    pages::menu(&mut d, "VIEW", "view-automation");
-    visible_automation(&mut d, &[]);
-    pages::menu(&mut d, "VIEW", "view-automation");
-    visible_automation(&mut d, &all);
-    assert_eq!(d.app.playlist_picked(), initial);
-    assert_eq!(data(&d).playlist.automation, envelopes);
-    assert_eq!(token(&d), before);
-}
-
-#[test]
-fn automation_lists_mixer_bus_and_source_lanes_even_when_nested_and_folded() {
-    let mut d = nested_drums();
-    let height = spot(&d, 2, 0.).y - spot(&d, 1, 0.).y;
-    for (track, parameter, points) in [
-        (
-            "kit",
-            "gain",
-            json!([[0, 0.5], [7680, 1.], [23040, 1.], [30720, 0.]]),
-        ),
-        (
-            "kick",
-            "gain",
-            json!([[0, 1.], [11520, 0.8], [15360, 0.2], [19200, 1.]]),
-        ),
-        (
-            "kick",
-            "pan",
-            json!([[0, 0.], [7680, -0.7], [15360, 0.7], [23040, 0.]]),
-        ),
-    ] {
-        let old = token(&d);
-        assert!(d.app.edit(json!({
-            "op":"automation", "track":track, "parameter":parameter, "lane":{"points":points}
-        })));
-        settle(&mut d, &old);
-    }
-    d.app.select_track("kick");
-    let before = token(&d);
-    let all = ["kit-gain", "kick-gain", "kick-pan"];
-    visible_automation(&mut d, &all);
-    d.frame(vec![Input::PointerGone]);
-    pages::motion::Film("automation-bus", 0).snap(&mut d, "");
-    let labels = texts(&mut d);
-    let kit = data(&d).view.tracks.iter().find(|t| t.id == "kit").unwrap();
-    assert!(labels.contains(&kit.name));
-    assert!(!d.app.pages.probes.contains_key("track-kit"));
-    assert!(!d.app.pages.probes.contains_key("track-drums"));
-    let gain = at(&d, "automation-grid-kick-gain");
-    let pan = at(&d, "automation-grid-kick-pan");
-    let bus = at(&d, "automation-grid-kit-gain");
-    assert!(at(&d, "track-kick").y < gain.y && pan.y < at(&d, "track-snare").y);
-    assert_eq!(pan.y - gain.y, height);
-    assert!(bus.y > at(&d, "track-pluck").y);
-    assert_eq!(
-        at(&d, "automation-owner-kit-gain").x,
-        at(&d, "automation-owner-kick-gain").x
-    );
-    d.app.editor.bottom.collapsed = true;
-    click(&mut d, "automation-owner-kit-gain");
-    assert_eq!(d.app.editor.track, "kit");
-    assert_eq!(d.app.active_pane(), Some(crate::editor::Pane::Mixer));
-    assert!(!d.app.editor.bottom.collapsed);
-    assert_eq!(token(&d), before);
-    fold(&mut d, "kit");
-    fold(&mut d, "drums");
-    visible_automation(&mut d, &all);
-    assert_eq!(at(&d, "automation-grid-kick-pan"), pan);
-    assert_eq!(at(&d, "automation-grid-kit-gain"), bus);
-    click(&mut d, "automation-owner-kick-pan");
-    assert_eq!(d.app.editor.track, "kick");
-    let before = token(&d);
-    click(&mut d, "automation-bypass-kit-gain");
-    settle(&mut d, &before);
-    assert!(data(&d).playlist.automation["kit"]["gain"].bypass);
-    assert!(!data(&d).playlist.automation["kick"]["gain"].bypass);
-    undo(&mut d);
-    assert!(!data(&d).playlist.automation["kit"]["gain"].bypass);
-}
-
-#[test]
-fn automation_tracks_shared_edits_and_undo_while_the_playlist_stays_open() {
-    let mut d = open();
-    let original = spot(&d, 2, 0.);
-    let snare = at(&d, "track-snare");
-    let height = original.y - spot(&d, 1, 0.).y;
-    let before = token(&d);
-    assert!(d.app.edit(json!({
-        "op":"automation", "track":"kick", "parameter":"pan",
-        "lane":{"points":[[0,-1.],[3840,1.]]}
-    })));
-    settle(&mut d, &before);
-    visible_automation(&mut d, &["kick-pan"]);
-    assert_eq!(at(&d, "track-snare").y, snare.y + height);
-    assert_eq!(at(&d, "automation-grid-kick-pan").y, original.y);
-    undo(&mut d);
-    visible_automation(&mut d, &[]);
-    assert_eq!(at(&d, "track-snare"), snare);
-    assert!(!d.app.pages.probes.contains_key("automation-section"));
-    assert!(data(&d).playlist.automation.is_empty());
-}
-
-#[test]
-fn automation_draws_on_the_playlist_grid_and_commits_one_undoable_point_per_drag() {
-    let mut d = open();
-    d.app.select_track("kick");
-    open_lane(&mut d, "kick", "gain");
-    let old = token(&d);
-    let initial = automation_spot(&d, TICKS, 12.);
-    d.tap(initial + vec2(2., 0.));
-    settle(&mut d, &old);
-    let first = data(&d).playlist.automation["kick"]["gain"].clone();
-    assert_eq!(first.points.len(), 1);
-    assert_eq!(first.points[0].0, TICKS as u64);
-    let old = token(&d);
-    let end = automation_spot(&d, TICKS * 2., -12.);
-    d.sweep(initial, end, Modifiers::NONE);
-    settle(&mut d, &old);
-    let moved = &data(&d).playlist.automation["kick"]["gain"];
-    assert_eq!(moved.points.len(), 1);
-    assert_eq!(moved.points[0].0, 2 * TICKS as u64);
-    assert!(moved.points[0].1 > first.points[0].1);
-    undo(&mut d);
-    assert!(d
-        .app
-        .agent
-        .history()
-        .iter()
-        .any(|entry| entry.contains("gain automation")));
-    assert_eq!(data(&d).playlist.automation["kick"]["gain"], first);
-    d.button(initial, true);
-    d.motion(end);
-    d.key(Key::Escape, Modifiers::NONE);
-    d.button(end, false);
-    assert_eq!(data(&d).playlist.automation["kick"]["gain"], first);
-    let old = token(&d);
-    d.right_click(initial);
-    settle(&mut d, &old);
-    let cleared = &data(&d).playlist.automation["kick"]["gain"];
-    assert_eq!(cleared.clips.len(), 1);
-    assert!(cleared.clips[0].source.points.is_empty());
-    assert!(!cleared.active());
-    undo(&mut d);
-    assert_eq!(data(&d).playlist.automation["kick"]["gain"], first);
-}
-
-#[test]
-fn automation_selects_master_and_pan_copies_independent_lanes_and_disarms_on_close() {
-    let mut d = open();
-    open_lane(&mut d, "kick", "pan");
-    let old = token(&d);
-    d.tap(automation_spot(&d, TICKS, -10.));
-    settle(&mut d, &old);
-    click(&mut d, "automation-more");
-    for name in ["automation-mode", "automation-bypass"] {
-        let old = token(&d);
-        click(&mut d, name);
-        settle(&mut d, &old);
-    }
-    let source = data(&d).playlist.automation["kick"]["pan"].clone();
-    assert!(source.bypass);
-    assert_eq!(source.mode, philoop_music::automation::Mode::Step);
-    click(&mut d, "automation-more");
-    click(&mut d, "automation-copy");
-    visible_automation(&mut d, &["kick-pan"]);
-    open_lane(&mut d, "backing", "pan");
-    assert_eq!(d.app.editor.track, "backing");
-    let old = token(&d);
-    click(&mut d, "automation-more");
-    click(&mut d, "automation-paste");
-    settle(&mut d, &old);
-    assert_eq!(data(&d).playlist.automation["backing"]["pan"], source);
-    let old = token(&d);
-    click(&mut d, "automation-more");
-    click(&mut d, "automation-delete");
-    settle(&mut d, &old);
-    assert!(!data(&d).playlist.automation.contains_key("backing"));
-    assert_eq!(data(&d).playlist.automation["kick"]["pan"], source);
-    visible_automation(&mut d, &["kick-pan"]);
-    assert!(!d.app.pages.probes.contains_key("track-backing"));
-    open_lane(&mut d, "backing", "gain");
-    pages::menu(&mut d, "OPTIONS", "record-automation");
-    assert!(d.app.automation_armed());
-    d.key(Key::A, Modifiers::NONE);
-    assert!(!d.app.automation_armed());
-}
-
-fn open_with_send() -> Desktop {
-    let mut d = open();
-    for command in [
-        json!({"op":"add_track","kind":"bus","id":"room","name":"Room Reverb"}),
-        json!({"op":"send","track":"kick","to":"room"}),
-    ] {
-        let old = token(&d);
-        assert!(d.app.edit(command));
-        settle(&mut d, &old);
-    }
-    d
-}
-
-#[test]
-fn automation_folds_all_curves_together_including_sends() {
-    let mut d = open_with_send();
-    for (parameter, value) in [("gain", 1.), ("pan", -0.5), ("send:room", 0.25)] {
-        let before = token(&d);
-        assert!(d.app.edit(json!({
-            "op":"automation","track":"kick","parameter":parameter,
-            "lane":{"points":[[0,value]]}
-        })));
-        settle(&mut d, &before);
-    }
-    let before = token(&d);
-    let envelopes = data(&d).playlist.automation.clone();
-    d.app.select_track("kick");
-    let all = ["kick-gain", "kick-pan", "kick-send:room"];
-    visible_automation(&mut d, &all);
-    let labels = texts(&mut d);
-    assert!(labels.iter().any(|s| s == "Send to"));
-    assert!(labels.iter().any(|s| s == "Room Reverb"));
-    let row_spacing = at(&d, "track-snare").y - at(&d, "track-kick").y;
-    for _ in 0..2 {
-        d.key(Key::A, Modifiers::NONE);
-        visible_automation(&mut d, &[]);
-        assert_eq!(
-            at(&d, "track-snare").y - at(&d, "track-kick").y,
-            row_spacing / 4.
-        );
-        d.key(Key::A, Modifiers::NONE);
-        visible_automation(&mut d, &all);
-        assert_eq!(
-            at(&d, "track-snare").y - at(&d, "track-kick").y,
-            row_spacing
-        );
-    }
-    assert_eq!(data(&d).playlist.automation, envelopes);
-    assert_eq!(token(&d), before);
-}
-
-#[test]
-fn automation_keyboard_edits_target_the_focused_send_without_deleting_clips() {
-    let mut d = open_with_send();
-    d.tap(spot(&d, 1, TICKS / 2.));
-    let clips = data(&d).playlist.placements.clone();
-    let before = token(&d);
-    open_lane(&mut d, "kick", "send:room");
-    assert_eq!(token(&d), before);
-    let old = token(&d);
-    d.tap(automation_spot(&d, TICKS, 12.));
-    settle(&mut d, &old);
-    let original = data(&d).playlist.automation["kick"]["send:room"].clone();
-    let old = token(&d);
-    d.key(Key::X, Modifiers::COMMAND);
-    settle(&mut d, &old);
-    assert!(data(&d).playlist.automation.is_empty());
-    automation_grid(&mut d, "kick", "send:room");
-    let old = token(&d);
-    d.key(Key::V, Modifiers::COMMAND);
-    settle(&mut d, &old);
-    assert_eq!(data(&d).playlist.automation["kick"]["send:room"], original);
-    assert_eq!(data(&d).playlist.placements, clips);
-    pages::menu(&mut d, "OPTIONS", "record-automation");
-    assert!(d.app.automation_armed());
-    let old = token(&d);
-    d.app.edit(json!({"op":"delete_track","track":"room"}));
-    settle(&mut d, &old);
-    assert!(!d.app.automation_armed());
-    assert!(data(&d).playlist.automation.is_empty());
-    visible_automation(&mut d, &[]);
-    assert!(!d.app.pages.probes.contains_key("automation-section"));
 }
 
 #[test]
@@ -748,12 +231,12 @@ fn duplicate_and_shift_drag_copy_the_notes_and_only_linked_copies_follow_edits()
         .view
         .clips
         .iter()
-        .find(|c| c.track == "pad")
+        .find(|c| c.track == "kick" && data(&d).playlist.placements[&c.id].row == Some(5))
         .unwrap()
         .id
         .clone();
     assert_eq!(d.app.editor.focus, Focus::Clip(copy.clone()));
-    assert_eq!(d.app.editor.track, "pad");
+    assert_eq!(d.app.editor.track, "kick");
     assert_ne!(initial, hear_song(&mut d));
     remove_note(&mut d, &copy);
     assert_eq!(notes(&d, "kick.1"), 3);
@@ -805,34 +288,145 @@ fn duplicate_and_shift_drag_copy_the_notes_and_only_linked_copies_follow_edits()
 }
 
 #[test]
-fn double_click_on_a_clip_or_an_empty_lane_opens_one_clip() {
+fn add_midi_selects_the_clip_for_f7_and_only_writing_notes_adds_instruments() {
+    let mut d = open();
+    let before = token(&d);
+    let original = data(&d).playlist.placements.clone();
+    pages::menu(&mut d, "ADD", "midi-clip");
+    settle(&mut d, &before);
+    let id = "midi/midi.1";
+    assert!(!d.app.editor.windows.is_visible(&Win::MidiClip));
+    assert_eq!(d.app.active_pane(), Some(crate::editor::Pane::Playlist));
+    assert_eq!(d.app.editor.focus, Focus::Clip(id.into()));
+    assert!(d.app.playlist_picked().is_empty());
+    blank_pattern(&d, "midi.1");
+    assert_eq!(midi(&d, id).name, "MIDI clip 1");
+    d.key(Key::F7, Modifiers::NONE);
+    d.pause();
+    assert_eq!(d.app.editor.windows.focused(), Some(&Win::MidiClip));
+    assert_eq!(d.app.editor.clip.as_deref(), Some(id));
+    assert!(d.app.pages.probes.contains_key("roll-body"));
+    assert_eq!(d.app.editor.track, "kick");
+    let blank = token(&d);
+    for instrument in ["snare", "keys", "pad"] {
+        assert!(!d
+            .app
+            .pages
+            .probes
+            .contains_key(&format!("midi-toggle-{instrument}")));
+        click(&mut d, &format!("midi-part-{instrument}"));
+        assert_eq!(d.app.editor.track, instrument);
+        assert_eq!(d.app.editor.clip.as_deref(), Some(id));
+        blank_pattern(&d, "midi.1");
+        assert_eq!(token(&d), blank);
+    }
+    draw_note(&mut d, 60);
+    assert_eq!(midi(&d, id).instruments, ["pad"]);
+    assert_eq!(data(&d).playlist.placements, original);
+    let before = token(&d);
+    click(&mut d, "midi-part-keys");
+    assert_eq!(token(&d), before);
+    draw_note(&mut d, 62);
+    let c = midi(&d, id);
+    assert_eq!(c.instruments, ["pad", "keys"]);
+    assert_eq!(c.track, "pad");
+    assert_eq!(c.notes, 2);
+    let pattern = &data(&d).playlist.patterns[&c.pattern];
+    assert_eq!(pattern.events.values().next().unwrap().pitch, 60);
+    assert_eq!(pattern.parts["keys"].values().next().unwrap().pitch, 62);
+    undo(&mut d);
+    assert_eq!(midi(&d, id).instruments, ["pad"]);
+    undo(&mut d);
+    blank_pattern(&d, "midi.1");
+    undo(&mut d);
+    assert!(!data(&d).playlist.patterns.contains_key("midi.1"));
+    assert_eq!(data(&d).playlist.placements, original);
+}
+
+#[test]
+fn the_first_midi_clip_can_precede_the_first_rack_instrument() {
+    let mut d = super::untitled::launch();
+    assert!(data(&d).view.tracks.is_empty());
+    d.key(Key::F7, Modifiers::NONE);
+    d.pause();
+    let before = token(&d);
+    click(&mut d, "midi-new-clip");
+    settle(&mut d, &before);
+    assert_eq!(d.app.editor.windows.focused(), Some(&Win::MidiClip));
+    assert_eq!(d.app.editor.clip.as_deref(), Some("midi/midi.1"));
+    blank_pattern(&d, "midi.1");
+    assert!(data(&d).view.tracks.is_empty());
+    assert!(!d.app.pages.probes.contains_key("roll-body"));
+    let before = token(&d);
+    click(&mut d, "rack-add");
+    click(&mut d, "track-menu-sampler");
+    settle(&mut d, &before);
+    assert_eq!(data(&d).view.tracks[0].id, "sampler");
+    blank_pattern(&d, "midi.1");
+    assert!(at(&d, "roll-body").is_finite());
+    assert_eq!(d.app.editor.track, "sampler");
+    draw_note(&mut d, 60);
+    assert_eq!(midi(&d, "midi/midi.1").track, "sampler");
+    assert!(data(&d).playlist.placements.is_empty());
+    let before = token(&d);
+    pages::double_click(&mut d, "rack-name-sampler");
+    assert!(d
+        .app
+        .editor
+        .windows
+        .is_visible(&Win::Instrument("sampler".into())));
+    assert_eq!(token(&d), before);
+}
+
+#[test]
+fn double_click_opens_an_existing_clip_but_an_unarmed_lane_stays_empty() {
     let mut d = open();
     d.key(Key::F9, Modifiers::NONE);
     d.frame(vec![]);
-    assert!(at(&d, "tab-Piano roll").y > 930.);
+    assert!(at(&d, "mixer-toggle").y > 930.);
     let hit = spot(&d, 1, TICKS / 2.);
     double(&mut d, hit);
     d.frame(vec![]);
-    assert!(at(&d, "roll-body").y > at(&d, "dock-divider").y);
+    assert!(d.app.editor.windows.is_visible(&Win::MidiClip));
+    assert!(at(&d, "midi-editor").y < at(&d, "mixer-toggle").y);
     assert_eq!(d.app.editor.clip.as_deref(), Some("kick.1"));
-    assert_eq!(d.app.active_pane(), Some(crate::editor::Pane::PianoRoll));
+    assert_eq!(d.app.editor.windows.focused(), Some(&Win::MidiClip));
     front(&mut d);
+    click(&mut d, "picker-MIDI");
     let t = token(&d);
     let at = spot(&d, 5, 1100.);
     double(&mut d, at);
-    settle(&mut d, &t);
-    assert_eq!(on_track(&d, 5), [960]);
-    assert_eq!(d.app.editor.track, "pad");
-    assert_eq!(d.app.editor.clip.as_deref(), Some("pad.1"));
-    assert_eq!(d.app.active_pane(), Some(crate::editor::Pane::PianoRoll));
-    assert_eq!(notes(&d, "pad.1"), 0);
-    undo(&mut d);
+    d.saved();
+    assert_eq!(token(&d), t);
+    assert!(!d.app.editor.windows.is_visible(&Win::MidiClip));
     assert!(on_track(&d, 5).is_empty());
 }
 
 #[test]
-fn paint_crosses_four_bars_as_one_edit() {
+fn an_empty_midi_picker_leaves_clicks_drags_and_paint_without_an_edit() {
+    let mut d = super::untitled::launch();
+    let t = token(&d);
+    let from = spot(&d, 2, 100.);
+    let to = spot(&d, 2, 3. * TICKS + 200.);
+    d.tap(from);
+    double(&mut d, from);
+    d.sweep(from, to, Modifiers::NONE);
+    d.sweep(from, to, Modifiers::SHIFT);
+    d.key(Key::B, Modifiers::NONE);
+    d.tap(to);
+    d.sweep(from, to, Modifiers::NONE);
+    d.saved();
+    assert_eq!(token(&d), t);
+    assert!(data(&d).playlist.patterns.is_empty());
+    assert!(data(&d).playlist.placements.is_empty());
+    assert!(!d.app.editor.windows.is_visible(&Win::MidiClip));
+    assert!(d.app.pages.history(true).is_none());
+}
+
+#[test]
+fn paint_repeats_the_selected_midi_clip_across_four_bars_as_one_edit() {
     let mut d = open();
+    new_midi(&mut d);
     d.key(Key::B, Modifiers::NONE);
     let t = token(&d);
     d.sweep(
@@ -842,11 +436,18 @@ fn paint_crosses_four_bars_as_one_edit() {
     );
     settle(&mut d, &t);
     assert_eq!(on_track(&d, 5), [0, 3840, 7680, 11520]);
-    for c in data(&d).view.clips.iter().filter(|c| c.track == "pad") {
-        assert_eq!((c.notes, c.length, c.linked), (0, 3840, false));
+    assert!(!d.app.editor.windows.is_visible(&Win::MidiClip));
+    let picks = d.app.playlist_picked();
+    assert_eq!(picks.len(), 4);
+    for id in picks {
+        blank_midi(&d, &id, 5);
+        let c = midi(&d, &id);
+        assert_eq!(c.pattern, "midi.1");
+        assert_eq!((c.notes, c.length, c.linked), (0, 3840, true));
     }
     undo(&mut d);
     assert!(on_track(&d, 5).is_empty());
+    blank_pattern(&d, "midi.1");
 }
 
 fn texts(d: &mut Desktop) -> Vec<String> {
@@ -900,6 +501,7 @@ fn the_title_tools_and_snap_work_like_fl_studio() {
     d.frame(vec![]);
     click(&mut d, "playlist-snap-bar");
     assert_eq!(d.app.playlist_mode().1, "Bar");
+    click(&mut d, "picker-midi-kick.1");
     let t = token(&d);
     d.tap(spot(&d, 5, 2. * TICKS + 2000.));
     settle(&mut d, &t);
@@ -917,10 +519,16 @@ fn the_title_tools_and_snap_work_like_fl_studio() {
 #[test]
 fn draw_clicks_snap_and_drags_move_empty_clips() {
     let mut d = open();
+    new_midi(&mut d);
     let t = token(&d);
     d.tap(spot(&d, 5, 1000.));
     settle(&mut d, &t);
     assert_eq!(on_track(&d, 5), [960]);
+    let placed = d.app.playlist_picked();
+    assert_eq!(placed.len(), 1);
+    blank_midi(&d, &placed[0], 5);
+    assert!(!d.app.editor.windows.is_visible(&Win::MidiClip));
+    assert_eq!(d.app.editor.focus, Focus::Clip(placed[0].clone()));
     let t = token(&d);
     d.key(Key::Z, Modifiers::COMMAND);
     settle(&mut d, &t);
@@ -930,6 +538,8 @@ fn draw_clicks_snap_and_drags_move_empty_clips() {
     settle(&mut d, &t);
     assert!(on_track(&d, 7).is_empty());
     assert_eq!(on_track(&d, 5), [3840]);
+    assert!(!d.app.editor.windows.is_visible(&Win::MidiClip));
+    front(&mut d);
     let t = token(&d);
     d.pause();
     let from = spot(&d, 6, 100.);
@@ -944,7 +554,59 @@ fn draw_clicks_snap_and_drags_move_empty_clips() {
 }
 
 #[test]
-fn drag_a_clip_in_time_and_across_tracks_and_shift_drag_copies_it() {
+fn blank_clips_move_copy_save_and_open_for_the_first_note() {
+    let mut d = open();
+    new_midi(&mut d);
+    let old = token(&d);
+    d.tap(spot(&d, 5, 100.));
+    settle(&mut d, &old);
+    front(&mut d);
+    let old = token(&d);
+    d.sweep(
+        spot(&d, 5, TICKS / 2.),
+        spot(&d, 6, 1.5 * TICKS),
+        Modifiers::NONE,
+    );
+    settle(&mut d, &old);
+    assert!(on_track(&d, 5).is_empty());
+    assert_eq!(on_track(&d, 6), [3840]);
+    let first = d.app.playlist_picked()[0].clone();
+    blank_midi(&d, &first, 6);
+    let old = token(&d);
+    d.sweep(
+        spot(&d, 6, 1.5 * TICKS),
+        spot(&d, 7, 2.5 * TICKS),
+        Modifiers::SHIFT,
+    );
+    settle(&mut d, &old);
+    assert_eq!(on_track(&d, 6), [3840]);
+    assert_eq!(on_track(&d, 7), [7680]);
+    let copy = d.app.playlist_picked()[0].clone();
+    blank_midi(&d, &copy, 7);
+    assert!(!midi(&d, &copy).linked);
+    assert_eq!(d.app.editor.focus, Focus::Clip(copy.clone()));
+    d.save_song();
+    let path = d.dir.path().join("test.phlp");
+    d.app.send(json!({"op":"open","path":path}));
+    d.wait(|a| !a.opening() && !a.reloading && !a.bridge.unsettled());
+    front(&mut d);
+    blank_midi(&d, &first, 6);
+    blank_midi(&d, &copy, 7);
+    d.tap(spot(&d, 7, 2.5 * TICKS));
+    assert_eq!(d.app.playlist_picked(), [copy.as_str()]);
+    d.key(Key::F7, Modifiers::NONE);
+    d.pause();
+    assert_eq!(d.app.editor.windows.focused(), Some(&Win::MidiClip));
+    assert_eq!(d.app.editor.clip.as_deref(), Some(copy.as_str()));
+    click(&mut d, "midi-part-pad");
+    blank_midi(&d, &copy, 7);
+    draw_note(&mut d, 60);
+    assert_eq!(midi(&d, &copy).instruments, ["pad"]);
+    blank_midi(&d, &first, 6);
+}
+
+#[test]
+fn dragging_and_copying_across_lanes_keeps_the_instrument() {
     let mut d = open();
     let bar = ruler(&d, TICKS).x - ruler(&d, 0.).x;
     let t = token(&d);
@@ -952,7 +614,10 @@ fn drag_a_clip_in_time_and_across_tracks_and_shift_drag_copies_it() {
     d.sweep(from, from + vec2(bar, 2. * 54.), Modifiers::NONE);
     settle(&mut d, &t);
     let moved = &data(&d).playlist.placements["snare.1"];
-    assert_eq!((moved.tick, moved.track.as_str()), (3840, "keys"));
+    assert_eq!(
+        (moved.tick, moved.track.as_str(), moved.row),
+        (3840, "snare", Some(4))
+    );
     assert_eq!(on_track(&d, 2).first().copied(), Some(3840));
     let t = token(&d);
     d.key(Key::Z, Modifiers::COMMAND);
@@ -964,13 +629,17 @@ fn drag_a_clip_in_time_and_across_tracks_and_shift_drag_copies_it() {
     d.sweep(from, from + vec2(2., 54.), Modifiers::NONE);
     settle(&mut d, &t);
     let down = &data(&d).playlist.placements["snare.4"];
-    assert_eq!((down.tick, down.track.as_str()), (11520, "hat"));
+    assert_eq!(
+        (down.tick, down.track.as_str(), down.row),
+        (11520, "snare", Some(3))
+    );
     let t = token(&d);
     let from = spot(&d, 2, TICKS + TICKS / 2.);
     d.sweep(from, from + vec2(0., 3. * 54.), Modifiers::SHIFT);
     settle(&mut d, &t);
     assert_eq!(data(&d).playlist.placements["snare.2"].track, "snare");
     assert_eq!(on_track(&d, 5), [3840]);
+    front(&mut d);
     let t = token(&d);
     d.pause();
     let from = spot(&d, 1, TICKS / 2.);
@@ -987,13 +656,58 @@ fn drag_a_clip_in_time_and_across_tracks_and_shift_drag_copies_it() {
 }
 
 #[test]
+fn moving_and_copying_a_clip_keeps_the_primary_when_its_notes_are_empty() {
+    let mut d = open();
+    for parts in [
+        json!({"pad":{"tap":{"tick":120,"duration":240,"pitch":66,"velocity":100}}}),
+        json!({}),
+    ] {
+        let before = token(&d);
+        d.app.edit(json!({"op":"arrange","edits":[
+            {"path":["playlist","patterns","snare.1","parts"],"value":parts},
+            {"path":["playlist","patterns","snare.1","events"],"value":{}}
+        ]}));
+        settle(&mut d, &before);
+        let original = data(&d).playlist.clone();
+        let before = token(&d);
+        d.sweep(
+            spot(&d, 2, 0.5 * TICKS),
+            spot(&d, 5, 1.5 * TICKS),
+            Modifiers::NONE,
+        );
+        settle(&mut d, &before);
+        let place = &data(&d).playlist.placements["snare.1"];
+        assert_eq!(
+            (place.track.as_str(), place.tick, place.row),
+            ("snare", 3840, Some(5))
+        );
+        assert_eq!(data(&d).playlist.patterns, original.patterns);
+        let before = token(&d);
+        d.sweep(
+            spot(&d, 5, 1.5 * TICKS),
+            spot(&d, 6, 2.5 * TICKS),
+            Modifiers::SHIFT,
+        );
+        settle(&mut d, &before);
+        let list = &data(&d).playlist;
+        let copy = list.placements.values().find(|p| p.row == Some(6)).unwrap();
+        assert_eq!((copy.track.as_str(), copy.tick), ("snare", 7680));
+        assert_ne!(copy.pattern, "snare.1");
+        assert_eq!(list.patterns[&copy.pattern], original.patterns["snare.1"]);
+        undo(&mut d);
+        undo(&mut d);
+        assert_eq!(data(&d).playlist, original);
+    }
+}
+
+#[test]
 fn right_click_deletes_and_a_right_drag_or_the_delete_tool_sweeps_several() {
     let mut d = open();
     let t = token(&d);
     d.right_click(spot(&d, 2, TICKS / 2.));
     settle(&mut d, &t);
     assert!(!data(&d).playlist.placements.contains_key("snare.1"));
-    assert!(!data(&d).playlist.patterns.contains_key("snare.1"));
+    assert_eq!(midi(&d, "midi/snare.1").track, "snare");
     let t = token(&d);
     let (from, to) = (spot(&d, 1, 1.5 * TICKS), spot(&d, 1, 3.5 * TICKS));
     d.pause();
@@ -1126,29 +840,22 @@ fn clip_menu_actions_address_the_clicked_clip() {
     hear(&mut d);
     undo(&mut d);
     click(&mut d, "clip-menu-kick.1");
+    assert!(texts(&mut d).iter().any(|t| t == "Remove from Playlist"));
     let t = token(&d);
     click(&mut d, "clip-menu-delete");
     settle(&mut d, &t);
-    assert!(!data(&d).playlist.patterns.contains_key("kick.1"));
+    assert!(!data(&d).playlist.placements.contains_key("kick.1"));
+    assert_eq!(midi(&d, "midi/kick.1").track, "kick");
     undo(&mut d);
     d.key(Key::F9, Modifiers::NONE);
     d.frame(vec![]);
     assert!(d.app.editor.bottom.collapsed);
     click(&mut d, "clip-menu-kick.1");
     click(&mut d, "clip-menu-edit");
-    assert!(!d.app.editor.bottom.collapsed);
+    assert!(d.app.editor.windows.is_visible(&Win::MidiClip));
+    assert!(d.app.editor.bottom.collapsed);
     assert_eq!(d.app.editor.clip.as_deref(), Some("kick.1"));
-    assert_eq!(d.app.active_pane(), Some(crate::editor::Pane::PianoRoll));
-}
-
-fn headers(d: &Desktop, rows: &[&str]) {
-    assert_eq!(&data(d).view.playlist_order[..rows.len()], rows);
-    let x = at(d, &format!("track-{}", rows[0])).x;
-    for (i, id) in rows.iter().enumerate() {
-        let p = at(d, &format!("track-{id}"));
-        assert_eq!(p.x, x, "{id}");
-        assert!((p.y - spot(d, i as u16 + 1, 0.).y).abs() < 22., "{id}");
-    }
+    assert_eq!(d.app.editor.windows.focused(), Some(&Win::MidiClip));
 }
 
 fn nested_drums() -> Desktop {
@@ -1175,295 +882,6 @@ fn fold(d: &mut Desktop, bus: &str) {
     d.app
         .edit(json!({"op":"track","track":bus,"folded":folded}));
     settle(d, &old);
-}
-
-#[test]
-fn mixer_folds_leave_source_headers_clips_and_selection_in_place() {
-    let mut d = nested_drums();
-    let original = d.prefix(4800);
-    let sources = ["kick", "snare", "hat", "keys", "pad", "bass", "pluck"];
-    headers(&d, &sources);
-    d.tap_with(spot(&d, 1, TICKS / 2.), Modifiers::COMMAND);
-    assert_eq!(d.app.playlist_picked(), ["kick.1"]);
-    fold(&mut d, "kit");
-    fold(&mut d, "drums");
-    d.app.pages.probes.clear();
-    d.frame(vec![]);
-    headers(&d, &sources);
-    assert_eq!(d.app.playlist_picked(), ["kick.1"]);
-    assert_eq!(d.app.editor.focus, Focus::Clip("kick.1".into()));
-    for key in [
-        "track-drums",
-        "track-kit",
-        "track-fold-drums",
-        "track-fold-kit",
-    ] {
-        assert!(!d.app.pages.probes.contains_key(key), "{key}");
-    }
-    d.key(Key::A, Modifiers::COMMAND);
-    assert_eq!(d.app.playlist_picked().len(), 32);
-    d.tap(at(&d, "track-kick"));
-    assert_eq!(d.app.editor.track, "kick");
-    assert_eq!(d.app.editor.focus, Focus::Track("kick".into()));
-    assert_eq!(hear(&mut d), original);
-}
-
-#[test]
-fn a_playlist_move_and_nested_mixer_folds_survive_reopen_and_undo_independently() {
-    let mut d = nested_drums();
-    let original = d.prefix(4800);
-    fold(&mut d, "kit");
-    fold(&mut d, "drums");
-    let old = token(&d);
-    d.app
-        .edit(json!({"op":"move_playlist_track","track":"keys","to":1}));
-    settle(&mut d, &old);
-    headers(&d, &["kick", "keys", "snare", "hat"]);
-    d.save_song();
-    let Desktop { app, dir } = d;
-    drop(app);
-    let app = Studio::start(
-        &Context::default(),
-        json!({"op":"open","path":dir.path().join("test.phlp"),"work_root":dir.path().join("Working")}),
-        Output::Manual,
-    ).unwrap();
-    let mut d = Desktop { app, dir };
-    d.wait(|s| !s.opening() && s.song.is_some());
-    front(&mut d);
-    headers(&d, &["kick", "keys", "snare", "hat"]);
-    assert_eq!(hear(&mut d), original);
-    undo(&mut d);
-    headers(&d, &["kick", "snare", "hat", "keys"]);
-    assert!(data(&d).view.tracks[0].folded);
-    assert!(data(&d).view.tracks[1].folded);
-    undo(&mut d);
-    assert!(!data(&d).view.tracks[0].folded);
-    assert!(data(&d).view.tracks[1].folded);
-    headers(&d, &["kick", "snare", "hat", "keys"]);
-    assert_eq!(hear(&mut d), original);
-}
-
-#[test]
-fn draw_and_drop_use_playlist_rows_even_with_a_folded_mixer_and_moved_audio_track() {
-    let mut d = nested_drums();
-    fold(&mut d, "drums");
-    let old = token(&d);
-    d.tap(spot(&d, 5, 100.));
-    settle(&mut d, &old);
-    assert_eq!(on_track(&d, 5), [0]);
-    assert_eq!(data(&d).view.playlist_order[4], "pad");
-    undo(&mut d);
-
-    let path = d.dir.path().join("take.wav");
-    wav(&path, 4800, 0.125);
-    let old = token(&d);
-    d.files(Some(spot(&d, 8, 0.)), std::slice::from_ref(&path), true);
-    settle(&mut d, &old);
-    let id = data(&d).view.audio[0].track.clone();
-    assert_eq!(data(&d).view.playlist_order[7], id);
-    let original = d.prefix(4800);
-    let header = at(&d, &format!("track-{id}"));
-    d.sweep(header, at(&d, "track-kick"), Modifiers::NONE);
-    pages::saved(&mut d);
-    headers(&d, &[&id, "kick", "snare", "hat"]);
-    assert_eq!(data(&d).view.tracks[9].id, id);
-    assert_eq!(data(&d).view.tracks[9].output, "backing");
-    assert_eq!(hear(&mut d), original);
-
-    let before = token(&d);
-    d.sweep(
-        spot(&d, 2, TICKS / 2.),
-        spot(&d, 1, TICKS / 2.),
-        Modifiers::NONE,
-    );
-    pages::saved(&mut d);
-    assert_eq!(token(&d), before);
-    assert_eq!(data(&d).playlist.placements["kick.1"].track, "kick");
-
-    let old = token(&d);
-    d.files(Some(spot(&d, 1, TICKS)), std::slice::from_ref(&path), true);
-    settle(&mut d, &old);
-    assert_eq!(data(&d).view.playlist_order.len(), 8);
-    assert_eq!(data(&d).view.audio.len(), 2);
-    for audio in &data(&d).view.audio {
-        assert_eq!(audio.track, id);
-        assert_eq!(at(&d, &format!("audio-{}", audio.id)).y, spot(&d, 1, 0.).y);
-    }
-    undo(&mut d);
-    undo(&mut d);
-    assert_eq!(
-        at(&d, &format!("audio-{}", data(&d).view.audio[0].id)).y,
-        spot(&d, 8, 0.).y
-    );
-}
-
-#[test]
-fn routing_and_deleting_a_bus_change_the_mix_without_moving_playlist_clips() {
-    let mut d = nested_drums();
-    let original = d.prefix(4800);
-    let rows = ["kick", "snare", "hat", "keys"];
-    let old = token(&d);
-    d.app
-        .edit(json!({"op":"track","track":"kick","output":"master"}));
-    settle(&mut d, &old);
-    headers(&d, &rows);
-    assert_eq!(data(&d).view.tracks[4].output, "backing");
-    assert_ne!(original, hear(&mut d));
-    undo(&mut d);
-    fold(&mut d, "kit");
-    let old = token(&d);
-    d.app.edit(json!({"op":"delete_track","track":"kit"}));
-    settle(&mut d, &old);
-    headers(&d, &rows);
-    assert_eq!(data(&d).view.tracks[1].output, "drums");
-    assert_ne!(original, hear(&mut d));
-    undo(&mut d);
-    headers(&d, &rows);
-    assert!(data(&d).view.tracks[1].folded);
-    assert_eq!(data(&d).view.tracks[2].output, "kit");
-    assert_eq!(original, hear(&mut d));
-}
-
-#[test]
-fn dragging_and_nudging_headers_across_groups_leave_mixer_strips_and_audio_unchanged() {
-    let mut d = nested_drums();
-    fold(&mut d, "kit");
-    let original = d.prefix(4800);
-    let mixer = data(&d).view.tracks.clone();
-    let from = at(&d, "track-keys");
-    let gap = pos2(from.x, (spot(&d, 1, 0.).y + spot(&d, 2, 0.).y) / 2.);
-    d.sweep(from, gap, Modifiers::NONE);
-    pages::saved(&mut d);
-    headers(&d, &["kick", "keys", "snare", "hat"]);
-    assert_eq!(data(&d).view.tracks, mixer);
-    assert_eq!(hear(&mut d), original);
-    let old = token(&d);
-    d.sweep(
-        spot(&d, 3, TICKS / 2.),
-        spot(&d, 2, TICKS / 2.),
-        Modifiers::NONE,
-    );
-    settle(&mut d, &old);
-    assert_eq!(data(&d).playlist.placements["snare.1"].track, "keys");
-    undo(&mut d);
-    d.tap(at(&d, "track-kick"));
-    d.tap_with(at(&d, "track-snare"), Modifiers::SHIFT);
-    assert_eq!(
-        d.app.editor.tracks,
-        ["kick".into(), "keys".into(), "snare".into()].into()
-    );
-    d.tap_with(at(&d, "track-keys"), Modifiers::COMMAND);
-    assert_eq!(d.app.editor.tracks, ["kick".into(), "snare".into()].into());
-    let old = token(&d);
-    d.key(Key::G, Modifiers::COMMAND);
-    pages::saved(&mut d);
-    assert_eq!(token(&d), old);
-
-    d.tap(at(&d, "track-snare"));
-    for (key, rows) in [
-        (Key::ArrowUp, ["kick", "snare", "keys", "hat"]),
-        (Key::ArrowDown, ["kick", "keys", "snare", "hat"]),
-    ] {
-        let old = token(&d);
-        d.key(key, Modifiers::ALT);
-        settle(&mut d, &old);
-        headers(&d, &rows);
-        assert_eq!(d.app.editor.track, "snare");
-        assert_eq!(data(&d).view.tracks, mixer);
-    }
-    assert_eq!(hear(&mut d), original);
-    undo(&mut d);
-    undo(&mut d);
-    undo(&mut d);
-    headers(&d, &["kick", "snare", "hat", "keys"]);
-    assert_eq!(data(&d).view.tracks, mixer);
-}
-
-#[test]
-fn header_actions_follow_the_source_after_moving_it_in_the_playlist() {
-    let mut d = open();
-    d.tap(at(&d, "track-snare"));
-    let t = token(&d);
-    d.key(Key::ArrowUp, Modifiers::ALT);
-    settle(&mut d, &t);
-    headers(&d, &["snare", "kick", "hat"]);
-    assert_eq!(data(&d).view.tracks[1].id, "snare");
-    assert_eq!(d.app.song.as_ref().unwrap().tracks[2].id, "snare");
-    let t = token(&d);
-    d.key(Key::B, Modifiers::COMMAND | Modifiers::SHIFT);
-    settle(&mut d, &t);
-    assert_eq!(data(&d).view.tracks[2].name, "Snare #2");
-    headers(&d, &["snare", &data(&d).view.tracks[2].id, "kick", "hat"]);
-    assert_eq!(on_track(&d, 2).len(), 8);
-    assert!(!data(&d).playlist.linked("snare.1"));
-    hear(&mut d);
-    undo(&mut d);
-    d.right_click(at(&d, "track-snare"));
-    click(&mut d, "track-menu-rename");
-    let t = token(&d);
-    d.rename_to("Rim");
-    settle(&mut d, &t);
-    assert_eq!(data(&d).view.tracks[1].name, "Rim");
-    undo(&mut d);
-    d.right_click(at(&d, "track-snare"));
-    let t = token(&d);
-    click(&mut d, "track-menu-delete");
-    settle(&mut d, &t);
-    assert_eq!(data(&d).view.tracks[1].id, "hat");
-    headers(&d, &["kick", "hat", "keys"]);
-    assert!(!data(&d).playlist.placements.contains_key("snare.1"));
-    hear(&mut d);
-    undo(&mut d);
-    d.tap(at(&d, "track-instrument-snare"));
-    assert!(d
-        .app
-        .editor
-        .windows
-        .is_visible(&Win::Instrument("snare".into())));
-}
-
-#[test]
-fn playlist_menus_offer_source_tracks_and_leave_routing_to_the_mixer() {
-    let mut d = nested_drums();
-    d.right_click(at(&d, "track-kick"));
-    assert!(!d.app.pages.probes.contains_key("track-menu-group"));
-    assert!(!d.app.pages.probes.contains_key("track-menu-output"));
-    let old = token(&d);
-    click(&mut d, "track-menu-down");
-    settle(&mut d, &old);
-    headers(&d, &["snare", "kick", "hat", "keys"]);
-    assert_eq!(data(&d).view.tracks[2].id, "kick");
-    assert_eq!(data(&d).view.tracks[2].output, "kit");
-    undo(&mut d);
-    click(&mut d, "playlist-add-track");
-    assert!(!d.app.pages.probes.contains_key("track-menu-add-bus"));
-    let old = token(&d);
-    click(&mut d, "track-menu-add-audio");
-    settle(&mut d, &old);
-    let added = data(&d).view.tracks.last().unwrap();
-    assert_eq!(added.kind, philoop_music::playlist::Kind::Audio);
-    assert_eq!(data(&d).view.playlist_order[7], added.id);
-    assert!(at(&d, &format!("track-{}", added.id)).is_finite());
-    undo(&mut d);
-    assert_eq!(data(&d).view.playlist_order.len(), 7);
-}
-
-#[test]
-fn header_instrument_menu_keeps_clips_and_effects() {
-    let mut d = open();
-    let original = d.reference();
-    d.right_click(at(&d, "track-keys"));
-    d.motion(at(&d, "track-menu-instrument"));
-    d.pause();
-    click(&mut d, "track-menu-sampler");
-    pages::saved(&mut d);
-    let track = &data(&d).view.tracks[3];
-    assert!(track.instrument.as_ref().unwrap().sample.is_none());
-    assert_eq!(track.strip.effects[0].0, "colour");
-    assert_eq!(on_track(&d, 4).len(), 8);
-    assert_ne!(original, hear_song(&mut d));
-    undo(&mut d);
-    assert_eq!(original, d.reference());
 }
 
 #[test]
@@ -1496,45 +914,6 @@ fn duplicate_a_phrase_after_its_end_then_unlink_both_sides_together() {
     assert_eq!(data(&d).view.clips.len(), 32);
 }
 
-#[test]
-fn header_mute_and_solo_are_independent_and_reversible() {
-    let mut d = open();
-    let before = d.reference();
-    let t = token(&d);
-    d.tap(at(&d, "track-mute-kick"));
-    settle(&mut d, &t);
-    assert!(data(&d).view.tracks[0].strip.mute);
-    assert_ne!(hear_song(&mut d), before);
-    for (id, mods, expected) in [
-        ("snare", Modifiers::NONE, vec!["snare"]),
-        ("hat", Modifiers::COMMAND, vec!["snare", "hat"]),
-        ("snare", Modifiers::COMMAND, vec!["hat"]),
-        ("keys", Modifiers::NONE, vec!["keys"]),
-    ] {
-        let t = token(&d);
-        super::mixer::right_click_with(&mut d, &format!("track-mute-{id}"), mods);
-        settle(&mut d, &t);
-        let solo: Vec<_> = data(&d)
-            .view
-            .tracks
-            .iter()
-            .filter(|t| t.solo)
-            .map(|t| t.id.as_str())
-            .collect();
-        assert_eq!(solo, expected);
-        hear(&mut d);
-    }
-    let t = token(&d);
-    d.right_click(at(&d, "track-mute-snare"));
-    settle(&mut d, &t);
-    assert!(data(&d).view.tracks[1].solo);
-    assert!(!data(&d).view.tracks[3].solo);
-    assert!(data(&d).view.tracks[0].strip.mute);
-    for _ in 0..6 {
-        undo(&mut d);
-    }
-    assert_eq!(d.reference(), before);
-}
 #[test]
 fn markers_add_rename_move_and_delete() {
     let mut d = open();
@@ -1588,7 +967,7 @@ fn markers_add_rename_move_and_delete() {
 }
 
 #[test]
-fn scrolling_reaches_the_drop_area_and_ctrl_wheel_zooms_around_the_pointer() {
+fn scrolling_reaches_the_last_lane_and_ctrl_wheel_zooms_around_the_pointer() {
     let mut d = open();
     for _ in 0..12 {
         let t = token(&d);
@@ -1604,18 +983,19 @@ fn scrolling_reaches_the_drop_area_and_ctrl_wheel_zooms_around_the_pointer() {
         }]);
         (0..20).for_each(|_| d.frame(vec![]));
     }
-    let last = at(&d, "playlist-add-track");
+    let last = at(&d, "playlist-lane-500");
     let window = d.app.editor.playlist_rect;
     assert!(window.contains(last), "{last:?}");
     let t = token(&d);
-    d.tap(spot(&d, 19, 100.));
+    click(&mut d, "picker-midi-kick.1");
+    d.tap(spot(&d, 500, 100.));
     settle(&mut d, &t);
-    assert_eq!(on_track(&d, 19), [0]);
+    assert_eq!(on_track(&d, 500), [0]);
     let thumb = at(&d, "playlist-vthumb");
     d.sweep(thumb, thumb - vec2(0., 2000.), Modifiers::NONE);
-    d.app.pages.probes.remove("track-kick");
+    d.app.pages.probes.remove("playlist-lane-1");
     d.frame(vec![]);
-    assert!((at(&d, "track-kick").y - spot(&d, 1, 0.).y).abs() < 22.);
+    assert_eq!(at(&d, "playlist-lane-1").y, spot(&d, 1, 0.).y);
     let (zoom, _) = d.app.playlist_zoom();
     let under = spot(&d, 2, 5. * TICKS);
     d.motion(under);
@@ -1952,14 +1332,18 @@ fn a_new_song_grows_while_it_plays_and_the_timeline_runs_on() {
     let kick = d.dir.path().join("Kick.wav");
     fixture::write_sound(&kick, "Kick").unwrap();
     d.app
-        .edit(json!({"op":"instrument","track":"sampler","file":kick}));
+        .edit(json!({"op":"add_track","kind":"instrument","file":kick}));
     d.saved();
+    new_midi(&mut d);
     let t = token(&d);
     d.tap(spot(&d, 1, 100.));
     settle(&mut d, &t);
-    d.app
-        .edit(json!({"op":"notes","clip":"sampler.1","set":{"last":
-        {"tick":3600,"duration":240,"pitch":60,"velocity":110}}}));
+    let placed = d.app.playlist_picked()[0].clone();
+    front(&mut d);
+    d.app.edit(
+        json!({"op":"notes","clip":placed,"instrument":"kick","set":{"last":
+        {"tick":3600,"duration":240,"pitch":60,"velocity":110}}}),
+    );
     d.saved();
     assert_eq!(on_track(&d, 1), [0]);
     assert_eq!(d.app.song.as_ref().unwrap().frames, BAR);
@@ -2017,7 +1401,7 @@ fn a_new_song_grows_while_it_plays_and_the_timeline_runs_on() {
 #[test]
 fn overlapping_clips_share_their_track_row() {
     let mut d = open();
-    let heads = ["snare", "hat", "keys"].map(|n| at(&d, &format!("track-{n}")));
+    let heads = [2, 3, 4].map(|n| at(&d, &format!("playlist-lane-{n}")));
     let beat = ruler(&d, 960.).x - ruler(&d, 0.).x;
     let t = token(&d);
     let from = spot(&d, 4, 7. * TICKS + 1920.);
@@ -2027,7 +1411,7 @@ fn overlapping_clips_share_their_track_row() {
     assert_eq!((last.tick, last.track.as_str()), (25920, "keys"));
     assert_eq!(at(&d, "clip-keys.8").y, at(&d, "clip-keys.7").y);
     assert_eq!(
-        ["snare", "hat", "keys"].map(|n| at(&d, &format!("track-{n}"))),
+        [2, 3, 4].map(|n| at(&d, &format!("playlist-lane-{n}"))),
         heads
     );
     let left = spot(&d, 4, 25920.).x;
@@ -2105,11 +1489,17 @@ fn drop_audio_on_a_track() {
     let strips = d.app.song.as_ref().unwrap().tracks.len();
     let t = token(&d);
     d.files(Some(spot(&d, 1, TICKS)), std::slice::from_ref(&path), true);
-    pages::saved(&mut d);
-    assert_eq!(token(&d), t);
-    assert_eq!(d.app.status, "Audio clips go on audio tracks");
+    settle(&mut d, &t);
+    assert_eq!(
+        data(&d).score["clips"][&data(&d).view.audio[0].id]["row"],
+        1
+    );
+    assert_eq!(on_track(&d, 1).len(), 8);
+    undo(&mut d);
+    pages::show_rack(&mut d);
+    let t = token(&d);
     d.files(
-        Some(at(&d, "track-kick")),
+        Some(at(&d, "rack-name-kick")),
         std::slice::from_ref(&path),
         true,
     );
@@ -2126,6 +1516,7 @@ fn drop_audio_on_a_track() {
     assert_eq!(on_track(&d, 1).len(), 8);
     hear(&mut d);
     undo(&mut d);
+    front(&mut d);
     let t = token(&d);
     d.files(
         Some(spot(&d, 8, TICKS + 500.)),
@@ -2147,7 +1538,11 @@ fn drop_audio_on_a_track() {
     );
     settle(&mut d, &t);
     assert_eq!(data(&d).view.audio[1].start, 2 * BAR);
-    assert_eq!(data(&d).view.audio[1].track, first.track);
+    assert_ne!(data(&d).view.audio[1].track, first.track);
+    assert_eq!(
+        data(&d).score["clips"][&data(&d).view.audio[1].id]["row"],
+        8
+    );
     undo(&mut d);
     let t = token(&d);
     d.sweep(
@@ -2155,10 +1550,14 @@ fn drop_audio_on_a_track() {
         spot(&d, 8, TICKS / 2.),
         Modifiers::NONE,
     );
+    settle(&mut d, &t);
+    assert_eq!(data(&d).playlist.placements["kick.1"].row, Some(8));
+    let t = token(&d);
     let from = at(&d, &format!("audio-{}", first.id));
     d.sweep(from, spot(&d, 1, TICKS / 2.), Modifiers::NONE);
-    pages::saved(&mut d);
-    assert_eq!(token(&d), t);
+    settle(&mut d, &t);
+    assert_eq!(data(&d).score["clips"][&first.id]["row"], 1);
+    assert_eq!(data(&d).view.audio[0].track, first.track);
     let reference = d.prefix(BAR + 9600);
     d.tap(ruler(&d, 0.));
     d.space();
@@ -2188,8 +1587,9 @@ fn an_audio_clip_moves_copies_and_deletes_like_a_midi_clip() {
     let moved = data(&d).view.audio[0].clone();
     assert_eq!(
         (moved.track.as_str(), moved.start, moved.end),
-        ("target", BAR, BAR + 24000)
+        ("sound", BAR, BAR + 24000)
     );
+    assert_eq!(data(&d).score["clips"]["sound"]["row"], 9);
     let t = token(&d);
     let from = at(&d, "audio-sound");
     d.sweep(from, from - vec2(0., 54.), Modifiers::SHIFT);
@@ -2198,7 +1598,7 @@ fn an_audio_clip_moves_copies_and_deletes_like_a_midi_clip() {
         .view
         .audio
         .iter()
-        .find(|a| a.track == "sound")
+        .find(|a| a.track == "sound" && a.id != "sound")
         .cloned()
         .unwrap();
     assert_eq!((copy.take.as_str(), copy.start), ("sound", BAR));
@@ -2230,7 +1630,8 @@ fn audio_moves_close_and_reopen() {
     let before = pages::queue_edits(&mut d, 2, |d| {
         let from = at(d, "audio-sound");
         d.sweep(from, from + vec2(bar, 54.), Modifiers::NONE);
-        assert_eq!(data(d).score["clips"]["sound"]["track"], "target");
+        assert_eq!(data(d).score["clips"]["sound"]["track"], "sound");
+        assert_eq!(data(d).score["clips"]["sound"]["row"], 9);
         let first = at(d, "audio-sound");
         let end = first + vec2(bar, 0.);
         d.pause();
@@ -2263,7 +1664,8 @@ fn audio_moves_close_and_reopen() {
     front(&mut d);
     assert_eq!(at(&d, "audio-sound"), before);
     let moved = &data(&d).view.audio[0];
-    assert_eq!((moved.track.as_str(), moved.start), ("target", 2 * BAR));
+    assert_eq!((moved.track.as_str(), moved.start), ("sound", 2 * BAR));
+    assert_eq!(data(&d).score["clips"]["sound"]["row"], 9);
     d.space();
     playing(&mut d);
     compare(&d.pull(240000), &expected);
@@ -2272,6 +1674,7 @@ fn audio_moves_close_and_reopen() {
 #[test]
 fn delayed_writes_keep_each_gesture_and_undo_in_order() {
     let mut d = open();
+    click(&mut d, "picker-midi-kick.1");
     let old = token(&d);
     let lock = lock_writer(&d);
     let start = Instant::now();
@@ -2316,6 +1719,7 @@ fn delayed_writes_keep_each_gesture_and_undo_in_order() {
 #[test]
 fn rapid_taps_with_a_delayed_follower() {
     let mut d = open();
+    click(&mut d, "picker-midi-kick.1");
     let resume = d.pause_control();
     let start = Instant::now();
     d.tap(spot(&d, 5, 100.));
@@ -2660,6 +2064,89 @@ fn right_and_left_edge_clip_trimming_for_midi_and_audio_clips() {
 }
 
 #[test]
+fn merging_across_instruments_preserves_separate_parts_and_matching_cables() {
+    let mut d = open();
+    let before = token(&d);
+    d.app.edit(json!({"op":"arrange","edits":[
+        {"path":["playlist","patterns","kick.1","outputs"],"value":{"backing":0.25}},
+        {"path":["playlist","patterns","kick.1","pre_outputs"],"value":["backing"]}
+    ]}));
+    settle(&mut d, &before);
+    let original = data(&d).playlist.clone();
+    d.key(Key::E, Modifiers::NONE);
+    d.tap(spot(&d, 1, TICKS / 2.));
+    d.tap_with(spot(&d, 2, TICKS / 2.), Modifiers::SHIFT);
+    let before = token(&d);
+    d.key(Key::J, Modifiers::COMMAND);
+    assert!(d.app.status.contains("outputs"));
+    assert_eq!(d.app.playlist_picked(), ["kick.1", "snare.1"]);
+    assert_eq!(token(&d), before);
+    assert_eq!(data(&d).playlist, original);
+    d.app.edit(json!({"op":"arrange","edits":[
+        {"path":["playlist","patterns","snare.1","outputs"],"value":{"backing":0.25}},
+        {"path":["playlist","patterns","snare.1","pre_outputs"],"value":["backing"]}
+    ]}));
+    settle(&mut d, &before);
+    let before = token(&d);
+    let matched = data(&d).playlist.clone();
+    d.key(Key::J, Modifiers::COMMAND);
+    settle(&mut d, &before);
+    let selection = d.app.playlist_picked();
+    assert_eq!(selection.len(), 1);
+    let list = &data(&d).playlist;
+    let place = &list.placements[&selection[0]];
+    assert_eq!(place.track, "kick");
+    let merged = &list.patterns[&place.pattern];
+    assert_eq!(merged.events.len(), matched.patterns["kick.1"].events.len());
+    assert_eq!(
+        merged.parts["snare"].len(),
+        matched.patterns["snare.1"].events.len()
+    );
+    assert_eq!(merged.outputs, matched.patterns["kick.1"].outputs);
+    assert_eq!(merged.pre_outputs, matched.patterns["kick.1"].pre_outputs);
+    undo(&mut d);
+    assert_eq!(data(&d).playlist, matched);
+}
+
+#[test]
+fn pasting_midi_preserves_the_pattern_and_cables_but_clears_its_graph_position() {
+    let mut d = open();
+    let before = token(&d);
+    d.app.edit(json!({"op":"arrange","edits":[
+        {"path":["playlist","patterns","kick.1","name"],"value":"Low beat"},
+        {"path":["playlist","patterns","kick.1","color"],"value":"#f7953c"},
+        {"path":["playlist","patterns","kick.1","parts"],"value":{
+            "pad":{"tap":{"tick":120,"duration":240,"pitch":66,"velocity":100}}
+        }},
+        {"path":["playlist","patterns","kick.1","outputs"],"value":{"backing":0.25}},
+        {"path":["playlist","patterns","kick.1","pre_outputs"],"value":["backing"]},
+        {"path":["playlist","patterns","kick.1","graph_position"],"value":[23.,47.]}
+    ]}));
+    settle(&mut d, &before);
+    let original = data(&d).playlist.clone();
+    d.key(Key::E, Modifiers::NONE);
+    d.tap(spot(&d, 1, TICKS / 2.));
+    d.key(Key::C, Modifiers::COMMAND);
+    d.tap(ruler(&d, 9. * TICKS));
+    let before = token(&d);
+    d.key(Key::V, Modifiers::COMMAND);
+    settle(&mut d, &before);
+    let list = &data(&d).playlist;
+    let pasted = list
+        .placements
+        .values()
+        .find(|c| c.tick == 9 * 3840)
+        .unwrap();
+    assert_eq!(pasted.track, "kick");
+    assert_ne!(pasted.pattern, "kick.1");
+    let mut expected = original.patterns["kick.1"].clone();
+    assert_eq!(expected.graph_position.take(), Some([23., 47.]));
+    assert_eq!(list.patterns[&pasted.pattern], expected);
+    undo(&mut d);
+    assert_eq!(data(&d).playlist, original);
+}
+
+#[test]
 fn groups_merge_duplicate_clipboard_selection_and_space_operations() {
     let mut d = open();
     d.key(Key::E, Modifiers::NONE);
@@ -2761,94 +2248,6 @@ fn groups_merge_duplicate_clipboard_selection_and_space_operations() {
 }
 
 #[test]
-fn automation_moves_with_the_arrangement_in_one_undo_step() {
-    let mut d = open();
-    let t = token(&d);
-    d.app
-        .edit(json!({"op":"automation","track":"kick","parameter":"pan",
-        "lane":{"mode":"step","points":[[0,-1.],[3840,1.]]}}));
-    settle(&mut d, &t);
-    let original = data(&d).playlist.clone();
-    d.sweep(ruler(&d, TICKS), ruler(&d, 2. * TICKS), Modifiers::COMMAND);
-    let t = token(&d);
-    d.key(Key::Insert, Modifiers::COMMAND);
-    settle(&mut d, &t);
-    let changed = data(&d).playlist.clone();
-    assert_ne!(original.placements, changed.placements);
-    let pan = &changed.automation["kick"]["pan"];
-    assert_eq!(pan.value(7679), Some(-1.));
-    assert_eq!(pan.value(7680), Some(1.));
-    let t = token(&d);
-    d.key(Key::Delete, Modifiers::COMMAND);
-    settle(&mut d, &t);
-    assert_eq!(
-        data(&d).playlist.automation["kick"]["pan"].value(3840),
-        Some(1.)
-    );
-    undo(&mut d);
-    assert_eq!(data(&d).playlist, changed);
-    undo(&mut d);
-    assert_eq!(data(&d).playlist, original);
-}
-
-#[test]
-fn automation_reopens_the_selected_tracks_existing_curve() {
-    let mut d = open();
-    let t = token(&d);
-    let points = json!([
-        [0, 0.2],
-        [1920, 0.8],
-        [3840, 1.],
-        [14400, 1.],
-        [15360, 0.4],
-        [19200, 0.6],
-        [23040, 1.2],
-        [30720, 1.]
-    ]);
-    d.app.edit(
-        json!({"op":"automation","track":"kick","parameter":"gain","lane":{"points":points}}),
-    );
-    settle(&mut d, &t);
-    d.app.select_track("kick");
-    d.key(Key::A, Modifiers::NONE);
-    visible_automation(&mut d, &[]);
-    d.key(Key::A, Modifiers::NONE);
-    automation_grid(&mut d, "kick", "gain");
-    d.frame(vec![Input::PointerGone]);
-    pages::motion::Film("fl-automation", 0).snap(&mut d, "");
-    d.key(Key::A, Modifiers::NONE);
-    d.key(Key::A, Modifiers::NONE);
-    d.motion(at(&d, "automation-bypass"));
-    let labels = texts(&mut d);
-    assert!(labels.iter().any(|s| s == "Bypass automation"));
-    assert_eq!(
-        light_and_solo_ring(&mut d, "automation-bypass"),
-        (true, false)
-    );
-    assert!(!labels.iter().any(|s| s == "On" || s == "Off"));
-    let t = token(&d);
-    click(&mut d, "automation-bypass");
-    settle(&mut d, &t);
-    let stored = &data(&d).score["playlist"]["automation"]["kick"]["gain"];
-    assert_eq!(stored["bypass"], true);
-    assert_eq!(stored["points"], points);
-    d.frame(vec![Input::PointerGone]);
-    pages::motion::Film("bypassed-automation", 0).snap(&mut d, "");
-    d.motion(at(&d, "automation-bypass"));
-    assert!(texts(&mut d).iter().any(|s| s == "Re-enable automation"));
-    assert_eq!(
-        light_and_solo_ring(&mut d, "automation-bypass"),
-        (false, false)
-    );
-    let t = token(&d);
-    click(&mut d, "automation-bypass");
-    settle(&mut d, &t);
-    let lane = &data(&d).playlist.automation["kick"]["gain"];
-    assert!(!lane.bypass);
-    assert_eq!(json!(lane.points), points);
-}
-
-#[test]
 fn audio_clip_properties_and_quick_reverse_pitch_shortcuts() {
     let mut d = open();
     let file = d.dir.path().join("prop.wav");
@@ -2891,6 +2290,13 @@ fn audio_clip_properties_and_quick_reverse_pitch_shortcuts() {
         d.button(pos, pressed);
     }
     d.frame(vec![]);
+    d.frame(vec![]);
+    let win = Win::AudioClip(data(&d).view.audio[0].track.clone());
+    assert!(d.app.editor.windows.is_visible(&win));
+    d.app.close_window(win);
+    front(&mut d);
+    click(&mut d, "clip-menu-prop");
+    click(&mut d, "clip-menu-properties");
     d.frame(vec![]);
     assert!(d.app.playlist_props_open());
     d.app.playlist_set_audio_props(-6.0, 50.0, 2, 0);
@@ -3002,93 +2408,6 @@ fn light_and_solo_ring(d: &mut Desktop, probe: &str) -> (bool, bool) {
 }
 
 #[test]
-fn exclusive_solo_toggles_off_and_mute_light_matches_mixer_when_silenced() {
-    let mut d = open();
-    assert_eq!(
-        light_and_solo_ring(&mut d, "track-mute-kick"),
-        (true, false)
-    );
-    assert_eq!(
-        light_and_solo_ring(&mut d, "track-mute-snare"),
-        (true, false)
-    );
-
-    let t = token(&d);
-    d.right_click(at(&d, "track-mute-snare"));
-    settle(&mut d, &t);
-    assert!(data(&d)
-        .view
-        .tracks
-        .iter()
-        .any(|r| r.id == "snare" && r.solo));
-    assert!(data(&d)
-        .view
-        .tracks
-        .iter()
-        .any(|r| r.id == "kick" && !r.heard));
-    assert_eq!(
-        light_and_solo_ring(&mut d, "track-mute-kick"),
-        (false, false),
-        "silenced track mute light in Playlist must turn off like Mixer"
-    );
-    assert_eq!(
-        light_and_solo_ring(&mut d, "track-mute-snare"),
-        (true, true)
-    );
-
-    let t = token(&d);
-    d.tap(at(&d, "track-mute-snare"));
-    settle(&mut d, &t);
-    assert_eq!(
-        light_and_solo_ring(&mut d, "track-mute-snare"),
-        (false, true)
-    );
-    undo(&mut d);
-    let t = token(&d);
-    d.right_click(at(&d, "track-mute-snare"));
-    settle(&mut d, &t);
-    assert!(
-        data(&d).view.tracks.iter().all(|r| !r.solo && r.heard),
-        "second right-click on mute light should unsolo"
-    );
-    assert_eq!(
-        light_and_solo_ring(&mut d, "track-mute-kick"),
-        (true, false)
-    );
-    assert_eq!(
-        light_and_solo_ring(&mut d, "track-mute-snare"),
-        (true, false)
-    );
-
-    let t = token(&d);
-    d.right_click(at(&d, "track-mute-snare"));
-    settle(&mut d, &t);
-    let t = token(&d);
-    super::mixer::right_click_with(&mut d, "track-mute-kick", Modifiers::CTRL);
-    settle(&mut d, &t);
-    assert_eq!(data(&d).view.tracks.iter().filter(|r| r.solo).count(), 2);
-    d.frame(vec![Input::PointerGone]);
-    pages::motion::Film("track-solo", 0).snap(&mut d, "");
-    let t = token(&d);
-    d.right_click(at(&d, "track-mute-snare"));
-    settle(&mut d, &t);
-    assert_eq!(
-        data(&d)
-            .view
-            .tracks
-            .iter()
-            .filter(|r| r.solo)
-            .map(|r| r.id.as_str())
-            .collect::<Vec<_>>(),
-        ["snare"]
-    );
-    let t = token(&d);
-    d.right_click(at(&d, "track-mute-snare"));
-    settle(&mut d, &t);
-    assert!(data(&d).view.tracks.iter().all(|r| !r.solo));
-}
-
-#[test]
 fn stale_clip_menu_rename_and_props_clear_when_target_disappears() {
     let mut d = open();
     click(&mut d, "clip-menu-kick.1");
@@ -3109,13 +2428,13 @@ fn stale_clip_menu_rename_and_props_clear_when_target_disappears() {
     d.key(Key::E, Modifiers::NONE);
     d.right_click(spot(&d, 1, 1.5 * TICKS));
     d.frame(vec![]);
-    assert!(texts(&mut d).iter().any(|t| t == "Open in Piano roll"));
+    assert!(texts(&mut d).iter().any(|t| t == "Edit MIDI clip"));
     let t = token(&d);
     d.app.edit(json!({"op":"delete_clip","clip":"kick.2"}));
     settle(&mut d, &t);
     d.frame(vec![]);
     assert!(
-        !texts(&mut d).iter().any(|t| t == "Open in Piano roll"),
+        !texts(&mut d).iter().any(|t| t == "Edit MIDI clip"),
         "Select-tool clip context menu must close when its clip is deleted"
     );
 
@@ -3124,8 +2443,8 @@ fn stale_clip_menu_rename_and_props_clear_when_target_disappears() {
     let t = token(&d);
     d.app.edit(json!({"op":"import","path":file,"start":0}));
     settle(&mut d, &t);
-    let pos = at(&d, "audio-gone");
-    double(&mut d, pos);
+    click(&mut d, "clip-menu-gone");
+    click(&mut d, "clip-menu-properties");
     d.frame(vec![]);
     assert!(d.app.playlist_props_open());
     let t = token(&d);
@@ -3218,30 +2537,4 @@ fn clipboard_paste_survives_deleted_track_and_clears_across_songs() {
         "unexpected paste error across songs: {}",
         d.app.status
     );
-}
-
-#[test]
-fn playlist_track_selection_never_keeps_master_from_mixer() {
-    let mut d = open();
-    d.app.select_track("backing");
-    d.frame(vec![]);
-    assert!(d.app.editor.tracks.contains("backing"));
-
-    d.tap_with(at(&d, "track-kick"), Modifiers::CTRL);
-    assert!(
-        !d.app.editor.tracks.contains("backing"),
-        "Master must not remain in Playlist track selection: {:?}",
-        d.app.editor.tracks
-    );
-    assert_eq!(d.app.editor.track, "kick");
-
-    d.tap_with(at(&d, "track-kick"), Modifiers::CTRL);
-    assert_eq!(d.app.editor.track, "kick");
-    assert!(!d.app.editor.tracks.contains("backing"));
-
-    d.app.select_track("backing");
-    d.frame(vec![]);
-    d.tap_with(at(&d, "track-snare"), Modifiers::SHIFT);
-    assert!(!d.app.editor.tracks.contains("backing"));
-    assert_eq!(d.app.editor.track, "snare");
 }

@@ -44,7 +44,7 @@ fn refresh_probes(d: &mut Desktop) {
 fn preset_panels_leave_the_transport_playlist_and_mixer_interactive() {
     use crate::editor::Pane;
     let mut d = pact_song(SYNTH, "acid", 32);
-    d.app.show_pane(Pane::Mixer);
+    d.app.inspect_mixer("acid");
     let synth = Win::Instrument("acid".into());
     d.app.open_window(synth.clone());
     d.frame(vec![]);
@@ -458,18 +458,20 @@ fn automation_uses_the_pact_parameter_curve_and_allows_float_ramps() {
     settle(&mut d, &t);
     d.app
         .open_automation("acid".into(), "instrument/filter/cutoff".into());
-    d.frame(vec![]);
+    super::mixer::only_envelope(&mut d, "acid/instrument/filter/cutoff");
     let t = token(&d);
+    let spot = d.app.playlist_spot(2, 1920.);
+    d.motion(spot);
     let center = (at(&d, "automation-plot-top").y + at(&d, "automation-plot-bottom").y) * 0.5;
-    let x = at(&d, "automation-grid-acid-instrument/filter/cutoff").x;
-    d.click(pos2(x, center));
+    d.click(pos2(spot.x, center));
     settle(&mut d, &t);
     let lane = &score(&d)["playlist"]["automation"]["acid"]["instrument/filter/cutoff"];
     assert_eq!(lane["mode"], "linear");
+    assert_eq!(lane["clips"][0]["row"], 2);
     let value = lane["clips"][0]["source"]["points"][0][1].as_f64().unwrap();
     assert!((value - (40_f64 * 18000.).sqrt()).abs() < 0.01);
     let t = token(&d);
-    click(&mut d, "automation-more-acid-instrument/filter/cutoff");
+    super::mixer::right_click(&mut d, "rack-name-acid/instrument/filter/cutoff");
     click(&mut d, "automation-mode-acid-instrument/filter/cutoff");
     settle(&mut d, &t);
     assert_eq!(
@@ -506,11 +508,11 @@ fn automation_distinguishes_two_instances_of_the_same_effect_by_slot() {
         d.app.close_window(window);
         d.frame(vec![]);
     }
-    super::mixer::envelopes(
+    super::mixer::rack_envelopes(
         &mut d,
         &[
-            "backing-effect/gain-drive/drive/boost",
-            "backing-effect/gain-drive-2/drive/boost",
+            "backing/effect/gain-drive/drive/boost",
+            "backing/effect/gain-drive-2/drive/boost",
         ],
     );
     let labels = texts(&mut d);
@@ -537,7 +539,7 @@ fn automation_search_finds_controls_even_without_a_web_editor() {
     assert!(texts(&mut d)
         .iter()
         .any(|s| s == "This plugin has no editor."));
-    super::mixer::envelopes(&mut d, &[]);
+    super::mixer::rack_envelopes(&mut d, &[]);
     let before = token(&d);
     click(&mut d, "preset-browse-acid");
     let menu = d.app.editor.windows.rect(&window).unwrap().left_top() + vec2(17., 12.);
@@ -552,7 +554,7 @@ fn automation_search_finds_controls_even_without_a_web_editor() {
     assert!(items.iter().any(|s| s == "Filter · Cutoff"), "{items:?}");
     assert!(!items.iter().any(|s| s == "Tone · Drive"));
     d.key(Key::Enter, Modifiers::NONE);
-    super::mixer::only_envelope(&mut d, "acid-instrument/filter/cutoff");
+    super::mixer::only_envelope(&mut d, "acid/instrument/filter/cutoff");
     refresh_probes(&mut d);
     assert!(d.app.pages.probes.contains_key("preset-close-acid"));
     assert_eq!(token(&d), before);
@@ -641,17 +643,17 @@ fn automation_records_a_plugin_drag_as_one_undoable_edit_and_escape_cancels() {
     assert!(d.app.automation_armed());
     let (send, _receive) = open_synth_editor(&mut d);
     send(r#"{"type":"automate","key":"unknown"}"#);
-    super::mixer::envelopes(&mut d, &[]);
+    super::mixer::rack_envelopes(&mut d, &[]);
     send(r#"{"type":"automate","key":"filter/cutoff"}"#);
     d.frame(vec![]);
-    super::mixer::only_envelope(&mut d, "acid-instrument/filter/cutoff");
+    super::mixer::only_envelope(&mut d, "acid/instrument/filter/cutoff");
     send(r#"{"type":"automate","key":"tone/drive"}"#);
     d.frame(vec![]);
-    super::mixer::envelopes(
+    super::mixer::rack_envelopes(
         &mut d,
         &[
-            "acid-instrument/filter/cutoff",
-            "acid-instrument/tone/drive",
+            "acid/instrument/filter/cutoff",
+            "acid/instrument/tone/drive",
         ],
     );
     assert!(d.app.automation_armed());
@@ -721,11 +723,11 @@ fn automation_records_both_axes_of_a_pad_as_one_edit() {
     d.frame(vec![]);
     send(r#"{"type":"automate","key":"tone/drive"}"#);
     d.frame(vec![]);
-    super::mixer::envelopes(
+    super::mixer::rack_envelopes(
         &mut d,
         &[
-            "acid-instrument/filter/cutoff",
-            "acid-instrument/tone/drive",
+            "acid/instrument/filter/cutoff",
+            "acid/instrument/tone/drive",
         ],
     );
     assert_eq!(token(&d), before);
@@ -874,6 +876,16 @@ fn agent_view_opens_in_the_plugin_and_back_and_undo_reuse_the_editor() {
     assert_eq!(score(&d), &before);
 }
 
+fn drop_instrument(d: &mut Desktop, plugin: PathBuf) {
+    super::pages::show_rack(d);
+    let point = at(d, "rack-drop");
+    let t = token(d);
+    d.files(Some(point), &[plugin], true);
+    settle(d, &t);
+    d.app.close_window(Win::MidiClip);
+    d.frame(vec![]);
+}
+
 #[test]
 fn headless_pact_windows_keep_wrapper_settings_and_audio_edits() {
     let mut d = super::untitled::launch();
@@ -883,10 +895,7 @@ fn headless_pact_windows_keep_wrapper_settings_and_audio_edits() {
     d.app.editor.bottom.height = Some(525.);
     d.app.show_pane(crate::editor::Pane::Mixer);
     d.frame(vec![]);
-    let mixer_pt = at(&d, "mixer-empty");
-    let t = token(&d);
-    d.files(Some(mixer_pt), &[synth_pact], true);
-    settle(&mut d, &t);
+    drop_instrument(&mut d, synth_pact);
     assert_eq!(score(&d)["instruments"]["acid-sub"]["op"], "pact");
     let t = token(&d);
     d.app
@@ -1069,7 +1078,7 @@ fn headless_pact_windows_keep_wrapper_settings_and_audio_edits() {
 fn mixer_and_effect_mix_cancel_at_unwritten_unity() {
     let mut d = super::pages::open();
     d.app.editor.bottom.height = Some(525.);
-    d.app.show_pane(crate::editor::Pane::Mixer);
+    d.app.inspect_mixer("keys");
     d.frame(vec![]);
     d.frame(vec![]);
     let path = write_pact(d.dir.path(), "gain-drive.pact", FX);
@@ -1106,10 +1115,49 @@ fn mixer_and_effect_mix_cancel_at_unwritten_unity() {
 }
 
 #[test]
+fn dropping_effects_requires_an_existing_strip_and_keeps_both_on_that_insert() {
+    let mut d = super::untitled::launch();
+    d.app.editor.bottom.height = Some(525.);
+    d.app.show_pane(crate::editor::Pane::Mixer);
+    d.frame(vec![]);
+    let first = write_pact(d.dir.path(), "first.pact", FX);
+    let second = write_pact(d.dir.path(), "second.pact", FX);
+    let initial = token(&d);
+    let add = at(&d, "mixer-append-insert");
+    d.files(Some(add), std::slice::from_ref(&first), true);
+    super::pages::saved(&mut d);
+    assert_eq!(token(&d), initial);
+    assert!(!d.app.pages.probes.contains_key("mixer-insert"));
+    click(&mut d, "mixer-append-insert");
+    settle(&mut d, &initial);
+    assert_eq!(d.app.editor.track, "insert");
+    click(&mut d, "mixer-backing");
+    let target = at(&d, "mixer-insert");
+    let t = token(&d);
+    d.files(Some(target), &[first, second], true);
+    settle(&mut d, &t);
+    let view = &d.app.song.as_ref().unwrap().pages.as_ref().unwrap().view;
+    let inserts: Vec<_> = view
+        .tracks
+        .iter()
+        .filter(|t| t.kind == philoop_music::playlist::Kind::Bus)
+        .collect();
+    assert_eq!(inserts.len(), 1);
+    let insert = inserts[0];
+    assert_eq!(insert.id, "insert");
+    assert_eq!(insert.name, "Insert");
+    assert_eq!(
+        score(&d)["tracks"][&insert.id]["effects"],
+        json!(["gain-drive", "gain-drive-2"])
+    );
+    assert!(d.app.unconfirmed.is_empty());
+}
+
+#[test]
 fn dropping_pact_effects_on_a_strip_fills_its_first_free_slot() {
     let mut d = super::pages::open();
     d.app.editor.bottom.height = Some(525.);
-    d.app.show_pane(crate::editor::Pane::Mixer);
+    d.app.inspect_mixer("keys");
     d.frame(vec![]);
     d.frame(vec![]);
     let original = score(&d).clone();
@@ -1216,6 +1264,10 @@ fn wrong_category_pact_drops_on_mixer_are_refused_without_unconfirmed_edits() {
     d.app.editor.browser.collapsed = true;
     d.app.editor.bottom.height = Some(525.);
     d.app.show_pane(crate::editor::Pane::Mixer);
+    let t = token(&d);
+    click(&mut d, "mixer-append-insert");
+    settle(&mut d, &t);
+    d.app.inspect_mixer("keys");
     for _ in 0..3 {
         d.frame(vec![]);
     }
@@ -1243,7 +1295,8 @@ fn wrong_category_pact_drops_on_mixer_are_refused_without_unconfirmed_edits() {
         assert!(matches!(d.app.dialog, Dialog::None), "{target}");
     };
 
-    assert_drop_refused(&mut d, &effect, "mixer-empty");
+    assert_drop_refused(&mut d, &effect, "mixer-tool-inspector");
+    assert_drop_refused(&mut d, &instrument, "mixer-insert");
     assert_drop_refused(&mut d, &instrument, "mixer-keys");
     click(&mut d, "mixer-keys");
     assert_drop_refused(&mut d, &instrument, "mixer-slot-2");
@@ -1260,10 +1313,7 @@ fn save_to_library_dialog_auto_populates_browser_preserves_baked_state_and_delet
     d.app.editor.bottom.height = Some(525.);
     d.app.show_pane(crate::editor::Pane::Mixer);
     d.frame(vec![]);
-    let mixer_pt = at(&d, "mixer-empty");
-    let t = token(&d);
-    d.files(Some(mixer_pt), &[synth_pact], true);
-    settle(&mut d, &t);
+    drop_instrument(&mut d, synth_pact);
     d.app.open_window(Win::Instrument("acid-sub".into()));
     for _ in 0..4 {
         d.frame(vec![]);
@@ -1407,10 +1457,15 @@ fn save_to_library_dialog_auto_populates_browser_preserves_baked_state_and_delet
     );
 
     d.app.editor.bottom.height = Some(325.);
+    d.app.inspect_mixer("acid-sub");
+    d.frame(vec![]);
     for (target, item) in [
         ("mixer-acid-sub", "mixer-track-save-library"),
-        ("track-acid-sub", "track-menu-save-library"),
+        ("rack-name-acid-sub", "track-menu-save-library"),
     ] {
+        if target.starts_with("rack") {
+            super::pages::show_rack(&mut d);
+        }
         super::mixer::right_click(&mut d, target);
         click(&mut d, item);
         d.frame(vec![]);

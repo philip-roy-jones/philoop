@@ -46,23 +46,39 @@ const GRABS: [Grab; 9] = [
 pub enum Win {
     Instrument(String),
     Effect(String),
+    MidiClip,
+    AudioClip(String),
+    AutomationClip(String),
+    Routing,
 }
 
 impl Win {
     fn name(&self) -> &str {
         match self {
             Win::Instrument(name) | Win::Effect(name) => name,
+            Win::MidiClip => "MIDI clip",
+            Win::AudioClip(_) => "Audio clip",
+            Win::AutomationClip(_) => "Automation clip",
+            Win::Routing => "Routing",
         }
     }
     fn home(&self) -> Rect {
         let [l, t, r, b] = match self {
-            Win::Instrument(_) => [0.35, 0.13, 0.85, 0.6],
+            Win::Instrument(_) => [0.45, 0.13, 0.95, 0.6],
             Win::Effect(_) => [0.40, 0.16, 0.86, 0.58],
+            Win::Routing => [0.065, 0.06, 0.935, 0.88],
+            Win::MidiClip => [0.045, 0.09, 0.955, 0.90],
+            Win::AudioClip(_) => [0.24, 0.16, 0.76, 0.70],
+            Win::AutomationClip(_) => [0.15, 0.14, 0.85, 0.79],
         };
         Rect::from_min_max(pos2(l, t), pos2(r, b))
     }
     fn min_size(&self) -> Vec2 {
-        vec2(240., 120.)
+        match self {
+            Win::MidiClip | Win::Routing | Win::AutomationClip(_) => vec2(570., 320.),
+            Win::AudioClip(_) => vec2(460., 320.),
+            _ => vec2(240., 120.),
+        }
     }
     fn layer(&self) -> LayerId {
         LayerId::new(Order::Middle, Id::new(("window", self)))
@@ -76,6 +92,10 @@ impl Win {
         match self {
             Win::Instrument(name) => format!("{name} - Instrument - Philoop"),
             Win::Effect(name) => format!("{name} - Effect - Philoop"),
+            Win::MidiClip => "MIDI clip - Philoop".into(),
+            Win::AudioClip(id) => format!("{id} - Audio clip - Philoop"),
+            Win::AutomationClip(id) => format!("{id} - Automation clip - Philoop"),
+            Win::Routing => "Routing - Philoop".into(),
         }
     }
     fn menu(&self) -> Id {
@@ -423,6 +443,13 @@ impl Windows {
     pub fn state(&self, win: &Win) -> Option<State> {
         self.place(win).map(|p| p.state)
     }
+    pub fn source_editors(&self) -> Vec<Win> {
+        self.list
+            .iter()
+            .filter(|p| matches!(p.win, Win::AudioClip(_) | Win::AutomationClip(_)))
+            .map(|p| p.win.clone())
+            .collect()
+    }
     pub fn instruments(&self) -> Vec<Win> {
         self.list
             .iter()
@@ -488,7 +515,7 @@ impl Windows {
                 win: win.clone(),
                 open: false,
                 state: State::Normal,
-                rect: win.home().translate(vec2(step, step)),
+                rect: inside(win.home().translate(vec2(step, step)), UNIT),
                 restore: State::Normal,
                 bar: None,
                 detached: None,

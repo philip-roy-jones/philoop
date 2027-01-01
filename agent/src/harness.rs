@@ -88,19 +88,31 @@ pub fn task(path: &Path, v: &Value, cmd: &Value) -> Result<Value> {
     }
     if let Some(selection) = cmd.get("selection") {
         ensure!(
-            selection
-                .as_object()
-                .is_some_and(|m| m.keys().all(|k| matches!(k.as_str(), "clip" | "events"))),
-            "Unexpected selection fields. A selection names a clip and optionally its events."
+            selection.as_object().is_some_and(|m| m
+                .keys()
+                .all(|k| matches!(k.as_str(), "clip" | "instrument" | "events"))),
+            "A selection names a clip and optionally an instrument and event IDs."
         );
         let clip = field(selection, "clip")?;
         let list = music::playlist::Playlist::read(&v["score"])?;
-        let notes = list
-            .placements
-            .get(clip)
-            .and_then(|place| list.patterns.get(&place.pattern))
+        let (pattern_id, primary) = list.note_source(clip).context("Selected clip changed")?;
+        let pattern = list
+            .patterns
+            .get(pattern_id)
             .context("Selected clip changed")?;
+        let instrument = arrangement::instrument_arg(selection)?;
+        if let Some(track) = instrument {
+            ensure!(
+                music::playlist::track_row(&v["score"], track)
+                    .is_ok_and(|t| t.kind == music::playlist::Kind::Instrument),
+                "Selected instrument changed"
+            );
+        }
         if let Some(ids) = selection.get("events") {
+            let track = instrument.unwrap_or(primary);
+            let notes = pattern
+                .part(primary, track)
+                .context("Selected instrument part changed")?;
             let mut selected = BTreeSet::new();
             for id in ids
                 .as_array()
@@ -113,7 +125,7 @@ pub fn task(path: &Path, v: &Value, cmd: &Value) -> Result<Value> {
                 );
             }
             ensure!(
-                selected.iter().all(|id| notes.events.contains_key(*id)),
+                selected.iter().all(|id| notes.contains_key(*id)),
                 "Selected notes changed"
             );
         }

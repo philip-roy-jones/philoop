@@ -472,7 +472,7 @@ impl Agent {
                 if old == Some(curve) {
                     continue;
                 }
-                let points = curve.lane.all_points().count();
+                let points = curve.source_lane(after.meter.bar()).points.len();
                 let targets = curve.targets.len();
                 let action = if old.is_none() { "Added" } else { "Edited" };
                 let point = if points == 1 { "point" } else { "points" };

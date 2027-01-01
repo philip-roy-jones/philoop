@@ -49,6 +49,11 @@
               "minLength": 1,
               "description": "With clip, the ID of a note in that MIDI clip to follow where the clip plays it."
             },
+            "instrument": {
+              "type": "string",
+              "minLength": 1,
+              "description": "With clip and event, the instrument track ID of the MIDI part to follow. Defaults to the clip's primary track. Disabled parts return missing:true."
+            },
             "note": {
               "type": "string",
               "minLength": 1,

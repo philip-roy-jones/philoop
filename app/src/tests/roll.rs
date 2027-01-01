@@ -1,12 +1,16 @@
 use super::pages::{self, at, click, settle, token};
 use super::*;
 use crate::editor::Focus;
+use crate::windows::Win;
 use philoop_music::playlist::{Note, STEP};
 use std::collections::BTreeMap;
 
 fn show(d: &mut Desktop, clip: &str) {
     d.app.open_clip(clip);
     d.frame(vec![]);
+    d.frame(vec![]);
+    assert_eq!(d.app.editor.windows.focused(), Some(&Win::MidiClip));
+    assert_eq!(d.app.editor.clip.as_deref(), Some(clip));
 }
 
 fn keys() -> Desktop {
@@ -16,17 +20,14 @@ fn keys() -> Desktop {
 fn roll(clip: &str) -> Desktop {
     let mut d = pages::open();
     show(&mut d, clip);
-    d.app.editor.bottom.height = Some(740.);
-    d.frame(vec![]);
-    d.frame(vec![]);
     d
 }
 fn data(d: &Desktop) -> &authoring_bridge::Pages {
     d.app.song.as_ref().unwrap().pages.as_ref().unwrap()
 }
 fn events<'a>(d: &'a Desktop, clip: &str) -> &'a BTreeMap<String, Note> {
-    let list = &data(d).playlist;
-    &list.patterns[&list.placements[clip].pattern].events
+    let song = data(d);
+    &song.playlist.patterns[&song.view.midi_clip(clip).unwrap().pattern].events
 }
 fn note(d: &Desktop, key: &str) -> Option<Note> {
     events(d, "keys.1").get(key).cloned()
@@ -97,6 +98,7 @@ fn undo(d: &mut Desktop) {
 fn notes_focus(clip: &str, events: &[&str]) -> Focus {
     Focus::Notes {
         clip: clip.into(),
+        instrument: None,
         events: events.iter().map(|e| e.to_string()).collect(),
     }
 }
@@ -121,22 +123,29 @@ fn played(d: &Desktop, pitch: u8, frames: usize) -> Vec<[f32; 2]> {
 }
 
 #[test]
-fn the_piano_roll_waits_for_a_double_click_then_edits_that_clip() {
+fn double_clicking_a_clip_opens_its_note_editor_above_the_mixer() {
     let mut d = pages::open();
-    d.app.show_pane(crate::editor::Pane::PianoRoll);
-    assert!(texts(&mut d)
-        .iter()
-        .any(|t| t == "Double-click a clip in the Playlist to edit its notes."));
+    let mixer = d.app.editor.bottom_rect;
+    assert!(!d.app.editor.windows.is_visible(&Win::MidiClip));
+    assert!(!d.app.pages.probes.contains_key("tab-Piano roll"));
+    assert!(!d.app.pages.probes.contains_key("roll-body"));
     assert!(d.app.editor.clip.is_none());
-    d.app.show_pane(crate::editor::Pane::Playlist);
     pages::double_click(&mut d, "clip-snare.1");
     assert_eq!(d.app.editor.clip.as_deref(), Some("snare.1"));
     assert_eq!(d.app.editor.track, "snare");
-    d.app.editor.bottom.height = Some(740.);
     d.frame(vec![]);
+    assert_eq!(d.app.editor.windows.focused(), Some(&Win::MidiClip));
+    assert_eq!(d.app.editor.bottom_rect, mixer);
+    assert!(d
+        .app
+        .editor
+        .windows
+        .rect(&Win::MidiClip)
+        .unwrap()
+        .contains(at(&d, "roll-body")));
     assert!(texts(&mut d)
         .iter()
-        .any(|t| t == "Piano roll - Snare › Snare"));
+        .any(|t| t == "MIDI clip - Snare  ›  Snare"));
     let probes = &d.app.pages.probes;
     for key in ["hit-snare-4", "hit-snare-12", "roll-bar-1"] {
         assert!(probes.contains_key(key), "{key}");
@@ -152,15 +161,105 @@ fn the_piano_roll_waits_for_a_double_click_then_edits_that_clip() {
     undo(&mut d);
     show(&mut d, "keys.1");
     let shown = texts(&mut d);
-    assert!(shown.iter().any(|t| t == "Piano roll - Keys › Keys"));
+    assert!(shown.iter().any(|t| t == "MIDI clip - Keys  ›  Keys"));
     assert!(shown.iter().any(|t| t == "C5"));
     assert!(at(&d, "hit-key1").y > at(&d, "hit-key2").y);
 }
 
 #[test]
+fn the_rack_adds_an_independent_part_to_linked_clips_and_refuses_conflicting_routes() {
+    let mut d = pages::open();
+    let before = token(&d);
+    d.app.edit(
+        json!({"op":"duplicate_clip","clip":"keys.1","id":"echo","tick":9*3840,"linked":true}),
+    );
+    settle(&mut d, &before);
+    let before = token(&d);
+    d.app.edit(json!({"op":"arrange","edits":[
+        {"path":["playlist","placements","echo","row"],"value":14},
+        {"path":["playlist","patterns","keys.1","outputs"],"value":{"backing":0.5}},
+        {"path":["playlist","patterns","keys.1","pre_outputs"],"value":["backing"]},
+        {"path":["playlist","patterns","keys.1","graph_position"],"value":[64.,128.]}
+    ]}));
+    settle(&mut d, &before);
+    let original = data(&d).playlist.clone();
+    pages::double_click(&mut d, "clip-keys.1");
+    pages::pause(&mut d);
+    assert!(d.app.editor.windows.is_visible(&Win::MidiClip));
+    click(&mut d, "hit-key4");
+    assert_eq!(d.app.roll_picked(), ["key4"]);
+    let before = token(&d);
+    click(&mut d, "midi-part-snare");
+    assert_eq!(d.app.editor.track, "snare");
+    assert!(d.app.roll_picked().is_empty());
+    assert!(!d.app.status.contains("overlap"));
+    assert_eq!(token(&d), before);
+    d.click(pos2(at(&d, "roll-bar-1").x + 8., at(&d, "key-60").y));
+    pages::pause(&mut d);
+    assert!(d.app.status.contains("overlap on snare"));
+    assert_eq!(token(&d), before);
+    assert_eq!(data(&d).playlist, original);
+    click(&mut d, "midi-part-pad");
+    assert_eq!(token(&d), before);
+    assert_eq!(d.app.editor.track, "pad");
+    assert_eq!(d.app.editor.clip.as_deref(), Some("keys.1"));
+    assert!(d.app.roll_picked().is_empty());
+    assert_eq!(data(&d).playlist, original);
+    d.click(pos2(at(&d, "roll-bar-1").x + 8., at(&d, "key-60").y));
+    settle(&mut d, &before);
+    let list = &data(&d).playlist;
+    let linked = &list.placements["echo"];
+    let pattern = &list.patterns[&linked.pattern];
+    let pad = &pattern.parts["pad"];
+    assert_eq!(pad.len(), 1);
+    let (id, note) = pad.first_key_value().unwrap();
+    assert_eq!(note.pitch, 60);
+    assert_eq!(pattern.events, original.patterns["keys.1"].events);
+    assert_eq!(list.placements, original.placements);
+    let id = id.clone();
+    click(&mut d, &format!("hit-{id}"));
+    assert_eq!(
+        d.app.editor.focus,
+        Focus::Notes {
+            clip: "keys.1".into(),
+            instrument: Some("pad".into()),
+            events: vec![id],
+        }
+    );
+    pages::motion::Film("multipart", 0).snap(&mut d, "");
+    click(&mut d, "midi-part-keys");
+    assert!(d.app.roll_picked().is_empty());
+    assert_eq!(d.app.editor.track, "keys");
+    undo(&mut d);
+    assert_eq!(data(&d).playlist, original);
+}
+
+#[test]
+fn switching_between_used_and_unused_instruments_leaves_the_notes_and_undo_history_intact() {
+    let mut d = keys();
+    let original = data(&d).playlist.clone();
+    click(&mut d, "hit-key4");
+    let before = token(&d);
+    click(&mut d, "midi-part-pad");
+    d.app.pages.probes.clear();
+    d.frame(vec![]);
+    assert!(!d.app.pages.probes.contains_key("hit-key4"));
+    assert!(d.app.pages.probes.contains_key("midi-part-keys"));
+    assert!(d.app.pages.probes.contains_key("roll-body"));
+    assert!(!matches!(d.app.editor.focus, Focus::Notes { .. }));
+    assert_eq!(d.app.editor.track, "pad");
+    assert_eq!(data(&d).playlist, original);
+    click(&mut d, "midi-part-keys");
+    assert!(d.app.pages.probes.contains_key("hit-key4"));
+    assert_eq!(d.app.editor.track, "keys");
+    assert_eq!(data(&d).playlist, original);
+    assert_eq!(token(&d), before);
+}
+
+#[test]
 fn a_new_note_copies_the_last_note_touched() {
     let mut d = keys();
-    pages::motion::Film("roll", 0).snap(&mut d, "Keys in FL Studio's Piano roll");
+    pages::motion::Film("roll", 0).snap(&mut d, "Keys in the MIDI clip editor");
     click(&mut d, "hit-key4");
     assert_eq!(d.app.roll_picked(), ["key4"]);
     assert_eq!(d.app.editor.focus, notes_focus("keys.1", &["key4"]));
@@ -415,6 +514,39 @@ fn ctrl_click_a_key_for_its_notes() {
 }
 
 #[test]
+fn audition_uses_the_open_placements_output_for_keys_notes_and_scrubbing() {
+    let mut d = keys();
+    let before = token(&d);
+    d.app.edit(json!({"op":"arrange","edits":[
+        {"path":["playlist","patterns","keys.1","outputs"],"value":{}}
+    ]}));
+    settle(&mut d, &before);
+    let key = at(&d, "key-69");
+    d.motion(key);
+    d.button(key, true);
+    assert_eq!(d.app.roll_held(), Some(69));
+    assert!(d.pull(4800).iter().all(|sample| *sample == [0.; 2]));
+    d.button(key, false);
+    show(&mut d, "keys.2");
+    for (probe, scrub) in [("key-69", false), ("hit-key4", false), ("hit-key4", true)] {
+        if scrub {
+            d.key(Key::Y, Modifiers::NONE);
+            assert_eq!(d.app.roll_tool_name(), "Playback");
+        }
+        pages::pause(&mut d);
+        let at = at(&d, probe);
+        d.motion(at);
+        d.button(at, true);
+        assert!(
+            d.pull(4800).iter().any(|s| s[0].abs() > 0.01),
+            "{probe}, scrub={scrub}"
+        );
+        d.button(at, false);
+        d.pull(48000);
+    }
+}
+
+#[test]
 fn a_note_or_key_you_press_plays_and_lights_up() {
     let mut d = keys();
     let semitone = row(&d);
@@ -573,8 +705,6 @@ fn trimmed_clip_starts_at_bar_one_and_edits_source_ticks() {
         .edit(json!({"op":"trim_clip","clip":"snare.6","offset":960,"length":2880}));
     settle(&mut d, &t);
     show(&mut d, "snare.6");
-    d.app.editor.bottom.height = Some(740.);
-    d.frame(vec![]);
     let x = at(&d, "roll-bar-1").x;
     let step = (at(&d, "roll-bar-2").x - x) / 16.;
     assert!((at(&d, "hit-snare-4").x - x - step / 2.).abs() < 2.);
@@ -596,10 +726,9 @@ fn trimmed_clip_starts_at_bar_one_and_edits_source_ticks() {
 }
 
 #[test]
-fn the_view_follows_the_pane_size_until_you_scroll() {
-    let mut d = pages::open();
-    d.app.editor.bottom.height = Some(706.);
-    show(&mut d, "keys.1");
+fn the_view_follows_the_clip_window_size_until_you_scroll() {
+    let mut d = keys();
+    let mixer = d.app.editor.bottom_rect;
     let shown = |d: &mut Desktop| {
         d.app.pages.probes.clear();
         d.frame(vec![]);
@@ -609,16 +738,13 @@ fn the_view_follows_the_pane_size_until_you_scroll() {
             .count()
     };
     assert_eq!(shown(&mut d), 5);
-    let edge = |d: &Desktop| at(d, "dock-divider");
+    let window = |d: &Desktop| d.app.editor.windows.rect(&Win::MidiClip).unwrap();
+    let edge = |d: &Desktop| window(d).center_top() + vec2(0., 2.);
     let from = edge(&d);
-    gesture(
-        &mut d,
-        from,
-        from + vec2(0., 400.),
-        PointerButton::Primary,
-        Modifiers::NONE,
-    );
-    assert!(d.app.editor.bottom_rect.height() < 340.);
+    let to = from + vec2(0., window(&d).height() - 320.);
+    gesture(&mut d, from, to, PointerButton::Primary, Modifiers::NONE);
+    assert_eq!(window(&d).height(), 320.);
+    assert_eq!(d.app.editor.bottom_rect, mixer);
     assert_eq!(shown(&mut d), 4);
     let unscrolled = at(&d, "hit-key2").y;
     let inside = at(&d, "roll");
@@ -643,6 +769,8 @@ fn the_view_follows_the_pane_size_until_you_scroll() {
     );
     d.frame(vec![]);
     assert_eq!(at(&d, "hit-key2").y, before - 60.);
+    assert_eq!(window(&d).height(), 380.);
+    assert_eq!(d.app.editor.bottom_rect, mixer);
 }
 
 #[test]
@@ -1093,6 +1221,7 @@ fn scope(control: &str, shared: bool) {
     let mut d = pages::open();
     for op in [
         json!({"op":"delete_clip","clip":"snare.8"}),
+        json!({"op":"delete_pattern","pattern":"snare.8"}),
         json!({"op":"duplicate_clip","clip":"snare.1","id":"snare.8","tick":7*3840,"linked":shared}),
     ] {
         let t = token(&d);
@@ -1100,13 +1229,10 @@ fn scope(control: &str, shared: bool) {
         settle(&mut d, &t);
     }
     show(&mut d, "snare.8");
-    d.app.editor.bottom.height = Some(740.);
-    d.frame(vec![]);
-    d.frame(vec![]);
     let title = if shared {
-        "Piano roll - Snare › Snare (linked)"
+        "MIDI clip - Snare  ›  Snare (linked)"
     } else {
-        "Piano roll - Snare › Snare"
+        "MIDI clip - Snare  ›  Snare"
     };
     assert!(texts(&mut d).iter().any(|t| t == title));
     let path = d.dir.path().join("test.phlp");
@@ -1187,17 +1313,93 @@ fn scope_shared() {
 }
 
 #[test]
+fn f7_can_start_the_first_midi_clip_in_an_empty_song() {
+    let mut d = super::untitled::launch();
+    let mixer = d.app.editor.bottom_rect;
+    let before = token(&d);
+    d.key(Key::F7, Modifiers::NONE);
+    d.frame(vec![]);
+    d.frame(vec![]);
+    assert_eq!(d.app.editor.windows.focused(), Some(&Win::MidiClip));
+    assert_eq!(token(&d), before);
+    assert!(data(&d).playlist.placements.is_empty());
+    assert!(data(&d).view.tracks.is_empty());
+    assert!(!d.app.pages.probes.contains_key("roll-body"));
+    click(&mut d, "rack-add");
+    click(&mut d, "track-menu-sampler");
+    settle(&mut d, &before);
+    let before = token(&d);
+    click(&mut d, "midi-new-clip");
+    settle(&mut d, &before);
+    d.frame(vec![]);
+    assert_eq!(d.app.editor.windows.focused(), Some(&Win::MidiClip));
+    assert_eq!(d.app.editor.bottom_rect, mixer);
+    assert!(data(&d).playlist.placements.is_empty());
+    let clip = d.app.editor.clip.clone().unwrap();
+    assert_eq!(clip, "midi/midi.1");
+    assert!(data(&d).view.unplaced[0].instruments.is_empty());
+    assert!(d.app.pages.probes.contains_key("roll-body"));
+    assert!(data(&d).view.unplaced[0].track.is_empty());
+    assert_eq!(d.app.editor.track, "sampler");
+    assert!(events(&d, &clip).is_empty());
+    let before = token(&d);
+    let start = pos2(at(&d, "roll-bar-1").x + 2., at(&d, "key-60").y);
+    d.click(start);
+    settle(&mut d, &before);
+    assert_eq!(data(&d).view.unplaced[0].track, "sampler");
+    assert_eq!(data(&d).view.unplaced[0].instruments, ["sampler"]);
+    let notes = events(&d, &clip);
+    assert_eq!(notes.len(), 1);
+    let note = notes.values().next().unwrap();
+    assert_eq!((note.tick, note.pitch), (0, 60));
+}
+
+#[test]
 fn film_the_piano_roll() {
     let mut d = pages::open();
     pages::double_click(&mut d, "clip-keys.1");
     click(&mut d, "hit-key4");
+    assert_eq!(d.app.roll_picked(), ["key4"]);
+    let handle = if d.app.pages.probes.contains_key("midi-editor-top") {
+        drag(&mut d, "midi-editor-top", vec2(0., 380.));
+        "midi-editor-top"
+    } else {
+        "dock-divider"
+    };
     d.frame(vec![Input::PointerGone]);
     pages::motion::Film("fl-roll", 0).snap(&mut d, "");
-    let divider = at(&d, "dock-divider");
-    drag(&mut d, "dock-divider", vec2(0., -380.));
-    assert!(at(&d, "dock-divider").y < divider.y - 350.);
+    let divider = at(&d, handle);
+    drag(&mut d, handle, vec2(0., -380.));
+    assert!(at(&d, handle).y < divider.y - 350.);
+    assert_eq!(d.app.roll_picked(), ["key4"]);
     d.frame(vec![Input::PointerGone]);
     pages::motion::Film("fl-roll", 1).snap(&mut d, "");
+}
+
+#[test]
+fn f7_reopens_the_same_floating_note_editor_without_moving_the_mixer() {
+    let mut d = pages::open();
+    let mixer = d.app.editor.bottom_rect;
+    pages::double_click(&mut d, "clip-keys.1");
+    click(&mut d, "hit-key4");
+    assert_eq!(d.app.roll_picked(), ["key4"]);
+    let editor = d.app.editor.windows.rect(&Win::MidiClip).unwrap();
+    d.frame(vec![Input::PointerGone]);
+    d.key(Key::F7, Modifiers::NONE);
+    d.app.pages.probes.clear();
+    d.frame(vec![]);
+    assert!(!d.app.editor.windows.is_visible(&Win::MidiClip));
+    assert!(!d.app.pages.probes.contains_key("roll-body"));
+    assert!(d.app.pages.probes.contains_key("mixer-body"));
+    assert_eq!(d.app.editor.bottom_rect, mixer);
+    d.key(Key::F7, Modifiers::NONE);
+    d.frame(vec![]);
+    d.frame(vec![]);
+    assert_eq!(d.app.editor.windows.focused(), Some(&Win::MidiClip));
+    assert_eq!(d.app.editor.windows.rect(&Win::MidiClip), Some(editor));
+    assert_eq!(d.app.editor.clip.as_deref(), Some("keys.1"));
+    assert!(editor.contains(at(&d, "hit-key4")));
+    assert_eq!(d.app.editor.bottom_rect, mixer);
 }
 
 #[test]

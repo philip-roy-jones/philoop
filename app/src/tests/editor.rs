@@ -39,14 +39,17 @@ fn dock_launch_shows_playlist_above_mixer_without_window_buttons() {
     assert!(at(&d, "playlist-header").y < divider.y);
     assert!(at(&d, "mixer-body").y > divider.y);
     assert!((960. - divider.y - (960. - crate::editor::TOP) * 0.4).abs() < 3.);
-    assert!(at(&d, "browser-toggle").x < at(&d, "tab-Mixer").x);
+    assert!(at(&d, "browser-toggle").x < at(&d, "mixer-toggle").x);
+    for key in ["tab-Mixer", "tab-Piano roll", "roll-body"] {
+        assert!(!d.app.pages.probes.contains_key(key));
+    }
     for name in ["Playlist", "Piano roll", "Mixer", "Browser"] {
         let button = format!("button-{name}");
         assert!(controls::probe(&d.app.ctx, &button).is_none());
         assert!(!d.app.pages.probes.contains_key(&button));
     }
-    assert_eq!(d.app.editor.track, "sampler");
-    assert_eq!(d.app.editor.tracks, ["sampler".to_owned()].into());
+    assert_eq!(d.app.editor.track, "backing");
+    assert_eq!(d.app.editor.tracks, ["backing".to_owned()].into());
     assert_eq!(d.app.editor.clip, None);
     let shown = texts(&mut d);
     for text in [
@@ -70,17 +73,74 @@ fn dock_launch_shows_playlist_above_mixer_without_window_buttons() {
     ] {
         assert!(shown.iter().any(|t| t == text), "{text} in {shown:?}");
     }
-    for removed in ["Send", "Channel rack", "End"] {
+    for removed in ["Send", "End", "Line", "Instrument rack"] {
         assert!(!shown.iter().any(|t| t == removed));
     }
-    for title in ["Playlist", "Piano roll", "Mixer"] {
+    assert!(!d.app.editor.rack_rect.is_positive());
+    for title in ["Playlist", "Mixer"] {
         assert!(
             shown.iter().any(|t| t.starts_with(title)),
             "{title} in {shown:?}"
         );
     }
     let hint = at(&d, "hint-bar");
-    assert!(hint.y < crate::editor::TOP && hint.x < 400., "{hint:?}");
+    let clock = at(&d, "clock");
+    assert_eq!(crate::editor::TOP, 32.);
+    assert_eq!(hint.y, clock.y);
+    assert!(hint.x > clock.x);
+    assert!(controls::probe(&d.app.ctx, "rack-toggle").is_none());
+}
+
+#[test]
+fn project_name_stays_above_live_hints_in_the_same_box() {
+    let mut d = super::untitled::launch();
+    let center = at(&d, "hint-bar");
+    let title = text_at(&mut d, "Untitled");
+    let play = at(&d, "play");
+    d.motion(play);
+    let hint = text_at(&mut d, "Play or stop   Space");
+    assert_eq!(text_at(&mut d, "Untitled"), title);
+    assert!(title.y < center.y && center.y < hint.y && hint.y < crate::editor::TOP);
+    assert!(title.x > at(&d, "clock").x && hint.x < center.x);
+    d.frame(vec![Input::PointerGone]);
+    assert_eq!(text_at(&mut d, "Untitled"), title);
+    assert!(!texts(&mut d).iter().any(|t| t == "Play or stop   Space"));
+}
+
+#[test]
+fn clicking_an_edit_error_beside_the_clock_opens_recovery() {
+    let mut d = super::untitled::launch();
+    d.app.pages.failed = "Check edits".into();
+    let error = text_at(&mut d, "Check edits");
+    let clock = at(&d, "clock");
+    assert!(error.x > clock.x && error.y > clock.y && error.y < crate::editor::TOP);
+    d.click(error);
+    assert!(d.app.dialog == Dialog::Recovery);
+}
+
+#[test]
+fn global_snap_is_available_in_options_without_editing_the_song() {
+    let mut d = super::untitled::launch();
+    let original = token(&d);
+    click(&mut d, "menu-OPTIONS");
+    pages::pause(&mut d);
+    let snap = at(&d, "item-global-snap");
+    d.motion(snap);
+    pages::pause(&mut d);
+    click(&mut d, "global-snap-6");
+    assert_eq!(d.app.editor.global_snap, 6);
+    assert_eq!(token(&d), original);
+}
+
+fn window_title(d: &mut Desktop) -> String {
+    d.frame_output(vec![], false).viewport_output[&ViewportId::ROOT]
+        .commands
+        .iter()
+        .find_map(|cmd| match cmd {
+            ViewportCommand::Title(title) => Some(title.clone()),
+            _ => None,
+        })
+        .expect("missing window title")
 }
 
 #[test]
@@ -94,7 +154,7 @@ fn film_the_fl_workspace() {
     d.app.open_clip("keys.1");
     d.key(Key::F8, Modifiers::ALT);
     d.frame(vec![Input::PointerGone]);
-    pages::motion::Film("fl-docked-roll", 0).snap(&mut d, "");
+    pages::motion::Film("fl-midi-editor", 0).snap(&mut d, "");
 }
 
 #[test]
@@ -128,12 +188,16 @@ fn the_file_menu_reaches_its_actions() {
     let trust = text_at(&mut d, "Trust and open");
     d.click(trust);
     d.wait(|a| !a.opening() && !a.reloading && a.song.as_ref().unwrap().title == "Other");
+    assert_eq!(window_title(&mut d), "Other - Philoop");
     let t = token(&d);
     d.app.edit(json!({"op":"tempo","bpm":115}));
     settle(&mut d, &t);
     assert!(d.app.dirty());
+    assert_eq!(window_title(&mut d), "Other* - Philoop");
+    assert!(texts(&mut d).iter().any(|t| t == "Other*"));
     menu(&mut d, "FILE", "save");
     d.wait(|a| !a.saving && !a.bridge.unsettled() && !a.dirty());
+    assert_eq!(window_title(&mut d), "Other - Philoop");
     assert_eq!(
         philoop::snapshot(&path, None).unwrap()["score"]["tempo"],
         json!([[0, 115]])
@@ -143,6 +207,8 @@ fn the_file_menu_reaches_its_actions() {
     menu(&mut d, "FILE", "save-as");
     d.wait(|a| !a.saving && !a.bridge.unsettled() && a.song.as_ref().unwrap().title == "Copy");
     assert!(copy.is_file());
+    assert_eq!(window_title(&mut d), "Copy - Philoop");
+    assert!(texts(&mut d).iter().any(|t| t == "Copy"));
     click(&mut d, "menu-FILE");
     d.frame(vec![]);
     d.frame(vec![]);
@@ -174,9 +240,9 @@ fn the_edit_and_add_menus_make_one_edit_each() {
     d.frame(vec![]);
     click(&mut d, "item-instrument-Sampler");
     settle(&mut d, &t);
-    let added = &data(&d).view.tracks[1];
-    assert_eq!(added.id, "sampler-2");
-    assert_eq!(added.output, "backing");
+    let added = &data(&d).view.tracks[0];
+    assert_eq!(added.id, "sampler");
+    assert_eq!(added.outputs[0].bus, "backing");
     let plugin = added.instrument.as_ref().unwrap();
     assert!(plugin.sampler && plugin.sample.is_none());
     for (key, kind) in [("audio-track", Kind::Audio), ("bus", Kind::Bus)] {
@@ -185,8 +251,8 @@ fn the_edit_and_add_menus_make_one_edit_each() {
         settle(&mut d, &t);
         assert_eq!(data(&d).view.tracks.last().unwrap().kind, kind);
     }
-    assert_eq!(data(&d).view.tracks.len(), 4);
-    assert_eq!(data(&d).view.playlist_order.len(), 3);
+    assert_eq!(data(&d).view.tracks.len(), 3);
+    assert_eq!(data(&d).view.playlist_order.len(), 2);
     let t = token(&d);
     menu(&mut d, "ADD", "marker");
     settle(&mut d, &t);
@@ -201,13 +267,19 @@ fn the_edit_and_add_menus_make_one_edit_each() {
     assert!(data(&d).playlist.markers.contains_key("Marker 1"));
 }
 
+fn with_indexed_synth() -> Desktop {
+    let mut d = super::untitled::launch();
+    let library = d.dir.path().join("Synths");
+    std::fs::create_dir(&library).unwrap();
+    std::fs::write(library.join("bass.pact"), super::pact::SYNTH).unwrap();
+    d.app.editor.browser.folders.push(library);
+    d.wait(|s| s.pages.probes.contains_key("browser-item-bass.pact"));
+    d
+}
+
 #[test]
 fn add_lists_indexed_pact_instruments_after_the_sampler() {
-    let mut d = super::untitled::launch();
-    let library = tempfile::tempdir().unwrap();
-    std::fs::write(library.path().join("bass.pact"), super::pact::SYNTH).unwrap();
-    d.app.editor.browser.folders.push(library.path().to_owned());
-    d.wait(|s| s.pages.probes.contains_key("browser-item-bass.pact"));
+    let mut d = with_indexed_synth();
     let t = token(&d);
     menu(&mut d, "ADD", "instrument-track");
     d.frame(vec![]);
@@ -215,27 +287,59 @@ fn add_lists_indexed_pact_instruments_after_the_sampler() {
     assert!(at(&d, "item-instrument-Acid Sub").y > at(&d, "item-instrument-Sampler").y);
     click(&mut d, "item-instrument-Acid Sub");
     settle(&mut d, &t);
-    let row = &data(&d).view.tracks[1];
+    let row = &data(&d).view.tracks[0];
     assert_eq!(row.instrument.as_ref().unwrap().label, "Acid Sub");
     let t = token(&d);
     d.key(Key::Z, Modifiers::COMMAND);
     settle(&mut d, &t);
-    assert_eq!(data(&d).view.tracks.len(), 1);
+    assert!(data(&d).view.tracks.is_empty());
+}
+
+#[test]
+fn rack_add_menu_shows_instrument_names_on_single_lines() {
+    let mut d = with_indexed_synth();
+    click(&mut d, "picker-empty");
+    pages::saved(&mut d);
+    pages::double_click(&mut d, "picker-midi-midi.1");
+    click(&mut d, "rack-add");
+    let rack = d.app.editor.rack_rect;
+    let frame = d.frame_output(vec![], false);
+    let label = |name: &str| {
+        let t = frame
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == name && t.pos.x > rack.left() => Some(t),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("Missing {name} in rack menu"));
+        assert_eq!(t.galley.rows.len(), 1, "{name}");
+        assert!(!t.galley.elided, "{name}");
+        t.pos + t.galley.size() / 2.
+    };
+    let sampler = label("Sampler");
+    let synth = label("Acid Sub");
+    assert!(synth.y > sampler.y);
+    let before = token(&d);
+    d.click(synth);
+    settle(&mut d, &before);
+    let track = &data(&d).view.tracks[0];
+    assert_eq!(track.instrument.as_ref().unwrap().label, "Acid Sub");
 }
 
 #[test]
 fn f2_renames_the_track_in_both_views_and_the_clip_in_the_roll() {
     let mut d = pages::open();
     d.app.select_track("keys");
-    for (window, label) in [
-        (Pane::Mixer, "Rhodes"),
-        (Pane::Playlist, "Tines"),
-        (Pane::PianoRoll, "Hook"),
+    for (pane, label) in [
+        (Some(Pane::Mixer), "Rhodes"),
+        (Some(Pane::Playlist), "Tines"),
+        (None, "Hook"),
     ] {
-        if window == Pane::PianoRoll {
-            d.app.open_clip("keys.1");
+        if let Some(pane) = pane {
+            d.app.show_pane(pane);
         } else {
-            d.app.show_pane(window);
+            d.app.open_clip("keys.1");
         }
         d.frame(vec![]);
         d.key(Key::F2, Modifiers::NONE);
@@ -246,7 +350,7 @@ fn f2_renames_the_track_in_both_views_and_the_clip_in_the_roll() {
         d.key(Key::Enter, Modifiers::NONE);
         settle(&mut d, &t);
         let view = &data(&d).view;
-        if window == Pane::PianoRoll {
+        if pane.is_none() {
             let clip = view.clips.iter().find(|c| c.id == "keys.1").unwrap();
             assert_eq!(clip.name, label);
             assert_eq!(clip.color.as_deref(), Some("#5882ba"));
@@ -265,10 +369,11 @@ fn data_of(a: &Studio) -> &authoring_bridge::Pages {
 #[test]
 fn the_view_options_and_help_menus_reach_their_windows_and_dialogs() {
     let mut d = pages::open();
-    menu(&mut d, "VIEW", "view-Piano roll");
-    assert_eq!(d.app.active_pane(), Some(Pane::PianoRoll));
-    menu(&mut d, "VIEW", "view-Mixer");
-    assert_eq!(d.app.active_pane(), Some(Pane::Mixer));
+    menu(&mut d, "VIEW", "view-midi-clip");
+    assert_eq!(d.app.editor.windows.focused(), Some(&Win::MidiClip));
+    assert!(!d.app.editor.bottom.collapsed);
+    menu(&mut d, "VIEW", "view-midi-clip");
+    assert!(!d.app.editor.windows.is_visible(&Win::MidiClip));
     menu(&mut d, "VIEW", "view-Mixer");
     assert!(d.app.editor.bottom.collapsed);
     d.app.open_instrument("keys");
@@ -294,53 +399,124 @@ fn the_view_options_and_help_menus_reach_their_windows_and_dialogs() {
 }
 
 #[test]
-fn dock_keys_and_tabs_show_switch_and_collapse_the_lower_pane() {
+fn the_mixer_collapses_independently_of_the_floating_editor() {
     let mut d = super::untitled::launch();
     let original = token(&d);
     let split = at(&d, "dock-divider");
-    for key in [Key::F4, Key::F5, Key::F6, Key::Enter, Key::Tab] {
+    for key in [Key::F4, Key::F5, Key::Enter, Key::Tab] {
         d.key(key, Modifiers::NONE);
         assert_eq!(at(&d, "dock-divider"), split);
         assert_eq!(token(&d), original);
     }
-    for (key, tab, body) in [
-        (Key::F7, "tab-Piano roll", "roll-body"),
-        (Key::F9, "tab-Mixer", "mixer-body"),
-    ] {
-        d.key(key, Modifiers::NONE);
-        d.frame(vec![]);
-        assert!(at(&d, body).y > split.y);
-        d.key(key, Modifiers::NONE);
-        d.frame(vec![]);
-        assert!(at(&d, tab).y > 930.);
-        d.key(key, Modifiers::NONE);
-        d.frame(vec![]);
-        assert_eq!(at(&d, "dock-divider"), split);
-        d.key(key, Modifiers::NONE);
-        d.frame(vec![]);
-        click(&mut d, tab);
-        d.frame(vec![]);
-        assert_eq!(at(&d, "dock-divider"), split);
-    }
-    click(&mut d, "tab-Piano roll");
+    d.key(Key::F9, Modifiers::NONE);
+    d.app.pages.probes.clear();
     d.frame(vec![]);
-    assert_eq!(d.app.active_pane(), Some(Pane::PianoRoll));
-    assert!(at(&d, "roll-body").y > split.y);
+    assert!(at(&d, "mixer-toggle").y > 930.);
+    assert!(!d.app.pages.probes.contains_key("mixer-body"));
+    d.key(Key::F7, Modifiers::NONE);
+    d.frame(vec![]);
+    assert_eq!(d.app.editor.windows.focused(), Some(&Win::MidiClip));
+    assert!(d.app.editor.bottom.collapsed);
+    d.key(Key::F7, Modifiers::NONE);
+    d.frame(vec![]);
+    assert!(!d.app.editor.windows.is_visible(&Win::MidiClip));
+    click(&mut d, "mixer-toggle");
+    d.frame(vec![]);
+    assert_eq!(d.app.active_pane(), Some(Pane::Mixer));
+    assert_eq!(at(&d, "dock-divider"), split);
+    click(&mut d, "mixer-toggle");
+    d.frame(vec![]);
+    assert_eq!(d.app.active_pane(), Some(Pane::Playlist));
+    assert!(d.app.editor.bottom.collapsed);
+    d.key(Key::F9, Modifiers::NONE);
+    d.frame(vec![]);
+    assert_eq!(at(&d, "dock-divider"), split);
+    assert_eq!(token(&d), original);
+}
+
+#[test]
+fn the_piano_roll_sidebar_remembers_its_width_without_resizing_the_playlist() {
+    let mut d = super::untitled::launch();
+    let settings = d.dir.path().join("settings.json");
+    d.app.restore_settings(settings.clone());
+    let original = token(&d);
+    assert!(!d.app.editor.rack_rect.is_positive());
+    let playlist = d.app.editor.playlist_rect;
+    let lower = d.app.editor.bottom_rect;
+    assert_eq!(playlist.left(), lower.left());
+    pages::show_rack(&mut d);
+    let rack = d.app.editor.rack_rect;
+    assert!(d
+        .app
+        .editor
+        .windows
+        .rect(&Win::MidiClip)
+        .unwrap()
+        .contains_rect(rack));
+    assert!(rack.contains(at(&d, "rack-drop")));
+    let edge = at(&d, "rack-divider");
+    let moved = edge + vec2(54., 0.);
+    d.motion(edge);
+    d.button(edge, true);
+    d.motion(moved);
+    d.button(moved, false);
+    d.frame(vec![]);
+    assert_eq!(at(&d, "rack-divider"), moved);
+    assert_eq!(d.app.editor.playlist_rect, playlist);
+    d.key(Key::F7, Modifiers::NONE);
+    d.frame(vec![]);
+    assert!(!d.app.editor.rack_rect.is_positive());
+    assert_eq!(d.app.editor.playlist_rect.left(), lower.left());
+    let mut restored = super::untitled::launch();
+    restored.app.restore_settings(settings);
+    restored.frame(vec![]);
+    assert!(!restored.app.editor.rack_rect.is_positive());
+    menu(&mut restored, "VIEW", "view-Instrument rack");
+    pages::pause(&mut restored);
+    assert_eq!(restored.app.editor.rack_rect.width(), rack.width() + 54.);
+    pages::show_rack(&mut d);
+    assert_eq!(at(&d, "rack-divider"), moved);
+    assert_eq!(d.app.editor.bottom_rect, lower);
+    menu(&mut d, "VIEW", "default-layout");
+    pages::show_rack(&mut d);
+    assert_eq!(d.app.editor.rack_rect.width(), rack.width());
+    assert_eq!(token(&d), original);
+}
+
+#[test]
+fn f7_edits_the_picked_clip_and_restores_a_minimized_editor() {
+    let mut d = pages::open();
+    let before = token(&d);
+    d.app.open_clip("keys.1");
+    d.frame(vec![]);
+    d.key(Key::F7, Modifiers::NONE);
+    let pattern = data(&d).playlist.placements["kick.1"].pattern.clone();
+    click(&mut d, &format!("picker-midi-{pattern}"));
+    d.key(Key::F7, Modifiers::NONE);
+    d.frame(vec![]);
+    assert_eq!(d.app.editor.clip.as_deref(), Some("kick.1"));
+    d.app.editor.windows.minimize(&Win::MidiClip);
+    d.frame(vec![]);
+    d.key(Key::F7, Modifiers::NONE);
+    d.frame(vec![]);
+    assert_eq!(d.app.editor.windows.focused(), Some(&Win::MidiClip));
+    let editor = d.app.editor.windows.rect(&Win::MidiClip).unwrap();
+    assert!(editor.contains(at(&d, "roll-body")));
+    d.click(editor.min + vec2(17., 13.));
+    d.frame(vec![]);
+    assert!(at(&d, "roll-menu-scale").y > editor.top());
+    assert_eq!(token(&d), before);
 }
 
 #[test]
 fn dock_headers_keep_each_panes_menu_and_only_plugins_offer_detach() {
     let mut d = pages::open();
     let upper = d.app.editor.playlist_rect.min + vec2(17., 13.);
-    let lower = at(&d, "tab-Piano roll") + vec2(59., 0.);
+    let lower = d.app.editor.bottom_rect.min + vec2(crate::windows::BAR + 17., 13.);
     for (pane, arrow, item) in [
         (Pane::Playlist, upper, "playlist-enable-groups"),
         (Pane::Mixer, lower, "mixer-menu-rename"),
-        (Pane::PianoRoll, lower, "roll-menu-scale"),
     ] {
-        if pane == Pane::PianoRoll {
-            click(&mut d, "tab-Piano roll");
-        }
         d.click(arrow);
         d.frame(vec![]);
         let shown = texts(&mut d);
@@ -367,7 +543,7 @@ fn opening_a_clip_allows_a_session_reply_on_the_next_frame() {
     assert_eq!(d.app.control.as_ref().unwrap().received, sent);
     assert!(d.app.playing());
     assert_eq!(d.app.editor.clip.as_deref(), Some("keys.1"));
-    assert_eq!(d.app.active_pane(), Some(Pane::PianoRoll));
+    assert_eq!(d.app.editor.windows.focused(), Some(&Win::MidiClip));
 
     let instrument = Win::Instrument("keys".into());
     let effect = Win::Effect("colour".into());
@@ -390,7 +566,7 @@ fn opening_a_clip_allows_a_session_reply_on_the_next_frame() {
 fn dock_clicks_route_rename_between_panes_and_a_floating_plugin() {
     use crate::editor::RenameTarget;
     let mut d = pages::open();
-    d.app.open_clip("keys.1");
+    d.app.select_track("keys");
     d.frame(vec![]);
     let plugin = Win::Instrument("keys".into());
     d.app.open_window(plugin.clone());
@@ -406,11 +582,6 @@ fn dock_clicks_route_rename_between_panes_and_a_floating_plugin() {
         (header, None, None),
         (
             d.app.editor.bottom_rect.right_top() + vec2(-28., 13.),
-            Some(Pane::PianoRoll),
-            Some(RenameTarget::Clip("keys.1".into())),
-        ),
-        (
-            at(&d, "tab-Mixer"),
             Some(Pane::Mixer),
             Some(RenameTarget::Track("keys".into())),
         ),
@@ -428,25 +599,37 @@ fn dock_clicks_route_rename_between_panes_and_a_floating_plugin() {
     d.key(Key::F12, Modifiers::NONE);
     assert!(!d.app.editor.windows.is_visible(&plugin));
     assert_eq!(d.app.active_pane(), Some(Pane::Mixer));
-    click(&mut d, "track-instrument-keys");
-    assert!(d.app.editor.windows.is_visible(&plugin));
-    click(&mut d, "track-instrument-keys");
-    assert!(!d.app.editor.windows.is_visible(&plugin));
+    for _ in 0..24 {
+        d.frame(vec![]);
+    }
+    pages::show_rack(&mut d);
+    pages::double_click(&mut d, "rack-name-keys");
+    assert_eq!(d.app.editor.windows.focused(), Some(&plugin));
+    d.app.editor.windows.minimize(&plugin);
+    pages::show_rack(&mut d);
+    assert_eq!(d.app.editor.windows.focused(), Some(&Win::MidiClip));
+    pages::double_click(&mut d, "rack-name-keys");
+    assert_eq!(d.app.editor.windows.focused(), Some(&plugin));
+    assert_eq!(
+        d.app.editor.windows.state(&plugin),
+        Some(crate::windows::State::Normal)
+    );
+    assert_eq!(d.app.editor.windows.instruments(), [plugin]);
 }
 
 #[test]
 fn dock_browser_button_alt_f8_and_view_share_the_same_rail() {
     let mut d = super::untitled::launch();
     let button = at(&d, "browser-toggle");
-    let beside = at(&d, "tab-Mixer");
+    let beside = at(&d, "mixer-toggle");
     assert!(texts(&mut d).iter().any(|t| t == "Audio effects"));
     click(&mut d, "browser-toggle");
     assert!(!texts(&mut d).iter().any(|t| t == "Audio effects"));
     assert_eq!(at(&d, "browser-toggle"), button);
-    assert!(at(&d, "tab-Mixer").x + 100. < beside.x);
+    assert!(at(&d, "mixer-toggle").x + 100. < beside.x);
     click(&mut d, "browser-toggle");
     assert!(texts(&mut d).iter().any(|t| t == "Audio effects"));
-    assert_eq!(at(&d, "tab-Mixer"), beside);
+    assert_eq!(at(&d, "mixer-toggle"), beside);
     d.key(Key::F8, Modifiers::ALT);
     assert!(!texts(&mut d).iter().any(|t| t == "Audio effects"));
     menu(&mut d, "VIEW", "view-Browser");
@@ -457,10 +640,12 @@ fn dock_browser_button_alt_f8_and_view_share_the_same_rail() {
 fn dock_drag_and_layout_survive_restart_and_old_windows_fall_back_once() {
     let home = tempfile::tempdir().unwrap();
     let settings = home.path().join("settings.json");
+    let song = home.path().join("test.phlp");
+    fixture::create(&song).unwrap();
     let start = || {
         let app = Studio::launch(
             &Context::default(),
-            None,
+            Some(song.as_os_str().to_owned()),
             Some(home.path().to_owned()),
             Output::Manual,
         )
@@ -483,26 +668,28 @@ fn dock_drag_and_layout_survive_restart_and_old_windows_fall_back_once() {
     d.button(after, false);
     d.frame(vec![]);
     assert_eq!(at(&d, "dock-divider"), after);
-    d.key(Key::F7, Modifiers::NONE);
-    d.key(Key::F7, Modifiers::NONE);
+    d.key(Key::F9, Modifiers::NONE);
     d.key(Key::F8, Modifiers::ALT);
-    d.app.open_instrument("sampler");
+    d.app.open_instrument("keys");
     d.frame(vec![]);
-    let plugin = Win::Instrument("sampler".into());
+    let plugin = Win::Instrument("keys".into());
     let rect = d.app.editor.windows.rect(&plugin);
     drop(d);
-    let saved: Value = serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
-    assert_eq!(saved["windows"]["bottom"]["tab"], "PianoRoll");
+    let mut saved: Value = serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
+    assert!(saved["windows"]["bottom"].get("tab").is_none());
+    saved["windows"]["bottom"]["tab"] = json!("PianoRoll");
+    std::fs::write(&settings, serde_json::to_vec(&saved).unwrap()).unwrap();
     let mut again = start();
     assert!(again.app.editor.windows.is_visible(&plugin));
     assert_eq!(again.app.editor.windows.rect(&plugin), rect);
-    assert!(at(&again, "tab-Piano roll").y > 930.);
+    assert!(at(&again, "mixer-toggle").y > 930.);
     assert!(!texts(&mut again).iter().any(|t| t == "Audio effects"));
     again.key(Key::F12, Modifiers::NONE);
-    click(&mut again, "tab-Piano roll");
+    click(&mut again, "mixer-toggle");
     again.frame(vec![]);
     assert_eq!(at(&again, "dock-divider").y, after.y);
-    assert!(at(&again, "roll-body").y > after.y);
+    assert!(at(&again, "mixer-body").y > after.y);
+    assert!(!again.app.pages.probes.contains_key("roll-body"));
     drop(again);
     let mut old = saved;
     old["windows"].as_object_mut().unwrap().remove("bottom");
@@ -679,7 +866,7 @@ fn play(ctx: &Context, os: &Rc<RefCell<Os>>) {
 
 #[test]
 fn detached_windows_take_keys_and_drops_as_the_main_window_does() {
-    let mut d = super::untitled::launch();
+    let mut d = super::untitled::with_sampler();
     let os = Rc::new(RefCell::new(Os::default()));
     play(&d.app.ctx, &os);
     d.app.open_instrument("sampler");
@@ -752,7 +939,7 @@ fn detached_windows_take_keys_and_drops_as_the_main_window_does() {
     assert_eq!(data(&d).view.audio[0].track, data(&d).view.tracks[1].id);
     send(&plugin, tap(Key::F7, Modifiers::NONE));
     d.frame(vec![]);
-    assert_eq!(d.app.active_pane(), Some(Pane::PianoRoll));
+    assert_eq!(d.app.editor.windows.focused(), Some(&Win::MidiClip));
     send(&plugin, tap(Key::F12, Modifiers::NONE));
     d.frame(vec![]);
     assert!(!d.app.editor.windows.is_visible(&plugin));
@@ -834,20 +1021,21 @@ fn stale_rename_and_type_value_popups_close_when_target_disappears() {
         .edit(json!({"op":"add_track","kind":"bus","id":"room","name":"Room"}));
     settle(&mut d, &t);
     let t = token(&d);
-    d.app.edit(json!({"op":"send","track":"keys","to":"room"}));
+    d.app
+        .edit(json!({"op":"connect","track":"keys","to":"room"}));
     settle(&mut d, &t);
     d.app.editor.type_value = Some(TypeValue::new(
-        Parameter::Send("keys".into(), "room".into()),
-        "Send",
+        Parameter::Connection("keys".into(), "room".into()),
+        "Output",
         1.,
     ));
     let t = token(&d);
     d.app
-        .edit(json!({"op":"send","track":"keys","to":"room","remove":true}));
+        .edit(json!({"op":"connect","track":"keys","to":"room","remove":true}));
     settle(&mut d, &t);
     assert!(
         d.app.editor.type_value.is_none(),
-        "Type in value popup must close when its send is removed"
+        "Type in value popup must close when its cable is removed"
     );
 
     d.app.editor.type_value = Some(TypeValue::new(

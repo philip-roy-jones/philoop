@@ -80,7 +80,7 @@ fn control(score: &Value, edit: &Value) -> Result<(Control, f64)> {
         ensure!(valid, "Invalid fader");
         return Ok((("tracks".into(), id.into(), field.into()), value));
     }
-    if p.len() == 4 && p[0] == "tracks" && p[2] == "sends" {
+    if p.len() == 4 && p[0] == "tracks" && (p[2] == "outputs" || p[2] == "sends") {
         let id = text(1)?;
         let dst = text(3)?;
         ensure!(
@@ -89,7 +89,7 @@ fn control(score: &Value, edit: &Value) -> Result<(Control, f64)> {
         );
         ensure!(
             (0.0..=f32::MAX as f64).contains(&value),
-            "Invalid send gain"
+            "Invalid connection gain"
         );
         return Ok((("sends".into(), id.into(), dst.into()), value));
     }
@@ -153,7 +153,7 @@ impl Session {
     /// persistence, cancel only the current drag, settle confirmed
     /// releases, or reject the whole local chain after a conflict. Faders
     /// take `["tracks", id, "gain" | "pan" | "stereo_sep"]`, send levels
-    /// `["tracks", id, "sends", bus]`, PACT controls
+    /// `["tracks", id, "outputs", bus]`, PACT controls
     /// `["instruments" | "effects", id, "params", key]`, patch controls
     /// `["instruments" | "effects", id, "graph", "nodes", key, "value"]`.
     /// Always serialize with poll.

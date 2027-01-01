@@ -56,12 +56,13 @@ fn every_declared_control_can_record_reopen_and_validate_its_own_lane() -> Resul
             }
         }
         assert_eq!(seen.contains("tempo"), track == "backing");
+        assert_eq!(seen.contains("output:backing"), track != "backing");
         assert_eq!(seen.contains("swing_mix"), track == "keys");
         for field in sampler::Field::ALL {
             assert_eq!(seen.contains(field.key()), track == "keys");
         }
         for key in [
-            "send:room",
+            "output:room",
             "slot/echo/mix",
             "slot/filter/bypass",
             "effect/filter/mode/a",
@@ -83,12 +84,12 @@ fn dynamic_bindings_keep_their_owner_manual_value_and_full_key() -> Result<()> {
     assert_eq!(free.spec.max, 15.);
     assert_eq!(get("effect/filter/mode/a").mode(), Mode::Step);
     assert_eq!(get("slot/echo/bypass").base, 1.);
-    assert!(get("send:room").compatible(&get("gain")));
+    assert!(get("output:room").compatible(&get("gain")));
     assert!(!get("pan").compatible(&get("stereo_sep")));
     assert_eq!(get("pan").spec.default, 0.);
     assert_eq!(get("pan").base, 0.35);
     for key in [
-        "send:room",
+        "output:room",
         "sampler/reverse",
         "effect/filter/mode/a",
         "slot/echo/mix",

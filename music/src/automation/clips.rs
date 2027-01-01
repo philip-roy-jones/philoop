@@ -18,6 +18,13 @@ pub struct AutomationClip {
     pub id: String,
     pub tick: u64,
     pub length: u64,
+    /// One-based Playlist row. When omitted, the clip follows its automation source.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::playlist::deserialize_some"
+    )]
+    pub row: Option<u16>,
     #[serde(default)]
     pub offset: u64,
     #[serde(default)]
@@ -41,6 +48,10 @@ pub enum ClipEdit {
     Move {
         id: String,
         tick: u64,
+    },
+    Row {
+        id: String,
+        row: Option<u16>,
     },
     Trim {
         id: String,
@@ -165,6 +176,7 @@ impl AutomationClip {
             id,
             tick,
             length,
+            row: None,
             offset: 0,
             mute: false,
             link: None,
@@ -358,6 +370,7 @@ impl Lane {
         let mut links = BTreeMap::new();
         let mut end = 0;
         for clip in &self.clips {
+            crate::playlist::validate_clip_row(clip.row)?;
             ensure!(
                 clip.id
                     .parse::<u64>()
@@ -368,7 +381,7 @@ impl Lane {
             ensure!(clip.length > 0, "Automation clip length must be positive");
             ensure!(
                 clip.tick >= end,
-                "Automation clips on one row cannot overlap"
+                "Clips for the same automation source cannot overlap"
             );
             end = clip
                 .tick
@@ -503,7 +516,7 @@ impl Lane {
         !self.bypass && !self.points.is_empty()
     }
 
-    fn commit_clips(&self, mut clips: Vec<AutomationClip>) -> Result<Self> {
+    pub(crate) fn commit_clips(&self, mut clips: Vec<AutomationClip>) -> Result<Self> {
         clips.sort_by_key(|c| c.tick);
         let mut links = BTreeMap::<String, usize>::new();
         for clip in &clips {
@@ -548,6 +561,10 @@ impl Lane {
             ClipEdit::Move { id, tick } => {
                 let i = index(&clips, &id)?;
                 clips[i].tick = tick;
+            }
+            ClipEdit::Row { id, row } => {
+                let i = index(&clips, &id)?;
+                clips[i].row = row;
             }
             ClipEdit::Trim { id, tick, length } => {
                 let i = index(&clips, &id)?;
@@ -832,6 +849,47 @@ mod tests {
         assert_eq!(moved.clips[0].visible_lane(Mode::Linear), moved.flatten());
         assert_eq!(moved.next_clip_id(), "2");
         round_trip(&moved);
+    }
+
+    #[test]
+    fn clip_rows_keep_automation_links_without_changing_playback() -> Result<()> {
+        let one = clip();
+        let place = |id: &str, row| ClipEdit::Row { id: id.into(), row };
+        for row in [0, 501] {
+            assert!(one.edit_clip(100, place("1", Some(row))).is_err());
+        }
+        let edit = serde_json::from_value(json!({"action":"row","id":"1","row":500}))?;
+        let placed = one.edit_clip(100, edit)?;
+        assert_eq!(placed.flatten(), one.flatten());
+        assert_eq!(placed.edit_clip(100, place("1", None))?, one);
+        let both = placed.edit_clip(
+            100,
+            ClipEdit::Duplicate {
+                id: "1".into(),
+                tick: 200,
+                new_id: "2".into(),
+                linked: true,
+            },
+        )?;
+        assert_eq!(both.clips[1].row, Some(500));
+        let moved = both.edit_clip(100, place("2", Some(1)))?;
+        assert_eq!(moved.clips[0].row, Some(500));
+        assert_eq!(moved.clips[1].row, Some(1));
+        assert!(moved.clips[0].link.is_some());
+        assert_eq!(moved.clips[1].link, moved.clips[0].link);
+        assert_eq!(moved.flatten(), both.flatten());
+        round_trip(&moved);
+        let split = moved.edit_clip(
+            100,
+            ClipEdit::Slice {
+                id: "2".into(),
+                at: 220,
+                new_id: "3".into(),
+            },
+        )?;
+        assert_eq!(split.clips[2].row, Some(1));
+        round_trip(&split);
+        Ok(())
     }
 
     #[test]

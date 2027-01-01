@@ -1,4 +1,4 @@
-//! One Playlist order for clips and automation, independent of Mixer routing.
+//! Channel rack order, independent of Playlist lanes and Mixer routing.
 use super::*;
 
 fn source_ids(tree: &[TreeRow]) -> Vec<String> {
@@ -126,7 +126,79 @@ impl Playlist {
         (saved != self.order).then(|| put(json!(["playlist", "order"]), saved.map(|v| json!(v))))
     }
 
-    /// Move one source or automation row without changing any Mixer routing.
+    /// Older placements without a lane use their channel's saved rack position.
+    pub fn default_clip_row(index: usize) -> u16 {
+        (index.min(TRACKS - 1) + 1) as u16
+    }
+
+    /// Pin only implicit placements whose surviving channel changes its default lane.
+    pub(super) fn pin_clip_rows<'a>(
+        &self,
+        score: &Value,
+        before: &[String],
+        after: impl IntoIterator<Item = &'a String>,
+    ) -> Result<Vec<Value>> {
+        let previous: BTreeMap<_, _> = before
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (id.as_str(), Self::default_clip_row(i)))
+            .collect();
+        let rows: BTreeMap<_, _> = after
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, id)| {
+                let row = *previous.get(id.as_str())?;
+                (row != Self::default_clip_row(i)).then_some((id.as_str(), row))
+            })
+            .collect();
+        if rows.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut edits = Vec::new();
+        for (id, clip) in &self.placements {
+            if let Some(row) = rows.get(clip.track.as_str()).filter(|_| clip.row.is_none()) {
+                edits.push(json!({"path":["playlist","placements",id,"row"],"value":row}));
+            }
+        }
+        for (id, clip) in score["clips"].as_object().into_iter().flatten() {
+            let Some(row) = clip["track"].as_str().and_then(|track| rows.get(track)) else {
+                continue;
+            };
+            if clip_row(clip)?.is_none() {
+                edits.push(json!({"path":["clips",id,"row"],"value":row}));
+            }
+        }
+        let bar = Meter::read(score)?.bar();
+        for (source, row) in rows {
+            let Some((owner, key)) = source.split_once('/') else {
+                continue;
+            };
+            let lane = if owner.is_empty() {
+                self.curves.get(key).map(|c| &c.lane)
+            } else {
+                self.automation.get(owner).and_then(|lanes| lanes.get(key))
+            }
+            .context("Unknown automation channel")?;
+            let clips = lane.clips(bar);
+            if clips.iter().all(|clip| clip.row.is_some()) {
+                continue;
+            }
+            let mut pinned = lane.flatten();
+            pinned.clips = clips.into_owned();
+            for clip in &mut pinned.clips {
+                clip.row.get_or_insert(row);
+            }
+            let path = if owner.is_empty() {
+                json!(["playlist", "curves", key, "lane"])
+            } else {
+                json!(["playlist", "automation", owner, key])
+            };
+            edits.push(json!({"path":path,"value":pinned}));
+        }
+        Ok(edits)
+    }
+
+    /// Move one channel without changing Playlist placement or Mixer routing.
     pub fn move_playlist_track_edits(
         &self,
         score: &Value,
@@ -134,7 +206,7 @@ impl Playlist {
         to: usize,
     ) -> Result<Vec<Value>> {
         let tree = track_tree(score)?;
-        let mut order = self.playlist_order(&tree);
+        let order = self.playlist_order(&tree);
         let from = order.iter().position(|row| row == id).with_context(|| {
             format!(
                 "Choose an instrument or audio track or an automation row in the Playlist ({id})"
@@ -144,10 +216,13 @@ impl Playlist {
         if from == to {
             return Ok(vec![]);
         }
-        let row = order.remove(from);
-        order.insert(to, row);
+        let mut next = order.clone();
+        let row = next.remove(from);
+        next.insert(to, row);
+        let mut edits = self.pin_clip_rows(score, &order, &next)?;
         let fallback = self.default_order(&tree);
-        Ok(self.order_edit(order, Some(fallback)).into_iter().collect())
+        edits.extend(self.order_edit(next, Some(fallback)));
+        Ok(edits)
     }
 
     /// Follow deleted tracks and changes to automation targets in a saved order.

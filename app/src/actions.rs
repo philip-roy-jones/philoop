@@ -381,8 +381,14 @@ impl Studio {
             }
         }
         let line_speed = ctx.options(|o| o.line_scroll_speed).max(1.);
-        let roll_rect = self.editor.bottom_rect;
-        let roll_focused = self.active_pane() == Some(editor::Pane::PianoRoll);
+        let over_roll = self.editor.windows.focused() == Some(&windows::Win::MidiClip)
+            && self.editor.clip.is_some()
+            && self
+                .editor
+                .windows
+                .rect(&windows::Win::MidiClip)
+                .zip(ptr)
+                .is_some_and(|(r, p)| r.contains(p));
         let raw_alt = input.modifiers.alt;
         self.editor.roll_alt_wheel = 0.;
         input.events.retain(|event| match *event {
@@ -400,8 +406,7 @@ impl Studio {
             } if (modifiers.alt || raw_alt)
                 && !modifiers.command
                 && !modifiers.ctrl
-                && roll_focused
-                && ptr.is_some_and(|p| roll_rect.contains(p)) =>
+                && over_roll =>
             {
                 let scale = match unit {
                     eframe::egui::MouseWheelUnit::Point => 1.0,

@@ -1037,7 +1037,7 @@ fn main() -> Result<()> {
     let done = d.request(&json!({"op":"inspect"}), false)?;
     assert_eq!(
         done["score"]["tracks"]["low"],
-        json!({"kind":"instrument","name":"Bass","position":1,"gain":0.3,"pan":0.25})
+        json!({"kind":"instrument","name":"Bass","position":0,"gain":0.3,"pan":0.25})
     );
     fs::remove_file(exe("agy"))?;
     fs::remove_file(exe("codex"))?;

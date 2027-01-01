@@ -29,14 +29,11 @@ fn item_if(
 }
 
 impl Studio {
-    pub(super) fn toolbar(&mut self, ui: &mut Ui, s: &Song, r: Rect) {
+    pub(super) fn toolbar(&mut self, ui: &mut Ui, s: &Song, r: Rect) -> Rect {
         let p = ui.painter().clone();
         p.block(r, 0, HEADER);
         p.rule(r.left_bottom(), r.right_bottom(), LINE);
-        let row =
-            |n: f32| Rect::from_min_size(pos2(r.left(), r.top() + 32. * n), vec2(r.width(), 32.));
-        let (one, two) = (row(0.), row(1.));
-        let menus = rect(6., one.top() + 3., 366., 26.);
+        let menus = rect(r.left() + 6., r.top() + 3., 366., 26.);
         p.block(menus, 4, rgb(0x2b2c31));
         MenuBar::new(&MENUS)
             .probe("menu")
@@ -44,7 +41,7 @@ impl Studio {
                 self.menu(title, ui, s)
             });
         let mut x = menus.right() + 10.;
-        let play = rect(x, one.top() + 3., 30., 26.);
+        let play = rect(x, r.top() + 3., 30., 26.);
         let response = target(ui, play, "play");
         self.pages.probe("play", play.center());
         self.play_rect = play;
@@ -75,7 +72,7 @@ impl Studio {
             self.play();
         }
         x += 32.;
-        let stop = rect(x, one.top() + 3., 30., 26.);
+        let stop = rect(x, r.top() + 3., 30., 26.);
         let response = target(ui, stop, "stop");
         self.pages.probe("stop", stop.center());
         p.block(
@@ -98,7 +95,7 @@ impl Studio {
         let repeat = Toggle::new(ph::REPEAT, self.repeat()).probe("repeat").show(
             ui,
             Id::new("repeat"),
-            rect(x, one.top() + 3., 28., 26.),
+            rect(x, r.top() + 3., 28., 26.),
         );
         if repeat.hovered() {
             self.hint("Repeat the song or the range");
@@ -107,9 +104,9 @@ impl Studio {
             self.set_repeat(!self.repeat());
         }
         x += 36.;
-        self.tempo_control(ui, s, rect(x, one.top() + 3., 78., 26.));
+        self.tempo_control(ui, s, rect(x, r.top() + 3., 78., 26.));
         x += 86.;
-        let face = rect(x, one.top() + 2., 124., 28.);
+        let face = rect(x, r.top() + 2., 124., 28.);
         let clock_resp = target(ui, face, "clock-toggle");
         if clock_resp.clicked() {
             self.editor.clock_bars = !self.editor.clock_bars;
@@ -143,25 +140,24 @@ impl Studio {
             QUIET,
         );
         self.pages.probe("clock", face.center());
-        let title = if self.dirty() {
-            format!("{}*", s.title)
-        } else {
-            s.title.clone()
-        };
-        p.with_clip_rect(rect(
-            face.right() + 16.,
-            one.top(),
-            r.right() - face.right() - 28.,
-            32.,
-        ))
-        .bold(
-            pos2(r.right() - 12., one.center().y),
-            Align2::RIGHT_CENTER,
-            &title,
-            14.,
-            QUIET,
-        );
-        let hints = rect(6., two.top() + 2., 366., 28.);
+        let mut right = r.right() - 6.;
+        if self.automation_armed() {
+            let label = if right - face.right() < 410. {
+                "REC"
+            } else {
+                "Automation recording armed"
+            };
+            let ink = p.text(
+                pos2(right - 4., face.center().y),
+                Align2::RIGHT_CENTER,
+                label,
+                FontId::proportional(12.),
+                controls::RED,
+            );
+            right = ink.left() - 10.;
+        }
+        let hints =
+            Rect::from_min_max(face.right_top() + vec2(10., 0.), pos2(right, face.bottom()));
         p.block(hints, 4, rgb(0x1a1b1e));
         p.outline(hints, 4, rgb(0x2e3035));
         self.pages.probe("hint-bar", hints.center());
@@ -172,64 +168,25 @@ impl Studio {
         {
             self.dialog = Dialog::Recovery;
         }
-        let x = hints.right();
-        let snap_rect = rect(x + 10., two.top() + 3., 92., 26.);
-        self.global_snap_selector(ui, snap_rect);
-        if self.automation_armed() {
-            p.label(
-                snap_rect.right_center() + vec2(12., 0.),
-                Align2::LEFT_CENTER,
-                "Automation recording armed",
-                12.,
-                controls::RED,
-            );
-        }
+        hints
     }
 
-    fn global_snap_selector(&mut self, ui: &mut Ui, r: Rect) {
+    fn global_snap_menu(&mut self, ui: &mut Ui) {
         const SNAPS: [&str; 7] = [
             "Line", "Cell", "(none)", "1/4 beat", "1/2 beat", "Beat", "Bar",
         ];
-        let resp = target(ui, r, "global-snap");
-        let p = ui.painter().clone();
-        p.block(r, 3, if resp.hovered() { LINE } else { rgb(0x2b2c31) });
-        p.outline(r, 3, rgb(0x3a3c43));
-        let label = SNAPS
-            .get(self.editor.global_snap)
-            .copied()
-            .unwrap_or("Line");
-        p.label(
-            pos2(r.left() + 12., r.center().y),
-            Align2::CENTER_CENTER,
-            ph::MAGNET,
-            13.,
-            rgb(0xc8d0d6),
-        );
-        p.text(
-            pos2(r.left() + 24., r.center().y),
-            Align2::LEFT_CENTER,
-            label,
-            FontId::proportional(11.5),
-            WHITE,
-        );
-        if resp.hovered() {
-            self.hint(format!("Global snap to grid: {label}"));
-        }
-        let popup = Id::new("global-snap-popup");
-        if resp.clicked() {
-            ui.memory_mut(|m| m.toggle_popup(popup));
-        }
-        popup_below_widget(ui, popup, &resp, PopupCloseBehavior::CloseOnClick, |ui| {
-            ui.set_min_width(110.);
+        let menu = ui.menu_button("Global snap", |ui| {
             for (i, name) in SNAPS.iter().enumerate() {
-                if ui
-                    .selectable_label(self.editor.global_snap == i, *name)
-                    .clicked()
-                {
-                    self.editor.global_snap = i;
+                let choice = ui.selectable_value(&mut self.editor.global_snap, i, *name);
+                self.pages
+                    .probe(&format!("global-snap-{i}"), choice.rect.center());
+                if choice.clicked() {
+                    ui.close_menu();
                 }
             }
         });
+        self.pages
+            .probe("item-global-snap", menu.response.rect.center());
     }
 
     fn add_marker(&mut self, d: &Pages) {
@@ -307,7 +264,10 @@ impl Studio {
             }
             "ADD" => {
                 let Some(d) = pages else { return };
-                let instruments = ui.menu_button("Instrument track", |ui| {
+                if item(ui, &mut self.pages, "midi-clip", "MIDI clip", "") {
+                    self.picker_new_midi(d, false);
+                }
+                let instruments = ui.menu_button("Instrument channel", |ui| {
                     if item(ui, &mut self.pages, "instrument-Sampler", "Sampler", "") {
                         self.edit(Edit::AddTrack(Kind::Instrument));
                     }
@@ -325,13 +285,13 @@ impl Studio {
                 });
                 self.pages
                     .probe("item-instrument-track", instruments.response.rect.center());
-                if item(ui, &mut self.pages, "audio-track", "Audio track", "") {
-                    self.edit(Edit::AddTrack(Kind::Audio));
+                if item(ui, &mut self.pages, "audio-track", "New audio clip", "") {
+                    self.picker_new_audio(d);
                 }
                 self.playlist_automation_menu(ui, d);
-                if item(ui, &mut self.pages, "bus", "Mixer bus", "") {
+                if item(ui, &mut self.pages, "bus", "Mixer insert", "") {
                     self.show_pane(Pane::Mixer);
-                    self.edit(Edit::AddTrack(Kind::Bus));
+                    self.add_insert(d);
                 }
                 if item(ui, &mut self.pages, "marker", "Marker", "") {
                     self.add_marker(d);
@@ -341,19 +301,39 @@ impl Studio {
                 if item(ui, &mut self.pages, "view-Browser", "Browser", BROWSER_KEY) {
                     self.toggle_browser();
                 }
-                for (pane, name, key) in [
-                    (Pane::Mixer, "Mixer", "F9"),
-                    (Pane::PianoRoll, "Piano roll", "F7"),
-                ] {
-                    if item(ui, &mut self.pages, &format!("view-{name}"), name, key) {
-                        self.toggle_pane(pane);
+                if pages.is_some()
+                    && item(
+                        ui,
+                        &mut self.pages,
+                        "view-Instrument rack",
+                        "Instrument rack",
+                        "F6",
+                    )
+                {
+                    self.show_instrument_rack();
+                }
+                if let Some(d) = pages {
+                    if item(
+                        ui,
+                        &mut self.pages,
+                        "view-midi-clip",
+                        "MIDI clip editor",
+                        "F7",
+                    ) {
+                        self.toggle_midi_editor(d);
                     }
+                }
+                if pages.is_some() && item(ui, &mut self.pages, "view-routing", "Routing", "F8") {
+                    self.toggle_window(Win::Routing);
+                }
+                if item(ui, &mut self.pages, "view-Mixer", "Mixer", "F9") {
+                    self.toggle_mixer();
                 }
                 if let Some(d) = pages {
                     let label = if self.automation_open() {
-                        "Hide automation tracks"
+                        "Hide automation clips"
                     } else {
-                        "Show automation tracks"
+                        "Show automation clips"
                     };
                     if item(ui, &mut self.pages, "view-automation", label, "A") {
                         self.toggle_automation(d);
@@ -378,6 +358,7 @@ impl Studio {
                 ) {
                     self.dialog = Dialog::Settings;
                 }
+                self.global_snap_menu(ui);
                 if let Some(d) = pages {
                     self.record_automation_option(ui, d);
                 }
@@ -402,19 +383,30 @@ impl Studio {
         }
     }
 
-    pub(super) fn hint_bar(&mut self, ui: &mut Ui) {
-        let r = rect(14., 34., 352., 28.);
+    pub(super) fn hint_bar(&self, ui: &Ui, song: &Song, bounds: Rect) {
+        let (name, hint) = bounds
+            .shrink2(vec2(8., 0.))
+            .split_top_bottom_at_fraction(0.5);
+        elide(
+            &ui.painter().with_clip_rect(name),
+            name.left_center(),
+            &self.project_label(song),
+            12.,
+            name.width(),
+            WHITE,
+        );
         let failed = !self.pages.failed.is_empty();
         let text = self
             .editor
             .hint
             .as_deref()
             .unwrap_or_else(|| self.display_status());
-        ui.painter().with_clip_rect(r).text(
-            pos2(r.left(), r.center().y),
-            Align2::LEFT_CENTER,
+        elide(
+            &ui.painter().with_clip_rect(hint),
+            hint.left_center(),
             text,
-            FontId::proportional(13.),
+            12.,
+            hint.width(),
             if failed && self.editor.hint.is_none() {
                 ACCENT
             } else {

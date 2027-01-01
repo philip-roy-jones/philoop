@@ -199,9 +199,9 @@ impl Session {
     }
     /// Hear one note on an instrument track in place of the route, as a
     /// Piano roll plays a key or note you click. Call `prepare_audition` or
-    /// `prepare` first. Only that instrument or sample loads. The faders of
-    /// the track, the buses its output passes and Master apply, but no
-    /// effects or sends. A Sampler plays its sample repitched from C5.
+    /// `prepare` first. Only that instrument or sample loads. The preview
+    /// follows all connections and faders to Master at the note's start
+    /// without loading effects. A Sampler plays its sample repitched from C5.
     /// `note.tick` places an instrument's note in the song, which sets its
     /// length in frames. False means an empty Sampler or an instrument that
     /// plays no notes, which are silent.

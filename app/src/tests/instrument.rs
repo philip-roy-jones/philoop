@@ -38,7 +38,7 @@ fn wav(path: &std::path::Path, frames: usize) {
 
 #[test]
 fn a_sampler_takes_a_dropped_sample_and_undo_restores_its_instrument() {
-    let mut d = super::untitled::launch();
+    let mut d = super::untitled::with_sampler();
     open_window(&mut d, "sampler");
     let shown = texts(&mut d);
     for expected in ["Sampler", "File", "(none)"] {
@@ -141,14 +141,14 @@ fn a_samplers_window_loads_a_sample_and_shows_its_length() {
 }
 
 #[test]
-fn sampler_knobs_and_switches_open_lanes_without_changing_the_sample() {
+fn sampler_knobs_and_switches_open_channels_without_changing_the_sample() {
     for field in philoop_music::parameter::sampler::Field::ALL {
         let mut d = pages::open();
         open_window(&mut d, "kick");
         let before = token(&d);
         super::mixer::right_click(&mut d, &format!("sampler-{}-kick", field.field()));
         click(&mut d, &format!("automate-kick-{}", field.key()));
-        super::mixer::only_envelope(&mut d, &format!("kick-{}", field.key()));
+        super::mixer::only_envelope(&mut d, &format!("kick/{}", field.key()));
         assert_eq!(token(&d), before);
     }
 }
@@ -280,8 +280,11 @@ fn sampler_waveform_dsp_toggles_trim_pitch_and_cut_itself() {
 fn film_the_instrument_windows() {
     let mut d = pages::open();
     for id in ["kick", "keys"] {
-        click(&mut d, &format!("track-instrument-{id}"));
-        d.frame(vec![]);
+        open_window(&mut d, id);
+        assert!(
+            d.app.editor.windows.is_visible(&Win::Instrument(id.into())),
+            "Missing {id} window"
+        );
     }
     let keys = Win::Instrument("keys".into());
     let r = d.app.editor.windows.rect(&keys).unwrap();
