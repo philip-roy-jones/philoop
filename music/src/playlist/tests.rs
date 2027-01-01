@@ -1,5 +1,8 @@
 use super::*;
 use crate::score::Score;
+mod parts;
+mod routing;
+mod sources;
 
 fn studio() -> Value {
     json!({
@@ -891,16 +894,18 @@ fn grouping_makes_a_bus_where_the_first_track_was() -> Result<()> {
     let list = Playlist::read(&score)?;
     let (bus, edits) =
         list.group_tracks_edits(&score, &["kick".into(), "sub".into()], None, None)?;
-    assert_eq!(bus, "bus-1");
+    assert_eq!(bus, "insert");
     let next = applied(&score, &edits)?;
     assert_eq!(
         order(&next),
-        ["keys", "bus-1", "sub", "kick", "drums", "loop"]
+        ["keys", "insert", "sub", "kick", "drums", "loop"]
     );
-    assert_eq!(next["tracks"]["bus-1"]["kind"], "bus");
-    assert!(next["tracks"]["bus-1"].get("output").is_none());
+    assert_eq!(next["tracks"][&bus]["kind"], "bus");
+    assert_eq!(next["tracks"][&bus]["name"], "Insert");
+    assert!(next["tracks"][&bus].get("output").is_none());
+    assert!(next["tracks"][&bus].get("insert").is_none());
     for t in ["sub", "kick"] {
-        assert_eq!(next["tracks"][t]["output"], "bus-1");
+        assert_eq!(next["tracks"][t]["output"], bus);
     }
     let (bus, edits) =
         list.group_tracks_edits(&score, &["kick".into()], Some("kit"), Some("Kit"))?;
@@ -924,48 +929,110 @@ fn grouping_makes_a_bus_where_the_first_track_was() -> Result<()> {
     Ok(())
 }
 
+fn disconnect(score: &Value, track: &str, to: &str) -> Result<Vec<Value>> {
+    Ok(connect_edits(
+        score,
+        track,
+        &ConnectionChange {
+            to: Some(to.into()),
+            remove: true,
+            ..Default::default()
+        },
+    )?
+    .1)
+}
+
 #[test]
-fn sends_are_added_changed_and_removed_and_refuse_loops() -> Result<()> {
+fn moving_a_legacy_connection_keeps_its_automation_row_and_its_level() -> Result<()> {
+    let mut song = nested();
+    song["tracks"]["keys"]["pre_sends"] = json!(["verb"]);
+    song["playlist"]["automation"]["keys"] = json!({
+        "send:verb":{"points":[[0,0.5],[960,0.8]]}, "pan":{"points":[[0,0.3]]}
+    });
+    let list = Playlist::read(&song)?;
+    assert_eq!(list.stored_parameter("keys", "output:verb"), "send:verb");
+    let original = clip_rows(&song)?;
+    let (_, edits) = connect_edits(
+        &song,
+        "keys",
+        &ConnectionChange {
+            from: Some("verb".into()),
+            to: Some("drums".into()),
+            ..Default::default()
+        },
+    )?;
+    let moved = applied(&song, &edits)?;
+    let row = &moved["tracks"]["keys"];
+    assert_eq!(row["outputs"], json!({"backing":1.,"drums":0.5}));
+    assert_eq!(row["pre_outputs"], json!(["drums"]));
+    assert!(row.get("sends").is_none());
+    assert_eq!(
+        moved["playlist"]["automation"]["keys"]["output:drums"],
+        song["playlist"]["automation"]["keys"]["send:verb"]
+    );
+    assert_eq!(
+        clip_rows(&moved)?,
+        original
+            .iter()
+            .map(|r| r.replace("send:verb", "output:drums"))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(applied(&moved, &crate::difference(&moved, &song))?, song);
+    let mut conflict = song;
+    conflict["playlist"]["automation"]["keys"]["output:verb"] = json!({"points":[[0,0.1]]});
+    assert!(load(&conflict).is_err());
+    Ok(())
+}
+
+#[test]
+fn connections_are_equal_adjustable_and_refuse_loops() -> Result<()> {
     let mut score = studio();
     score["tracks"]["verb"] = json!({"kind":"bus","name":"Verb","position":5});
-    let next = applied(
-        &score,
-        &send_edits(&score, "keys", "verb", None, None, false)?,
-    )?;
-    assert_eq!(next["tracks"]["keys"]["sends"], json!({"verb":1.0}));
-    let pre = applied(
-        &next,
-        &send_edits(&next, "keys", "verb", Some(0.5), Some(true), false)?,
-    )?;
-    assert_eq!(pre["tracks"]["keys"]["sends"], json!({"verb":0.5}));
-    assert_eq!(pre["tracks"]["keys"]["pre_sends"], json!(["verb"]));
-    let post = applied(
-        &pre,
-        &send_edits(&pre, "keys", "verb", None, Some(false), false)?,
-    )?;
-    assert!(post["tracks"]["keys"].get("pre_sends").is_none());
-    let gone = applied(&pre, &send_edits(&pre, "keys", "verb", None, None, true)?)?;
-    assert_eq!(gone, score);
-    assert!(send_edits(&score, "keys", "verb", None, None, true)?.is_empty());
+    let change = |score: &Value, track: &str, to: &str, gain: Option<f64>, pre: Option<bool>| {
+        let (_, edits) = connect_edits(
+            score,
+            track,
+            &ConnectionChange {
+                to: Some(to.into()),
+                gain,
+                pre,
+                ..Default::default()
+            },
+        )?;
+        applied(score, &edits)
+    };
+    let next = change(&score, "keys", "verb", None, None)?;
+    assert_eq!(
+        next["tracks"]["keys"]["outputs"],
+        json!({"backing":1.0,"verb":1.0})
+    );
+    let pre = change(&next, "keys", "verb", Some(0.5), Some(true))?;
+    assert_eq!(
+        pre["tracks"]["keys"]["outputs"],
+        json!({"backing":1.0,"verb":0.5})
+    );
+    assert_eq!(pre["tracks"]["keys"]["pre_outputs"], json!(["verb"]));
+    let post = change(&pre, "keys", "verb", None, Some(false))?;
+    assert!(post["tracks"]["keys"].get("pre_outputs").is_none());
+    let wet = applied(&pre, &disconnect(&pre, "keys", "master")?)?;
+    assert_eq!(wet["tracks"]["keys"]["outputs"], json!({"verb":0.5}));
+    let gone = applied(&wet, &disconnect(&wet, "keys", "verb")?)?;
+    assert_eq!(gone["tracks"]["keys"]["outputs"], json!({}));
+    assert!(disconnect(&score, "keys", "verb")?.is_empty());
     let mut fed = score.clone();
     fed["tracks"]["verb"]["output"] = json!("drums");
     for (track, to, reason) in [
         ("keys", "sub", "isn't a bus"),
-        ("keys", "master", "Sends go to buses"),
-        ("master", "verb", "Master has no sends"),
-        ("verb", "verb", "can't send to itself"),
-        (
-            "drums",
-            "verb",
-            "Sending Drums to Verb would make a feedback loop",
-        ),
+        ("master", "verb", "Master has no outgoing"),
+        ("verb", "verb", "can't connect to itself"),
+        ("drums", "verb", "feedback loop"),
     ] {
-        let error = send_edits(&fed, track, to, None, None, false)
+        let err = change(&fed, track, to, Some(0.), None)
             .unwrap_err()
             .to_string();
-        assert!(error.contains(reason), "{track} {to}: {error}");
+        assert!(err.contains(reason), "{err}");
     }
-    assert!(send_edits(&score, "keys", "verb", Some(2.0), None, false).is_err());
+    assert!(change(&score, "keys", "verb", Some(2.), None).is_err());
     Ok(())
 }
 
@@ -1120,7 +1187,7 @@ fn clips_are_added_duplicated_linked_and_unlinked() -> Result<()> {
 }
 
 #[test]
-fn clips_move_slice_merge_and_delete_with_their_notes() -> Result<()> {
+fn clips_move_slice_merge_and_leave_their_patterns_in_the_picker() -> Result<()> {
     let score = studio();
     let list = Playlist::read(&score)?;
     assert_eq!(
@@ -1137,7 +1204,9 @@ fn clips_move_slice_merge_and_delete_with_their_notes() -> Result<()> {
     let next = applied(&score, &list.delete_clip_edits("two")?)?;
     assert!(Playlist::read(&next)?.patterns.contains_key("one"));
     let next = applied(&next, &Playlist::read(&next)?.delete_clip_edits("one")?)?;
-    assert!(!Playlist::read(&next)?.patterns.contains_key("one"));
+    let saved = Playlist::read(&next)?;
+    assert_eq!(saved.patterns["one"].track, "keys");
+    assert_eq!(saved.patterns["one"].events, list.patterns["one"].events);
     let (right, edits) = list.slice_clip_edits("low", BAR, 960, None)?;
     let sliced = applied(&score, &edits)?;
     let after = Playlist::read(&sliced)?;
@@ -1156,12 +1225,24 @@ fn clips_move_slice_merge_and_delete_with_their_notes() -> Result<()> {
     let after = Playlist::read(&joined)?;
     assert_eq!(after.placements.len(), 4);
     assert_eq!(after.placements[&merged].track, "sub");
-    assert!(!after.patterns.contains_key("low") && !after.patterns.contains_key(&right));
+    for id in ["low", right.as_str()] {
+        assert_eq!(after.patterns[id].track, "sub");
+        assert_eq!(after.patterns[id].events, list.patterns["low"].events);
+    }
     assert_eq!(after.patterns[&merged].events.len(), 1);
     assert_eq!(after.patterns[&merged].name, "Low");
-    assert!(list
-        .merge_clips_edits(&["low".into(), "hit".into()], BAR, None)
-        .is_err());
+    let (both, edits) = list.merge_clips_edits(&["low".into(), "hit".into()], BAR, None)?;
+    let combined = applied(&score, &edits)?;
+    let mixed = Playlist::read(&combined)?;
+    assert_eq!(mixed.placements[&both].track, "kick");
+    assert_eq!(
+        mixed.patterns[&both].events["n0"],
+        list.patterns["hit"].events["k"]
+    );
+    assert_eq!(
+        mixed.patterns[&both].parts["sub"]["n0"],
+        list.patterns["low"].events["b"]
+    );
     let muted = applied(&score, &list.mute_clip_edits("low", true)?)?;
     assert!(Playlist::read(&muted)?.placements["low"].mute);
     let slipped = applied(&score, &list.slip_clip_edits("low", BAR, 240)?)?;
@@ -1496,6 +1577,122 @@ fn clip_rows(score: &Value) -> Result<Vec<String>> {
 }
 
 #[test]
+fn clip_rows_are_reversible_and_independent_of_sources() -> Result<()> {
+    let mut song = studio();
+    song["clips"]["bed"] = json!({"take":"Kick","span":[0,12000],"track":"loop"});
+    let mut live = load(&song)?;
+    let edits = [
+        json!({"path":["playlist","placements","one","row"],"value":500}),
+        json!({"path":["clips","bed","row"],"value":500}),
+    ];
+    let mut keys = Default::default();
+    let inverse = live.replay(&edits, &mut keys)?;
+    assert!(keys.is_empty());
+    let moved = live.authored();
+    assert_eq!(moved, apply(&song, &edits)?);
+    assert_eq!(load(&moved)?.authored(), moved);
+    live.validate("clips", "bed")?;
+    assert_eq!(clip_rows(&moved)?, clip_rows(&song)?);
+    let list = Playlist::read(&moved)?;
+    assert_eq!(list.placements["one"].row, Some(500));
+    assert_eq!(list.placements["two"].row, None);
+    for path in edits.map(|e| e["path"].clone()) {
+        for value in [json!(0), json!(501), json!(1.1), json!(null)] {
+            let bad = [json!({"path":path,"value":value})];
+            assert!(live.replay(&bad, &mut keys).is_err());
+            assert_eq!(live.authored(), moved);
+            assert!(load(&apply(&song, &bad)?).is_err());
+        }
+    }
+    live.replay(&inverse, &mut keys)?;
+    assert_eq!(live.authored(), song);
+    Ok(())
+}
+
+#[test]
+fn explicit_clip_rows_follow_copies_slices_and_the_first_merged_clip() -> Result<()> {
+    let mut song = studio();
+    song["playlist"]["placements"]["low"]["row"] = json!(5);
+    let list = Playlist::read(&song)?;
+    for linked in [true, false] {
+        let (id, duplicate) =
+            list.duplicate_clip_edits(&song, "low", None, None, None, linked, BAR)?;
+        let copy = Playlist::read(&applied(&song, &duplicate)?)?;
+        assert_eq!(copy.placements[&id].row, Some(5));
+        assert_eq!(copy.linked(&id), linked);
+    }
+    let (right, edits) = list.slice_clip_edits("low", BAR, 960, None)?;
+    let mut sliced = applied(&song, &edits)?;
+    assert_eq!(Playlist::read(&sliced)?.placements[&right].row, Some(5));
+    sliced["playlist"]["placements"][&right]["row"] = json!(9);
+    let (id, merged) =
+        Playlist::read(&sliced)?.merge_clips_edits(&[right, "low".into()], BAR, None)?;
+    assert_eq!(
+        Playlist::read(&applied(&sliced, &merged)?)?.placements[&id].row,
+        Some(5)
+    );
+    Ok(())
+}
+
+#[test]
+fn rack_moves_pin_only_affected_implicit_clip_rows_and_undo_together() -> Result<()> {
+    let mut song = studio();
+    song["playlist"]["placements"]["hit"]["row"] = json!(415);
+    song["clips"]["bed"] = json!({"take":"Kick","span":[0,12000],"track":"loop"});
+    song["clips"]["echo"] = json!({"take":"Kick","span":[0,12000],"track":"loop","row":89});
+    let mut live = load(&song)?;
+    let edits = Playlist::read(&song)?.move_playlist_track_edits(&song, "loop", 1)?;
+    assert_eq!(edits.len(), 3);
+    assert!(edits.iter().all(crate::score::visual));
+    let mut keys = Default::default();
+    let inverse = live.replay(&edits, &mut keys)?;
+    assert!(keys.is_empty());
+    let moved = live.authored();
+    assert_eq!(clip_rows(&moved)?, ["keys", "loop", "sub", "kick"]);
+    let list = Playlist::read(&moved)?;
+    assert_eq!(list.placements["one"].row, None);
+    assert_eq!(list.placements["two"].row, None);
+    assert_eq!(list.placements["low"].row, Some(2));
+    assert_eq!(list.placements["hit"].row, Some(415));
+    assert_eq!(moved["clips"]["bed"]["row"], 4);
+    assert_eq!(moved["clips"]["echo"]["row"], 89);
+    assert_eq!(list.move_playlist_track_edits(&moved, "loop", 3)?.len(), 1);
+    live.replay(&inverse, &mut keys)?;
+    assert_eq!(live.authored(), song);
+    Ok(())
+}
+
+#[test]
+fn inserting_or_removing_a_channel_keeps_surviving_clips_in_place() -> Result<()> {
+    let song = studio();
+    let list = Playlist::read(&song)?;
+    let lane: Lane = serde_json::from_value(json!({"points":[[0,0.5]]}))?;
+    let insert = list.automation_edits(&song, "keys", "gain", Some(&lane))?;
+    let added = applied(&song, &insert)?;
+    let next = Playlist::read(&added)?;
+    assert_eq!(next.placements["low"].row, Some(2));
+    assert_eq!(next.placements["hit"].row, Some(3));
+    assert_eq!(next.placements["one"].row, None);
+    assert_eq!(next.automation["keys"]["gain"], lane);
+    assert_eq!(applied(&added, &crate::difference(&added, &song))?, song);
+
+    let mut legacy = song.clone();
+    legacy["playlist"]["automation"]["keys"]["gain"] = json!(lane);
+    let remove = Playlist::read(&legacy)?.automation_edits(&legacy, "keys", "gain", None)?;
+    let next = Playlist::read(&applied(&legacy, &remove)?)?;
+    assert_eq!(next.placements["low"].row, Some(3));
+    assert_eq!(next.placements["hit"].row, Some(4));
+
+    let (_, clone) = list.clone_track_edits(&song, "keys", None, None)?;
+    let copy = Playlist::read(&applied(&song, &clone)?)?;
+    assert_eq!(copy.placements["low"].row, Some(2));
+    let deleted = Playlist::read(&applied(&song, &list.delete_track_edits(&song, "keys")?)?)?;
+    assert_eq!(deleted.placements["low"].row, Some(2));
+    assert_eq!(deleted.placements["hit"].row, Some(3));
+    Ok(())
+}
+
+#[test]
 fn playlist_moves_include_automation_and_ignore_mixer_folds() -> Result<()> {
     let mut score = nested();
     score["tracks"]["drums"]["folded"] = json!(true);
@@ -1537,7 +1734,10 @@ fn legacy_source_order_and_draft_curves_resolve_to_one_row_each() -> Result<()> 
     score["playlist"]["order"] = json!(["loop", "keys", "kick", "sub"]);
     score["playlist"]["automation"] = json!({
         "drums":{"pan":{"points":[[0,0.1]]}},
-        "keys":{"pan":{"points":[[0,0.0]]}},
+        "keys":{"pan":{"clips":[
+            {"id":"1","tick":0,"length":960,"source":{"points":[[0,0.0]]}},
+            {"id":"2","tick":1920,"length":960,"row":180,"source":{"points":[[0,0.5]]}}
+        ]}},
         "backing":{"gain":{"points":[[0,1.0]]}}
     });
     load(&score)?;
@@ -1576,10 +1776,19 @@ fn legacy_source_order_and_draft_curves_resolve_to_one_row_each() -> Result<()> 
         ]
     );
     assert_eq!(moved["tracks"], score["tracks"]);
-    assert_eq!(
-        moved["playlist"]["automation"],
-        score["playlist"]["automation"]
-    );
+    let next = Playlist::read(&moved)?;
+    for (owner, key, row) in [
+        ("keys", "gain", 3),
+        ("keys", "pan", 4),
+        ("drums", "pan", 7),
+        ("backing", "gain", 8),
+    ] {
+        let lane = &next.automation[owner][key];
+        assert_eq!(lane.flatten(), list.automation[owner][key].flatten());
+        assert_eq!(lane.clips[0].row, Some(row));
+    }
+    assert_eq!(next.automation["keys"]["pan"].clips[1].row, Some(180));
+    assert_eq!(applied(&moved, &crate::difference(&moved, &score))?, score);
     Ok(())
 }
 
@@ -1616,9 +1825,12 @@ fn legacy_group_metadata_keeps_all_rows_visible_and_independently_movable() -> R
         ["loop", "drums/gain", "keys", "kick", "sub"]
     );
     assert_eq!(moved["tracks"], score["tracks"]);
+    let pinned = Playlist::read(&moved)?;
+    let lane = &pinned.automation["drums"]["gain"];
+    assert_eq!(lane.clips[0].row, Some(2));
     assert_eq!(
-        moved["playlist"]["automation"],
-        score["playlist"]["automation"]
+        lane.flatten(),
+        Playlist::read(&score)?.automation["drums"]["gain"]
     );
     assert_eq!(applied(&moved, &crate::difference(&moved, &score))?, score);
     let list = Playlist::read(&moved)?;
@@ -1672,7 +1884,12 @@ fn linked_automation_clips_map_once_and_keep_editable_sources_when_cloned() -> R
     assert_eq!(mapped.clips.len(), 2);
     assert_eq!(mapped.clips[0].source.points[1], (480, MAX_VOLUME));
     assert_eq!(mapped.value(1440), Some(MAX_VOLUME));
-    assert_eq!(cloned["playlist"]["curves"], song["playlist"]["curves"]);
+    let pinned = Playlist::read(&cloned)?;
+    let mut expected = list.curves["1"].clone();
+    for clip in &mut expected.lane.clips {
+        clip.row = Some(5);
+    }
+    assert_eq!(pinned.curves["1"], expected);
     Ok(())
 }
 
@@ -1751,6 +1968,110 @@ fn tempo_automation_clips_hold_in_gaps_and_fall_back_to_the_authored_map_when_mu
 }
 
 #[test]
+fn removing_the_only_placement_of_a_continuous_curve_keeps_local_points_and_bends() -> Result<()> {
+    use crate::automation::ClipEdit;
+
+    let mut song = studio();
+    song["meter"] = json!([3, 4]);
+    song["playlist"]["curves"]["1"]["lane"] = json!({
+        "points":[[3120,0.1],[5760,0.9]],"bends":{"3120":0.35}
+    });
+    let song = link(&song, "master", "pan")?;
+    let bar = Meter::read(&song)?.bar();
+    let list = Playlist::read(&song)?;
+    let lane = &list.curves["1"].lane;
+    assert!(lane.clips.is_empty());
+    let next = lane.edit_clip(bar, ClipEdit::Delete { id: "1".into() })?;
+    let empty = applied(&song, &list.curve_edits(&song, "1", Some(&next))?)?;
+    assert!(load(&empty)?.automation.is_empty());
+    let list = Playlist::read(&empty)?;
+    assert_eq!(list.linked_curve("master", "pan"), Some("1"));
+    let saved = list.curves["1"].source_lane(bar);
+    assert_eq!(saved.points, [(240, 0.1), (2880, 0.9)]);
+    assert_eq!(saved.bends[&240], 0.35);
+    let place = ClipEdit::Add {
+        id: "1".into(),
+        tick: bar,
+        length: bar,
+        source: Lane::default(),
+    };
+    let restored = applied(&empty, &list.place_curve_edits("1", bar, place)?)?;
+    assert_eq!(Playlist::read(&restored)?.curves["1"].lane.flatten(), *lane);
+    Ok(())
+}
+
+#[test]
+fn automation_source_survives_placing_trimming_and_deleting_every_instance() -> Result<()> {
+    use crate::automation::ClipEdit;
+
+    let original = studio();
+    let empty = applied(
+        &original,
+        &Playlist::read(&original)?.add_curve_edits(&original, "1")?,
+    )?;
+    let mut song = link(&empty, "master", "pan")?;
+    let source: Lane =
+        serde_json::from_value(json!({"points":[[0,0.1],[7680,0.9]],"bends":{"0":0.35}}))?;
+    let edits = Playlist::read(&song)?.curve_source_edits("1", 3840, source.clone())?;
+    song = applied(&song, &edits)?;
+    let unplaced = load(&song)?;
+    assert_eq!(unplaced.authored(), song);
+    assert!(unplaced.automation.is_empty());
+    assert_eq!(unplaced.frames, load(&original)?.frames);
+
+    let mut invalid = song.clone();
+    invalid["playlist"]["curves"]["1"]["unplaced"]["points"][0][1] = json!(-0.1);
+    assert!(load(&invalid).is_err());
+    for (id, tick) in [("1", 0), ("2", 7680)] {
+        let list = Playlist::read(&song)?;
+        assert_eq!(list.curves["1"].source_lane(3840), source);
+        let length = list.curves["1"].source_length(3840);
+        assert_eq!(length, 7680);
+        let edit = ClipEdit::Add {
+            id: id.to_owned(),
+            tick,
+            length,
+            source: Lane::default(),
+        };
+        song = applied(&song, &list.place_curve_edits("1", 3840, edit)?)?;
+    }
+    let list = Playlist::read(&song)?;
+    assert!(list.curves["1"].unplaced.is_none());
+    let trimmed = list.curves["1"].lane.edit_clip(
+        3840,
+        ClipEdit::Trim {
+            id: "2".into(),
+            tick: 8640,
+            length: 1920,
+        },
+    )?;
+    song = applied(&song, &list.curve_edits(&song, "1", Some(&trimmed))?)?;
+    let mut edit = source;
+    edit.points[1].1 = 0.2;
+    song = applied(
+        &song,
+        &Playlist::read(&song)?.curve_source_edits("1", 3840, edit.clone())?,
+    )?;
+    let list = Playlist::read(&song)?;
+    let clips = &list.curves["1"].lane.clips;
+    assert_eq!(clips[0].source, clips[1].source);
+    assert_eq!(clips[1].source.points, edit.points);
+    assert_eq!(
+        (clips[1].tick, clips[1].offset, clips[1].length),
+        (8640, 960, 1920)
+    );
+    assert!(load(&song)?.automation["backing"].contains_key("pan"));
+
+    let erased = applied(&song, &list.automation_time_edits(0, 15360, false)?)?;
+    let list = Playlist::read(&erased)?;
+    assert_eq!(list.linked_curve("master", "pan"), Some("1"));
+    assert_eq!(list.curves["1"].source_lane(3840), edit);
+    assert!(list.curves["1"].lane.clips.is_empty());
+    assert!(load(&erased)?.automation.is_empty());
+    Ok(())
+}
+
+#[test]
 fn free_curve_can_be_drawn_before_linking_and_controls_multiple_ranges() -> Result<()> {
     let original = studio();
     let list = Playlist::read(&original)?;
@@ -1796,11 +2117,16 @@ fn free_curve_can_be_drawn_before_linking_and_controls_multiple_ranges() -> Resu
     assert!(!load(&unlinked)?.automation.contains_key("backing"));
     let moved = applied(&linked, &list.move_playlist_track_edits(&linked, "/1", 0)?)?;
     assert_eq!(clip_rows(&moved)?[0], "/1");
-    let removed = applied(
-        &moved,
-        &Playlist::read(&moved)?.curve_edits(&moved, "1", None)?,
-    )?;
-    assert_eq!(removed, original);
+    let after = Playlist::read(&moved)?;
+    assert_eq!(after.curves["1"].lane.flatten(), lane);
+    assert_eq!(after.curves["1"].lane.clips[0].row, Some(5));
+    assert_eq!(after.curves["1"].targets, list.curves["1"].targets);
+    let removed = applied(&moved, &after.curve_edits(&moved, "1", None)?)?;
+    let mut pinned = original;
+    for (id, row) in [("one", 1), ("two", 1), ("low", 2), ("hit", 3)] {
+        pinned["playlist"]["placements"][id]["row"] = json!(row);
+    }
+    assert_eq!(removed, pinned);
     assert_eq!(
         applied(&removed, &crate::difference(&removed, &moved))?,
         moved
@@ -1835,10 +2161,7 @@ fn free_curve_links_do_not_steal_existing_automation_and_follow_targets() -> Res
             .0,
         1440
     );
-    let no_send = applied(
-        &song,
-        &send_edits(&song, "keys", "drums", None, None, true)?,
-    )?;
+    let no_send = applied(&song, &disconnect(&song, "keys", "drums")?)?;
     assert_eq!(Playlist::read(&no_send)?.curves["1"].targets.len(), 1);
     let no_bus = applied(&song, &list.delete_track_edits(&song, "drums")?)?;
     assert!(Playlist::read(&no_bus)?.curves["1"].targets.is_empty());
@@ -1917,7 +2240,7 @@ fn deleting_a_bus_cleans_up_its_automation_and_dependent_send_rows() -> Result<(
     let gone = applied(&song, &list.delete_track_edits(&song, "drums")?)?;
     assert_eq!(clip_rows(&gone)?, ["keys", "kick", "sub", "loop"]);
     for edit in [
-        send_edits(&song, "keys", "drums", None, None, true)?,
+        disconnect(&song, "keys", "drums")?,
         list.track_reset_edits(&song, "keys")?,
     ] {
         let next = applied(&song, &edit)?;
@@ -1956,7 +2279,16 @@ fn playlist_order_survives_mixer_edits_with_and_without_a_saved_order() -> Resul
         let list = Playlist::read(&score)?;
         let before = clip_rows(&score)?;
         for edits in [
-            list.track_edits(&score, "keys", &to("drums"))?,
+            connect_edits(
+                &score,
+                "keys",
+                &ConnectionChange {
+                    from: Some("master".into()),
+                    to: Some("drums".into()),
+                    ..Default::default()
+                },
+            )?
+            .1,
             list.track_reset_edits(&score, "kick")?,
             list.group_tracks_edits(&score, &["keys".into(), "pad".into()], None, None)?
                 .1,
@@ -2098,7 +2430,13 @@ fn choosing_an_output_joins_a_bus_last_or_leaves_it_after_its_group() -> Result<
             "verb:4"
         ]
     );
-    let next = applied(&score, &list.track_edits(&score, "keys", &to("drums"))?)?;
+    assert!(list.track_edits(&score, "keys", &to("drums")).is_err());
+    let mut single = score.clone();
+    single["tracks"]["keys"]
+        .as_object_mut()
+        .unwrap()
+        .remove("sends");
+    let next = applied(&single, &list.track_edits(&single, "keys", &to("drums"))?)?;
     assert_eq!(
         places(&next),
         [
@@ -2436,7 +2774,16 @@ fn undo_puts_a_track_back_in_its_place_and_bus_together() -> Result<()> {
         move_track_edits(&v["score"], "kick", 99)?,
         move_track_edits(&v["score"], "pad", 2)?,
         list.track_edits(&v["score"], "snare", &to("master"))?,
-        list.track_edits(&v["score"], "keys", &to("drums"))?,
+        connect_edits(
+            &v["score"],
+            "keys",
+            &ConnectionChange {
+                from: Some("backing".into()),
+                to: Some("drums".into()),
+                ..Default::default()
+            },
+        )?
+        .1,
         list.group_tracks_edits(&v["score"], &["pad".into(), "kick".into()], None, None)?
             .1,
         list.delete_track_edits(&v["score"], "drums")?,
@@ -2444,7 +2791,15 @@ fn undo_puts_a_track_back_in_its_place_and_bus_together() -> Result<()> {
     let mut head = v.clone();
     for edits in changes {
         let changed = edit(&head, edits)?;
-        assert_ne!(places(&changed["score"]), places(&v["score"]));
+        if changed["score"]["tracks"]["keys"]["outputs"].is_object() {
+            assert_eq!(places(&changed["score"]), places(&v["score"]));
+            assert_eq!(
+                changed["score"]["tracks"]["keys"]["outputs"],
+                json!({"drums":1., "verb":0.5})
+            );
+        } else {
+            assert_ne!(places(&changed["score"]), places(&v["score"]));
+        }
         head = undo(&changed, &head)?;
         assert_eq!(head["score"], v["score"]);
     }

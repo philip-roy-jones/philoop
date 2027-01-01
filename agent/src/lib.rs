@@ -5,7 +5,7 @@ pub use arrangement::{ArrangementEdit, FILED, PLANNED};
 mod display;
 mod monitor;
 pub use display::{
-    AudioClip, FxSlotView, InstrumentView, Marker, MidiClip, PlaylistView, SendView, Strip,
+    AudioClip, ConnectionView, FxSlotView, InstrumentView, Marker, MidiClip, PlaylistView, Strip,
     TrackView,
 };
 pub mod harness;
@@ -883,11 +883,23 @@ impl Desk {
                     ensure!(
                         matches!(
                             k.as_str(),
-                            "op" | "token" | "direct" | "path" | "start" | "track"
+                            "op" | "token" | "direct" | "path" | "start" | "track" | "row" | "source"
                         ),
-                        "Unexpected field {k} for import. It takes path, start and track."
+                        "Unexpected field {k} for import. Use path, optional track and either source:true or start and an optional Playlist row."
                     );
                 }
+                let row = music::playlist::clip_row(cmd)?;
+                ensure!(playlist || row.is_none(), "Only a Playlist has rows");
+                let source = cmd
+                    .get("source")
+                    .map(|v| v.as_bool().context("source must be a boolean"))
+                    .transpose()?
+                    .unwrap_or(false);
+                ensure!(!source || playlist, "Only a Playlist has audio sources");
+                ensure!(
+                    !source || (row.is_none() && cmd.get("start").is_none()),
+                    "Omit start and row to load a source without placing it"
+                );
                 let track = cmd
                     .get("track")
                     .map(|v| v.as_str().context("Name the track by its ID"))
@@ -914,8 +926,8 @@ impl Desk {
                     &title,
                 );
                 let key = Uuid::new_v4().simple().to_string();
-                let name = import.name;
-                let before = import.pin;
+                let name = &import.name;
+                let before = &import.pin;
                 let song_frames = if import.rate as u64 == rate {
                     import.frames
                 } else {
@@ -932,12 +944,16 @@ impl Desk {
                         &view["score"],
                         track,
                         &title,
-                        &name,
-                        [start, end],
+                        &import,
+                        rate.try_into()?,
+                        (!source).then_some([start, end]),
                     )?;
                     clip = id;
                     on = lane;
                     edits = rows;
+                    if let Some(n) = row {
+                        edits.push(json!({"path":["clips",clip,"row"],"value":n}));
+                    }
                 } else {
                     if track.is_none() {
                         edits.push(json!({"path":["tracks",key],"value":{"name":title}}));
@@ -947,7 +963,7 @@ impl Desk {
                         json!({"path":["clips",key],"value":{"take":key,"track":on,"span":[start,end]}}),
                     ]);
                 }
-                let mut result = finish_import(&path, &name, &before, import.file, || {
+                let mut result = finish_import(&path, name, before, import.file, || {
                     run(
                         json!({"op":"edit","actor":actor,"expected":token,"files":{name.clone():before},"edits":edits,
                         "prepare":playlist}),
@@ -1001,6 +1017,40 @@ fn finish_import(
         }
     }
     result
+}
+
+#[test]
+fn imported_audio_can_share_a_playlist_row_without_changing_its_track() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("Hit.wav");
+    fs::write(&file, listen::wav(48000, &[[0.5; 2]; 64], false)?)?;
+    for playlist in [false, true] {
+        let path = dir.path().join(format!("song-{playlist}.phlp"));
+        let mut desk = Desk::default();
+        let empty = desk.request(&json!({"op":"new","playlist":playlist,"path":path}), false)?;
+        let mut cmd = json!({"op":"import","token":empty["token"],"path":file,"row":1});
+        if !playlist {
+            assert!(desk.request(&cmd, false).is_err());
+            continue;
+        }
+        for invalid in [json!(0), json!(501), json!("2"), json!(null)] {
+            cmd["row"] = invalid;
+            assert!(desk.request(&cmd, false).is_err());
+        }
+        cmd["row"] = json!(1);
+        let first = desk.request(&cmd, false)?;
+        let id = field(&first, "id")?;
+        assert_eq!(first["score"]["clips"][id]["row"], 1);
+        cmd["token"] = first["token"].clone();
+        cmd["track"] = first["track"].clone();
+        cmd["row"] = json!(500);
+        let next = desk.request(&cmd, false)?;
+        let copy = &next["score"]["clips"][field(&next, "id")?];
+        assert_eq!(copy["row"], 500);
+        assert_eq!(copy["track"], first["track"]);
+        assert_eq!(next["score"]["clips"][id]["row"], 1);
+    }
+    Ok(())
 }
 
 #[test]

@@ -534,7 +534,7 @@ fn instruments_and_effects_load_by_double_click_or_a_drag_onto_a_window() {
     assert!(lists(&mut d, "Sampler"));
     double_click(&mut d, "browser-item-Sampler");
     saved(&mut d);
-    assert_eq!(data(&d).view.tracks[1].id, "sampler-2");
+    assert_eq!(data(&d).view.tracks[0].id, "sampler");
     undo(&mut d);
     let to = d.app.playlist_spot(2, 400.);
     let before = super::pages::token(&d);
@@ -544,19 +544,18 @@ fn instruments_and_effects_load_by_double_click_or_a_drag_onto_a_window() {
     d.button(to, false);
     saved(&mut d);
     assert_eq!(super::pages::token(&d), before);
-    assert_eq!(data(&d).view.tracks.len(), 1);
+    assert!(data(&d).view.tracks.is_empty());
     load(&mut d, "Sampler", to);
-    assert_eq!(data(&d).view.tracks.len(), 2);
-    assert_eq!(d.app.song.as_ref().unwrap().tracks[2].id, "sampler-2");
+    assert_eq!(data(&d).view.tracks.len(), 1);
+    assert_eq!(d.app.song.as_ref().unwrap().tracks[1].id, "sampler");
     undo(&mut d);
     load(&mut d, "Sampler", pos2(400., 800.));
-    assert_eq!(data(&d).view.tracks.len(), 1);
+    assert!(data(&d).view.tracks.is_empty());
 
     front(&mut d, crate::editor::Pane::Mixer);
-    let empty = at(&d, "mixer-empty");
+    let empty = d.app.editor.bottom_rect.center();
     load(&mut d, "Sampler", empty);
-    assert_eq!(data(&d).view.tracks.len(), 2);
-    undo(&mut d);
+    assert!(data(&d).view.tracks.is_empty());
     d.app.select_track("backing");
     click(&mut d, "browser-audio effects");
     let slot = at(&d, "mixer-slot-3");
@@ -574,6 +573,56 @@ fn instruments_and_effects_load_by_double_click_or_a_drag_onto_a_window() {
     undo(&mut d);
     undo(&mut d);
     assert!(data(&d).view.master.slots.iter().all(Option::is_none));
+}
+
+#[test]
+fn empty_midi_editor_routes_files_and_browser_drags_only_to_its_rack() {
+    let mut d = super::untitled::launch();
+    let library = tempfile::tempdir().unwrap();
+    let sample = library.path().join("Clap.wav");
+    wav(&sample);
+    let synth = library.path().join("acid-sub.pact");
+    std::fs::write(&synth, super::pact::SYNTH).unwrap();
+    d.app.add_place(library.path().to_owned());
+    super::pages::show_rack(&mut d);
+    assert!(data(&d).view.clips.is_empty());
+    let shell = d.app.editor.windows.rect(&Win::MidiClip).unwrap();
+    let outside = shell.right_center() - vec2(55., 0.);
+    assert!(!d.app.editor.rack_rect.contains(outside));
+    let t = super::pages::token(&d);
+    load(&mut d, "Clap.wav", outside);
+    d.files(Some(outside), std::slice::from_ref(&sample), true);
+    saved(&mut d);
+    assert_eq!(super::pages::token(&d), t);
+    let empty = at(&d, "rack-drop");
+    assert!(d.app.editor.rack_rect.contains(empty));
+    load(&mut d, "Clap.wav", empty);
+    assert_eq!(data(&d).view.tracks.len(), 1);
+    assert!(data(&d).view.tracks[0]
+        .instrument
+        .as_ref()
+        .unwrap()
+        .sample
+        .is_some());
+    assert!(data(&d).view.audio.is_empty());
+    undo(&mut d);
+    assert!(data(&d).view.tracks.is_empty());
+    click(&mut d, "rack-add");
+    click(&mut d, "track-menu-sampler");
+    saved(&mut d);
+    let row = at(&d, "rack-name-sampler");
+    d.files(Some(row), &[sample, synth], true);
+    saved(&mut d);
+    let view = &data(&d).view;
+    assert_eq!(view.tracks.len(), 2);
+    assert_eq!(view.tracks[0].id, "sampler");
+    assert!(view.tracks[0].instrument.as_ref().unwrap().sample.is_some());
+    assert_eq!(
+        view.tracks[1].instrument.as_ref().unwrap().label,
+        "Acid Sub"
+    );
+    assert!(view.audio.is_empty() && view.clips.is_empty());
+    assert!(d.app.unconfirmed.is_empty());
 }
 
 #[test]
@@ -595,7 +644,8 @@ fn pact_and_sampler_drops_replace_only_the_instrument_and_respect_track_kind() {
     );
     undo(&mut d);
     let original = d.reference();
-    let to = d.app.playlist_spot(4, 1200.);
+    super::pages::show_rack(&mut d);
+    let to = at(&d, "rack-name-keys");
     load(&mut d, "acid-sub.pact", to);
     let keys = &data(&d).view.tracks[3];
     assert_eq!(keys.instrument.as_ref().unwrap().label, "Acid Sub");
@@ -603,7 +653,7 @@ fn pact_and_sampler_drops_replace_only_the_instrument_and_respect_track_kind() {
     assert_eq!(data(&d).view.clips.len(), 32);
     assert_ne!(original, d.reference());
     hear(&mut d);
-    let header = at(&d, "track-keys");
+    let header = at(&d, "rack-name-keys");
     load(&mut d, "gain-drive.pact", header);
     assert_eq!(data(&d).view.tracks[3].strip.effects.len(), 2);
     hear(&mut d);
@@ -626,6 +676,8 @@ fn pact_and_sampler_drops_replace_only_the_instrument_and_respect_track_kind() {
     undo(&mut d);
     assert_eq!(original, d.reference());
 
+    d.app.close_window(Win::MidiClip);
+    d.frame(vec![]);
     d.app.edit(json!({"op":"add_track","kind":"bus"}));
     saved(&mut d);
     assert_eq!(data(&d).view.playlist_order.len(), 7);
@@ -637,10 +689,11 @@ fn pact_and_sampler_drops_replace_only_the_instrument_and_respect_track_kind() {
     undo(&mut d);
     d.app.edit(json!({"op":"add_track","kind":"audio"}));
     saved(&mut d);
+    super::pages::click(&mut d, "picker-Audio");
     let t = super::pages::token(&d);
-    let lane = d.app.playlist_spot(8, 1200.);
-    load(&mut d, "Sampler", lane);
-    assert_eq!(d.app.status, "Instruments go on instrument tracks");
+    let id = &data(&d).view.tracks[8].id;
+    let channel = at(&d, &format!("rack-name-{id}"));
+    load(&mut d, "Sampler", channel);
     assert_eq!(super::pages::token(&d), t);
 }
 
@@ -668,7 +721,7 @@ fn interrupt_start(
 
 #[test]
 fn double_click_loads_the_sample_while_its_preview_is_starting() {
-    let mut d = super::untitled::launch();
+    let mut d = super::untitled::with_sampler();
     let folder = tempfile::tempdir().unwrap();
     wav(&folder.path().join("Kick.wav"));
     d.app.probes.folder_path = Some(folder.path().to_owned());
@@ -831,7 +884,7 @@ fn a_real_wav_error_still_surfaces_when_stop_races_the_preview() {
 
 #[test]
 fn a_folder_added_to_places_lists_its_audio_to_preview_and_load() {
-    let mut d = super::untitled::launch();
+    let mut d = super::untitled::with_sampler();
     let library = tempfile::tempdir().unwrap();
     let loops = library.path().join("Loops");
     std::fs::create_dir(&loops).unwrap();
@@ -893,10 +946,13 @@ fn a_folder_added_to_places_lists_its_audio_to_preview_and_load() {
         undo(&mut d);
     }
     front(&mut d, crate::editor::Pane::Playlist);
-    let refused = d.app.playlist_spot(1, 100.);
-    load(&mut d, "Beat.wav", refused);
-    assert_eq!(d.app.status, "Audio clips go on audio tracks");
-    assert!(data(&d).view.audio.is_empty());
+    let first = d.app.playlist_spot(1, 100.);
+    load(&mut d, "Beat.wav", first);
+    assert_eq!(
+        data(&d).score["clips"][&data(&d).view.audio[0].id]["row"],
+        1
+    );
+    undo(&mut d);
     let to = d.app.playlist_spot(2, 4000.);
     load(&mut d, "Beat.wav", to);
     assert_eq!(data(&d).view.audio.len(), 1);
@@ -904,8 +960,18 @@ fn a_folder_added_to_places_lists_its_audio_to_preview_and_load() {
     assert!(start > 0);
     let to = d.app.playlist_spot(2, 100.);
     load(&mut d, "Kick 808.wav", to);
-    assert_eq!(data(&d).view.audio[0].start, 0);
-    assert_eq!(data(&d).view.audio[1].track, data(&d).view.audio[0].track);
+    let mut starts = data(&d)
+        .view
+        .audio
+        .iter()
+        .map(|a| a.start)
+        .collect::<Vec<_>>();
+    starts.sort_unstable();
+    assert_eq!(starts, [0, start]);
+    assert_ne!(data(&d).view.audio[1].track, data(&d).view.audio[0].track);
+    for a in &data(&d).view.audio {
+        assert_eq!(data(&d).score["clips"][&a.id]["row"], 2);
+    }
     hear(&mut d);
     undo(&mut d);
     let track = data(&d).view.audio[0].track.clone();
@@ -960,7 +1026,7 @@ fn the_current_project_lists_tracks_and_changes() {
 
 #[test]
 fn ctrl_f_searches_sessions_instruments_the_project_and_places() {
-    let mut d = super::untitled::launch();
+    let mut d = super::untitled::with_sampler();
     let library = tempfile::tempdir().unwrap();
     let deep = library.path().join("Drums").join("Acoustic");
     std::fs::create_dir_all(&deep).unwrap();

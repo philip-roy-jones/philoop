@@ -51,7 +51,7 @@ impl Choices {
 
 impl Studio {
     pub(in crate::editor) fn playlist_automation_menu(&mut self, ui: &mut Ui, d: &Pages) {
-        let button = ui.button("Automation track");
+        let button = ui.button("New automation clip");
         self.pages
             .probe("track-menu-add-automation", button.rect.center());
         if button.clicked() {
@@ -72,7 +72,7 @@ impl Studio {
         let menu = eframe::egui::menu::menu_custom_button(
             &mut links,
             Button::new("").frame(false).min_size(area.size()),
-            |ui| self.curve_targets(ui, d, id),
+            |ui| self.curve_targets(ui, d, id, 245.),
         );
         self.pages
             .probe(&format!("curve-links-{id}"), menu.response.rect.center());
@@ -84,10 +84,12 @@ impl Studio {
         menu.response.on_hover_cursor(CursorIcon::PointingHand)
     }
 
-    fn curve_targets(&mut self, ui: &mut Ui, d: &Pages, id: &str) {
+    pub(super) fn curve_targets(&mut self, ui: &mut Ui, d: &Pages, id: &str, width: f32) {
         let targets = &d.playlist.curves[id].targets;
-        ui.set_width(245.);
+        ui.set_width(width);
         ui.spacing_mut().interact_size.y = 22.;
+        ui.spacing_mut().item_spacing.y = 3.;
+        ui.spacing_mut().button_padding = vec2(6., 2.);
         ui.strong("Target links");
         if targets.is_empty() {
             ui.weak("No linked controls");
@@ -120,7 +122,7 @@ impl Studio {
         ui.strong(format!("{}  Add target", ph::PLUS));
         ScrollArea::vertical()
             .id_salt("owners")
-            .max_height(265.)
+            .max_height(ui.available_height().clamp(50., 440.))
             .show(ui, |ui| {
                 let mut owner = |track: &str, glyph: &str, name: &str| {
                     let strip = ui

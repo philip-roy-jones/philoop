@@ -12,7 +12,7 @@ pub(crate) fn describe() -> Value {
         "example": {"op":"listen","token":"T","arguments":{"windows":[{"start":0,"stop":2400}]}},
         "arguments": tool["inputSchema"],
         "ranges": format!("Direct listening has one visit from frame 0 through the song plus {} seconds. Use absolute frames with an exclusive stop. Without windows, default to the first 15 seconds and resume at next_start. Minimum 25 ms or the whole visit if shorter.", music::length::MAX_TAIL_SECONDS),
-        "windows": "Use 1 to 64 windows totaling at most 15 seconds per version. Each needs both start and stop, or a positive after with clip (audio), note (score), or clip and event (MIDI). Event windows follow the onset across edits. Keep each window inside its visit.",
+        "windows": "Use 1 to 64 windows totaling at most 15 seconds per version. Each needs both start and stop, or a positive after with clip (audio), note (score), or clip and event (MIDI). For MIDI, use a placement ID as clip. An unplaced pattern has no playback window. Specify instrument to follow an event in that part. Omit it for the primary instrument. Event windows follow the onset across edits. Keep each window inside its visit.",
         "reply": "Each excerpt in content starts with text containing JSON metadata (token, rate, visit, frames, audio). Base64 stereo PCM16 WAV blocks follow in audio order. Missing IDs give missing:true and no audio.",
         "comparison": "The first call returning audio sets the original revision. Cache windows on that revision before editing. Matching windows later return original then current with original_frames. Uncached windows return current only. Reopening resets the cache. On a stale token inspect and review the change before retrying.",
         "desktop_mcp": "The temporary listen tool takes arguments directly, restricted to approved visits. The approved token and digest must match until audio is returned. Some harnesses get staged WAV paths in files. Only attached notes enable audio_note with a one-based number."
@@ -271,8 +271,12 @@ impl Listener {
             );
             let mut info = json!({"token":token,"rate":rate,"visit":visit});
             let (key, bounds) = if batch && w.get("event").is_some() {
-                keys(w, &["visit", "clip", "event", "before", "after"])?;
+                keys(
+                    w,
+                    &["visit", "clip", "instrument", "event", "before", "after"],
+                )?;
                 let clip = field(w, "clip")?;
+                let instrument = arrangement::instrument_arg(w)?;
                 let event = field(w, "event")?;
                 let before = number(w, "before", 0)?;
                 let after = number(w, "after", 0)?;
@@ -282,11 +286,19 @@ impl Listener {
                 let meter = music::Meter::read(score)?;
                 info["clip"] = json!(clip);
                 info["event"] = json!(event);
+                if let Some(track) = instrument {
+                    info["instrument"] = json!(track);
+                }
                 let heard = list.placements.get(clip).and_then(|p| {
-                    let n = list.patterns.get(&p.pattern)?.events.get(event)?;
+                    let track = instrument.unwrap_or(&p.track);
+                    let pattern = list.patterns.get(&p.pattern)?;
+                    if !p.includes(pattern, track) {
+                        return None;
+                    }
+                    let n = pattern.part(&p.track, track)?.get(event)?;
                     let length = list.clip_length(clip, meter).ok()?;
-                    let mix = music::playlist::track_row(score, &p.track).ok()?.swing_mix;
-                    let at = list.swung_tick(p, n.tick, mix);
+                    let mix = music::playlist::track_row(score, track).ok()?.swing_mix;
+                    let at = list.swung_part_tick(p, track, n.tick, mix);
                     (at >= p.offset && at - p.offset < length).then_some((p, at - p.offset))
                 });
                 let bounds = heard
@@ -302,7 +314,10 @@ impl Listener {
                         ])
                     })
                     .transpose()?;
-                (json!([visit, "hit", clip, event, before, after]), bounds)
+                (
+                    json!([visit, "hit", clip, instrument, event, before, after]),
+                    bounds,
+                )
             } else if batch && (w.get("clip").is_some() || w.get("note").is_some()) {
                 let kind = if w.get("clip").is_some() {
                     "clip"

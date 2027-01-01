@@ -18,6 +18,16 @@ pub(super) fn launch() -> Desktop {
     d
 }
 
+pub(super) fn with_sampler() -> Desktop {
+    let mut d = launch();
+    let t = token(&d);
+    d.app.edit(json!({"op":"add_track","kind":"instrument"}));
+    pages::settle(&mut d, &t);
+    d.app.select_track("sampler");
+    d.frame(vec![]);
+    d
+}
+
 fn folder(d: &Desktop) -> PathBuf {
     d.app
         .working
@@ -86,17 +96,12 @@ fn a_launch_opens_a_new_untitled_song_at_140_bpm() {
         .to_string_lossy()
         .ends_with(".json")));
     let pages = song.pages.as_ref().unwrap();
-    assert_eq!(pages.view.tracks.len(), 1);
-    let track = &pages.view.tracks[0];
-    assert_eq!(track.name, "Sampler");
-    assert_eq!(track.output, "backing");
-    let sampler = track.instrument.as_ref().unwrap();
-    assert!(sampler.sampler && sampler.sample.is_none());
+    assert!(pages.view.tracks.is_empty());
+    assert!(pages.playlist.samplers.is_empty());
     assert!(pages.playlist.patterns.is_empty());
     assert!(pages.view.clips.is_empty() && pages.view.audio.is_empty());
     assert!(pages.playlist.markers.is_empty());
-    assert_eq!(song.tracks.len(), 2);
-    assert_eq!(song.tracks[1].id, track.id);
+    assert_eq!(song.tracks.len(), 1);
     assert_eq!(song.tracks[0].name, "Master");
     let tempo = d.app.pages.probes["tempo"];
     assert!(tempo.y < 66.);
@@ -132,6 +137,10 @@ fn an_untitled_song_without_edits_leaves_nothing_behind() {
     pages::menu(&mut d, "FILE", "new");
     renewed(&mut d, &second);
     assert!(!second.exists());
+    let song = d.app.song.as_ref().unwrap();
+    assert!(song.pages.as_ref().unwrap().view.tracks.is_empty());
+    assert_eq!(song.tracks.len(), 1);
+    assert_eq!(song.tracks[0].name, "Master");
     let last = folder(&d);
     d.wait(|a| !a.close_pending());
     assert!(!d.draw_frame(vec![], true), "the window refused to close");

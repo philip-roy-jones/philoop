@@ -10,6 +10,7 @@ pub const LINE: Color32 = rgb(0x333439);
 pub const QUIET: Color32 = rgb(0x9799a2);
 pub const WHITE: Color32 = rgb(0xf0f0f3);
 pub const ACCENT: Color32 = rgb(0xff7952);
+pub const DEFAULT_CLIP_COLOR: Color32 = rgb(0xa9b6bf);
 pub const DARK: Color32 = rgb(0x161619);
 pub const COLORS: [Color32; 8] = [
     rgb(0xff9368),

@@ -1,0 +1,497 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Luma · Electric Keys</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --ink: #f2e9d9;
+    --muted: #a8aeaa;
+    --apricot: #ffb277;
+    --foam: #89ddc9;
+    --pad: clamp(16px, 4vw, 48px);
+    font: 14px "Segoe UI", system-ui, sans-serif;
+    color: var(--ink);
+    background: #191c1d;
+  }
+  * { box-sizing: border-box }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    display: grid;
+    place-items: center;
+    user-select: none;
+    -webkit-user-select: none;
+    background:
+      repeating-linear-gradient(0deg, #fff1d404 0, transparent 1px, transparent 3px),
+      radial-gradient(ellipse at 22% 0%, #3b3f40, transparent 68%),
+      linear-gradient(150deg, #2d3133, #191c1e);
+    box-shadow: inset 0 1px #ffffff22, inset 0 -2px #080b0c;
+  }
+  main {
+    width: min(100vw, 1060px);
+    min-height: min(100vh, 620px);
+    padding: clamp(16px, 5.6vh, 36px) var(--pad) clamp(12px, 4vh, 24px);
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: clamp(14px, 4vh, 28px);
+  }
+  header { display: flex; align-items: center; gap: var(--pad) }
+  .identity { width: 26%; flex: none }
+  .identity svg { width: 100%; display: block }
+  .identity p {
+    margin: 0.9em 0 0;
+    white-space: nowrap;
+    font-size: clamp(9px, 1.48vw, 16px);
+    font-weight: 600;
+    letter-spacing: .12em;
+    color: #c8c6ba;
+  }
+  .screen {
+    isolation: isolate;
+    position: relative;
+    flex: 1;
+    height: clamp(100px, min(34vh, 21vw), 216px);
+    background: radial-gradient(ellipse, #1c3030, #10191b 85%);
+    border-radius: 9px;
+    border: 3px solid #141719;
+    box-shadow: 0 1px 0 #ffffff40, 0 -1px 1px #0006;
+  }
+  .screen svg { display: block; width: 100%; height: 100%; border-radius: 6px }
+  .screen::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    box-shadow: inset 0 3px 8px #0009;
+    border-radius: 6px;
+    background: linear-gradient(165deg, #f4f6dc09, transparent 55%);
+  }
+  #focus:not([hidden]) { display: flex; align-items: center; justify-content: space-between; gap: 12px }
+  h1 { font-size: 18px; font-weight: 550; margin: 0; overflow-wrap: anywhere }
+  button {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font: inherit;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--ink);
+    cursor: pointer;
+    border-radius: 5px;
+    border: 1px solid #ffffff3b;
+    background: #ffffff05;
+    padding: 6px 10px;
+  }
+  button:hover { background: #ffffff14 }
+  button:focus-visible { outline: 2px solid var(--foam) }
+  #bank { display: flex; gap: clamp(8px, 2.5vw, 30px); justify-content: center }
+  section { flex: 1; min-width: 0 }
+  h2 {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    color: #c0c2bb;
+    text-align: center;
+    text-transform: uppercase;
+    font-size: clamp(10px, 1.45vw, 14px);
+    letter-spacing: .18em;
+    font-weight: 650;
+    margin: 0 0 clamp(8px, 2vh, 14px);
+    overflow-wrap: anywhere;
+  }
+  h2::before, h2::after {
+    content: "";
+    flex: 1;
+    height: 1px;
+    background: #ffffff28;
+    box-shadow: 0 1px #0005;
+  }
+  .pair { display: flex; justify-content: center }
+  .control {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    flex: 1;
+    min-width: 0;
+    text-align: center;
+    cursor: ns-resize;
+    touch-action: none;
+    outline: none;
+    border-radius: 6px;
+  }
+  .control:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px }
+  .dial {
+    position: relative;
+    width: min(96%, clamp(76px, 23vh, 145px));
+    aspect-ratio: 1;
+    pointer-events: none;
+  }
+  .dial svg { display: block; fill: none; stroke-linecap: round; width: 100% }
+  .travel { stroke: var(--accent) }
+  .control:hover .travel, .control:focus-visible .travel { filter: drop-shadow(0 0 2px var(--accent)) }
+  .grip {
+    position: absolute;
+    inset: 16%;
+    border-radius: 50%;
+    background:
+      linear-gradient(0deg, #050607a6, transparent 50%, #ffffff28),
+      repeating-conic-gradient(#171a1c 0deg 2deg, #2e3233 2deg 4deg);
+    box-shadow: 0 5px 7px #0009, 0 2px 3px #000, 0 0 0 1.5px #0d1112;
+  }
+  .grip::before {
+    content: "";
+    position: absolute;
+    inset: 7%;
+    border-radius: 50%;
+    background: linear-gradient(150deg, #505658 4%, #363b3d 52%, #272a2c);
+    box-shadow: inset 0 1px 1px #ffffff6b, 0 1px 3px #000a, 0 0 0 1px #14191b;
+  }
+  .needle { position: absolute; inset: 0 }
+  .needle::before {
+    content: "";
+    position: absolute;
+    left: 47.5%;
+    width: 5%;
+    top: 7%;
+    height: 26%;
+    border-radius: 2px;
+    background: var(--accent);
+    box-shadow: 0 1px 2px #090b0c;
+  }
+  .name {
+    width: 100%;
+    font-size: clamp(14px, 2.15vw, 21px);
+    line-height: 1.25;
+    font-weight: 550;
+    letter-spacing: .015em;
+    overflow-wrap: anywhere;
+  }
+  .value {
+    margin-top: 5px;
+    font: 500 clamp(14px, 2.15vw, 20px)/1.15 Consolas, "SFMono-Regular", monospace;
+    font-variant-numeric: tabular-nums;
+    color: var(--accent);
+    white-space: nowrap;
+  }
+  .unit { font-size: .83em; margin-left: .23em }
+  footer {
+    display: flex;
+    align-items: center;
+    gap: 6px 14px;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    padding-top: clamp(10px, 3vh, 18px);
+    border-top: 1px solid #ffffff20;
+    font-size: clamp(11px, 1.72vw, 15px);
+    color: var(--muted);
+  }
+  #hint { color: #d8d8ce }
+  .agent .screen { height: clamp(70px, 21vh, 145px) }
+  .agent .identity { width: 19% }
+  .agent .identity p { display: none }
+  .agent #bank { flex-wrap: wrap }
+  .agent section { flex: var(--count) 1 calc(var(--count) * 90px); max-width: calc(var(--count) * 180px) }
+  .agent h2 { text-transform: none; letter-spacing: .03em; font-size: 13px }
+  .agent h2:empty { visibility: hidden; height: 1.33em }
+  .agent .pair { flex-flow: row wrap; row-gap: 12px }
+  .agent .control { flex: 1 1 90px; max-width: 180px }
+  @media (max-width: 619px) {
+    .pair { flex-direction: column; gap: 12px 0 }
+    .dial { width: min(94%, 92px) }
+    .identity { width: 31% }
+    .identity p { font-size: 1.7vw }
+    .screen { height: clamp(82px, 24vw, 126px) }
+    h2 { gap: 4px; letter-spacing: .08em }
+  }
+  @media (max-height: 390px) {
+    main { gap: 12px; padding-block: 12px }
+    .screen { height: 95px }
+    .identity { width: min(28%, 130px) }
+    .identity p { font-size: min(1.5vw, 8px) }
+    footer { padding-top: 8px }
+  }
+  @media (max-width: 320px) {
+    :root { --pad: 10px }
+    .value { font-size: 12px }
+    h2 { letter-spacing: 0 }
+    h2::before, h2::after { display: none }
+    h2 { justify-content: center }
+  }
+</style>
+<main>
+  <header>
+    <div class="identity">
+      <svg viewBox="0 0 180 90" role="img" aria-label="Luma">
+        <path fill="#ffb277" d="M0 32a32 32 0 0 1 64 0z"/>
+        <path fill="none" stroke="#363b3c" stroke-width="3" d="M0 16h64M0 23h64M0 30h64"/>
+        <path fill="none" stroke="#89ddc9" stroke-width="4"
+              d="M0 38h24c18 0 24-26 43-26s25 26 44 26h69"/>
+        <path fill="currentColor" d="M0 51h9v30h25v8H0z
+          M39 51h9v21q0 10 10 10t10-10V51h9v21q0 18-19 18T39 72z
+          M86 89V51h11l12 23 12-23h11v38h-9V65l-11 21h-6L95 65v24z
+          M137 89l17-38h9l17 38h-10l-11.5-27-11.5 27zM151 82l3-7h10l3 7z"/>
+      </svg>
+      <p>12-VOICE ELECTRIC KEYS</p>
+    </div>
+    <div class="screen" aria-hidden="true">
+      <svg viewBox="0 0 480 144" preserveAspectRatio="none">
+        <defs>
+          <pattern id="grid" width="48" height="24" patternUnits="userSpaceOnUse">
+            <path d="M0 24V0H48" stroke="#95c5b8" stroke-opacity=".18" fill="none"/>
+            <path d="M0 3V0H3M45 0H48V3M0 21V24H3M45 24H48V21"
+                  stroke="#94c5b8" stroke-opacity=".44" fill="none"/>
+          </pattern>
+          <path id="left"/>
+          <path id="right"/>
+        </defs>
+        <rect width="480" height="144" fill="url(#grid)"/>
+        <path d="M0 72H480" stroke="#89c5b5" stroke-opacity=".45" stroke-dasharray="2 3"/>
+        <g fill="none" stroke-linejoin="round" stroke-linecap="round">
+          <g stroke="var(--foam)">
+            <use href="#right" stroke-width="6" opacity=".08"/>
+            <use href="#right" stroke-width="1.65"/>
+          </g>
+          <g stroke="var(--apricot)">
+            <use href="#left" stroke-width="6" opacity=".09"/>
+            <use href="#left" stroke-width="1.75"/>
+          </g>
+        </g>
+      </svg>
+    </div>
+  </header>
+  <div id="focus" hidden>
+    <h1></h1>
+    <button id="full" type="button">
+      <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5">
+        <path d="M7 3 2 8l5 5M2 8h12"/>
+      </svg>
+      Full editor
+    </button>
+  </div>
+  <div id="bank"></div>
+  <footer>
+    <span id="hint">Drag vertically to adjust</span>
+    <span>Shift for fine control&nbsp; · &nbsp;Double-click to reset</span>
+  </footer>
+</main>
+<template id="knob">
+  <div class="control" role="slider" aria-orientation="vertical" tabindex="0">
+    <div class="dial" aria-hidden="true">
+      <svg viewBox="0 0 100 100">
+        <path class="ticks" stroke="#8f9391" stroke-width="1.1"/>
+        <path d="M21 79A41 41 0 1 1 79 79" stroke="#111416" stroke-width="4"/>
+        <path d="M21 79A41 41 0 1 1 79 79" class="travel" pathLength="1" stroke-width="3.2"/>
+      </svg>
+      <div class="grip"><div class="needle"></div></div>
+    </div>
+    <span class="name"></span>
+    <span class="value"><span class="number"></span><span class="unit"></span></span>
+  </div>
+</template>
+<script>
+"use strict";
+const host = window.pact;
+const definitions = [
+  { key: "tone", name: "Tone", initial: 58, hint: "Brightness of the ringing keys" },
+  { key: "strike", name: "Strike", initial: 44, hint: "Metallic bite at the start of each note" },
+  { key: "decay", name: "Decay", initial: 1250, min: 100, max: 4000, hint: "Ring time while a key is held" },
+  { key: "release", name: "Release", initial: 260, min: 20, max: 1200, hint: "Fade time after a key is released" },
+  { key: "width", name: "Width", initial: 48, hint: "Spread between left and right" },
+  { key: "level", name: "Level", initial: 70, hint: "Overall output level" }
+];
+const values = {};
+const hint = document.querySelector("#hint");
+const defaultHint = hint.textContent;
+const clamp = n => Math.max(0, Math.min(1, n));
+let redraw = 0;
+
+function drawTine() {
+  redraw = 0;
+  const { tone, strike, decay, release, width, level } = values;
+  const damping = 1.8 - Math.log(decay / 100) * .36;
+  const tail = 13 - Math.log(release / 20) * 2.85;
+  for (const side of [-1, 1]) {
+    let path = "M0 72H12";
+    for (let i = 0; i <= 912; i++) {
+      const t = i / 912;
+      const phase = 73 * t + side * width * .014 * (1 - Math.exp(-10 * t));
+      const partial = tone * .0038 * Math.sin(phase * 2.005) * Math.exp(-2 * t);
+      const attack = strike * .0048 * Math.sin(phase * 5.17) * Math.exp(-9 * t);
+      const envelope = (1 - Math.exp(-112 * t)) * Math.exp(-damping * t - tail * Math.max(0, t - .59));
+      const signal = Math.sin(phase) + partial + attack;
+      const amplitude = 61 * Math.tanh(level * .014 * signal) * envelope;
+      path += "L" + (12 + i / 2) + " " + (72 - amplitude).toFixed(2);
+    }
+    document.querySelector(side < 0 ? "#left" : "#right").setAttribute("d", path + "L480 72");
+  }
+}
+
+function ticks() {
+  let marks = "";
+  for (let i = 0; i <= 30; i++) {
+    const a = (135 + 9 * i) * Math.PI / 180;
+    const point = r => [50 + r * Math.cos(a), 50 + r * Math.sin(a)].map(v => v.toFixed(2)).join(" ");
+    marks += "M" + point(46) + "L" + point(i % 5 ? 47 : 49);
+  }
+  return marks;
+}
+
+document.querySelector("#knob").content.querySelector(".ticks").setAttribute("d", ticks());
+
+function makeKnob({key, name, initial, min = 0, max = 100, hint: description}) {
+  const log = min > 0;
+  const unit = log ? "ms" : "%";
+  const node = document.querySelector("#knob").content.firstElementChild.cloneNode(true);
+  node.id = key;
+  const label = node.querySelector(".name");
+  const number = node.querySelector(".number");
+  const travel = node.querySelector(".travel");
+  const needle = node.querySelector(".needle");
+  node.querySelector(".unit").textContent = unit;
+  node.setAttribute("aria-valuemin", min);
+  node.setAttribute("aria-valuemax", max);
+  node.setAttribute("aria-description", description);
+  node.title = description + (host?.openAutomation ? "\nRight-click for automation" : "");
+  let position, pointer, lastY, gesture, timer;
+
+  function display(value) {
+    values[key] = value;
+    const n = log ? Math.log(value / min) / Math.log(max / min) : value / max;
+    if (!gesture) position = n;
+    const text = log ? Math.round(value) : Number(value.toFixed(1));
+    number.textContent = text;
+    node.setAttribute("aria-valuenow", value);
+    node.setAttribute("aria-valuetext", text + " " + unit);
+    travel.setAttribute("stroke-dasharray", n + " 1");
+    needle.style.transform = "rotate(" + (n * 270 - 135) + "deg)";
+    if (!redraw) redraw = requestAnimationFrame(drawTine);
+  }
+
+  function finish() {
+    clearTimeout(timer);
+    pointer = null;
+    if (gesture) host?.endEdit(key);
+    gesture = null;
+    display(values[key]);
+    hint.textContent = node.matches(":hover, :focus-visible") ? description : defaultHint;
+  }
+
+  function update(next, source) {
+    if (gesture && gesture !== source) finish();
+    if (!gesture) host?.beginEdit(key);
+    gesture = source;
+    position = clamp(next);
+    const value = log ? Math.round(min * (max / min) ** position) : Math.round(position * max * 10) / 10;
+    if (value !== values[key]) {
+      display(value);
+      host?.setParameter(key, value);
+    }
+  }
+
+  function reset() {
+    update(log ? Math.log(initial / min) / Math.log(max / min) : initial / max, "reset");
+    finish();
+  }
+
+  node.onfocus = node.onpointerenter = () => { hint.textContent = description; };
+  node.onpointerleave = () => { if (!gesture) hint.textContent = defaultHint; };
+  node.onpointerdown = e => {
+    if (e.button !== 0 || !e.isPrimary) return;
+    if (gesture) finish();
+    node.focus({ preventScroll: true });
+    node.setPointerCapture(e.pointerId);
+    pointer = e.pointerId;
+    lastY = e.clientY;
+  };
+  node.onpointermove = e => {
+    if (pointer !== e.pointerId || lastY === e.clientY) return;
+    update(position + (lastY - e.clientY) / (e.shiftKey ? 1700 : 170), "drag");
+    lastY = e.clientY;
+  };
+  node.onpointerup = node.onlostpointercapture = node.onpointercancel = e => {
+    if (pointer === e.pointerId) finish();
+  };
+  node.ondblclick = reset;
+  node.onblur = finish;
+  node.oncontextmenu = e => {
+    if (host?.openAutomation) {
+      e.preventDefault();
+      finish();
+      host.openAutomation(key);
+    }
+  };
+  node.onwheel = e => {
+    if (pointer != null || e.ctrlKey || !e.deltaY) return;
+    if (document.documentElement.scrollHeight > innerHeight && node !== document.activeElement) return;
+    e.preventDefault();
+    update(position - Math.sign(e.deltaY) * (e.shiftKey ? .001 : .01), "wheel");
+    clearTimeout(timer);
+    timer = setTimeout(finish, 190);
+  };
+  node.onkeydown = e => {
+    if (e.key === "Escape") return finish();
+    if (e.altKey || e.ctrlKey || e.metaKey || pointer != null) return;
+    const step = e.shiftKey ? .001 : .01;
+    const to = {
+      ArrowUp: position + step, ArrowRight: position + step,
+      ArrowDown: position - step, ArrowLeft: position - step,
+      Home: 0, End: 1, PageUp: position + .1, PageDown: position - .1
+    };
+    if (e.key === "Enter") {
+      e.preventDefault();
+      if (!e.repeat) reset();
+    } else if (Object.hasOwn(to, e.key)) {
+      e.preventDefault();
+      update(to[e.key], "key");
+    }
+  };
+  node.onkeyup = e => { if (gesture === "key" && e.key !== "Shift") finish(); };
+  window.addEventListener("blur", finish);
+  const unsubscribe = host?.onParameterChange(key, value => {
+    if (!gesture) display(value);
+  });
+  window.addEventListener("pagehide", () => { finish(); unsubscribe?.(); });
+  display(host?.getParameter(key) ?? initial);
+  return {
+    node, finish,
+    rename(text) {
+      label.textContent = text ?? name;
+      node.setAttribute("aria-label", label.textContent);
+    }
+  };
+}
+
+const knobs = new Map(definitions.map(def => [def.key, makeKnob(def)]));
+const pairs = ["Timbre", "Envelope", "Output"];
+const colors = ["var(--apricot)", "#f7d6a3", "var(--foam)"];
+const fullPanel = definitions.map(({key}, i) => ({param: key, group: pairs[Math.floor(i / 2)]}));
+
+function showPanel(controls) {
+  const bank = document.querySelector("#bank");
+  for (const knob of knobs.values()) knob.finish();
+  bank.replaceChildren();
+  let section, pair, previous;
+  for (const {param, group, label} of controls) {
+    if (!section || previous !== group) {
+      section = document.createElement("section");
+      const heading = document.createElement("h2");
+      heading.textContent = group ?? "";
+      pair = document.createElement("div");
+      pair.className = "pair";
+      section.append(heading, pair);
+      bank.append(section);
+      previous = group;
+    }
+    const knob = knobs.get(param);
+    knob.rename(label);
+    knob.node.style.setProperty("--accent", colors[Math.floor(definitions.findIndex(d => d.key === param) / 2)]);
+    pair.append(knob.node);
+    section.style.setProperty("--count", pair.childElementCount);
+  }
+}
+showPanel(fullPanel);
+</script>
+</html>

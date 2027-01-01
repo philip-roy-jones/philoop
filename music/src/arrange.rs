@@ -1,6 +1,6 @@
 use crate::{
     parameter::{Mixer, Strip},
-    score::Score,
+    score::{Score, TapKind},
     time::Clock,
 };
 use anyhow::{ensure, Context, Result};
@@ -427,7 +427,7 @@ fn compile_tracks(
         nodes[&output] = track_fader(score, id, &stem);
         Ok((stem, output))
     };
-    if playlist && crate::mixer::routed(raw) {
+    if score.routed() {
         let order = crate::mixer::Routes::read(raw).order()?;
         let mut extra: BTreeMap<String, Value> = BTreeMap::new();
         for (topo, id) in order.iter().enumerate().rev() {
@@ -447,28 +447,42 @@ fn compile_tracks(
                 extra.entry(dst.to_owned()).or_insert_with(|| json!({}))
                     [format!("0_send_{rank:04}_{id}_{port}")] = json!(node);
             };
-            feed(&crate::mixer::track_output(raw, id), 0, &out);
-            let taps = crate::mixer::pre_sends(raw, id);
-            for (dst, base) in crate::mixer::track_sends(raw, id) {
-                let pre = taps.contains(&dst);
-                let (g, from, name) = if pre {
-                    (score.pre_send_gain(id, &dst, base), &stem, "pre")
+            if let Some(dst) = score.parallel_dry(id) {
+                feed(dst, 0, &out);
+            }
+            let legacy = raw["tracks"][id].get("outputs").is_none();
+            for tap in score.output_taps(id) {
+                let dst = tap.dst;
+                let (g, from, name) = if tap.pre {
+                    (score.pre_send_gain(id, &dst, tap.gain), &stem, "pre")
                 } else {
-                    (score.effective_send_gain(id, &dst, base), &out, "send")
+                    (score.effective_send_gain(id, &dst, tap.gain), &out, "send")
+                };
+                let port = match tap.kind {
+                    TapKind::LegacyDry => 0,
+                    TapKind::Track => {
+                        u8::from(!legacy || raw["tracks"][id]["sends"].get(&dst).is_some())
+                    }
+                    TapKind::Pattern(pre) => 2 + u8::from(pre),
                 };
                 let lane = score
                     .automation
                     .get(id)
-                    .and_then(|lanes| lanes.get(&Mixer::Send(&dst).key()))
-                    .filter(|_| !pre || !score.silent(id));
-                let node = if let Some(lane) = lane {
+                    .and_then(|lanes| lanes.get(&Mixer::Output(&dst).key()))
+                    .filter(|_| !tap.pre || !score.silent(id));
+                let node = if tap.kind != TapKind::Track {
+                    if tap.pre && score.silent(id) {
+                        continue;
+                    }
+                    from.clone()
+                } else if let Some(lane) = lane {
                     let key = format!("score/{name}/{id}/{dst}");
                     nodes[&key] = json!({
                         "op":"fader","inputs":{"audio":from},"pan_law":score.pan_law,
                         "automation":{"gain":curve(lane)}
                     });
                     key
-                } else if g == 0.0 {
+                } else if legacy && g == 0.0 {
                     continue;
                 } else if g == 1.0 {
                     from.clone()
@@ -477,7 +491,16 @@ fn compile_tracks(
                     nodes[&k] = gain_stage(from, [json!(f64::from(g)), json!(f64::from(g))]);
                     k
                 };
-                feed(&dst, 1, &node);
+                if let Some(gate) = tap.gate {
+                    let key = format!("score/route/{id}/{dst}/{port}");
+                    nodes[&key] = json!({
+                        "op":"fader","inputs":{"audio":node},"pan_law":score.pan_law,
+                        "automation":{"gain":curve(&gate)}
+                    });
+                    feed(&dst, port, &key);
+                } else {
+                    feed(&dst, port, &node);
+                }
             }
         }
     } else {

@@ -355,9 +355,6 @@ fn audio_files_attach_by_picker_or_drop_and_keep_their_order_on_send() {
     short.samples.truncate(4800);
     std::fs::write(&tail, short.wav().unwrap()).unwrap();
     let pane = d.app.editor.browser.rect.center();
-    d.app.show_pane(crate::editor::Pane::PianoRoll);
-    d.frame(vec![]);
-    let roll = d.app.editor.bottom_rect.center();
     let names = |d: &Desktop| -> Vec<Option<String>> {
         d.app.agent.notes().iter().map(|n| n.name.clone()).collect()
     };
@@ -369,12 +366,17 @@ fn audio_files_attach_by_picker_or_drop_and_keep_their_order_on_send() {
         &files(&mut d, Some(pane), std::slice::from_ref(&tail), false),
         hint
     ));
+    d.app.open_clip("kick.1");
+    d.frame(vec![]);
+    d.frame(vec![]);
+    let roll = super::pages::at(&d, "roll-body");
     assert!(!shows(
         &files(&mut d, Some(roll), std::slice::from_ref(&tail), false),
         hint
     ));
     files(&mut d, Some(roll), std::slice::from_ref(&tail), true);
     assert_eq!(d.app.agent.notes().len(), 1);
+    d.app.close_window(crate::windows::Win::MidiClip);
     saved(&mut d);
     files(&mut d, Some(pane), &[tail.clone(), groove.clone()], true);
     files(&mut d, None, std::slice::from_ref(&tail), true);

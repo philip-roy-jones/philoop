@@ -534,6 +534,7 @@ mod pact;
 mod pages;
 mod playlist;
 mod roll;
+mod routing;
 mod shutdown;
 mod sync;
 mod timing;

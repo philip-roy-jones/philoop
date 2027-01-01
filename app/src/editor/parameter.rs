@@ -14,7 +14,7 @@ pub(super) const AUTOMATED_CONTROL_HINT: &str =
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Parameter {
     Track(String, Strip),
-    Send(String, String),
+    Connection(String, String),
     Mix(String, String),
     Eq(String, usize, EqField),
 }
@@ -136,7 +136,7 @@ impl Control<'_> {
             Some("track") => Strip::ALL
                 .iter()
                 .any(|field| field.scale().continuous() && has(field.key())),
-            Some("send") => has("gain"),
+            Some("connect") => has("gain"),
             Some("track_eq") => EqField::ALL.iter().any(|field| has(field.key())) || has("eq"),
             Some("effect_mix") => true,
             Some("arrange") => command["edits"].as_array().is_some_and(|edits| {
@@ -144,7 +144,7 @@ impl Control<'_> {
                     let path = &edit["path"];
                     match path[0].as_str() {
                         Some("tracks") => path[2].as_str().is_none_or(|key| {
-                            matches!(key, "eq" | "sends")
+                            matches!(key, "eq" | "outputs")
                                 || Strip::parse(key).is_some_and(|p| p.scale().continuous())
                         }),
                         Some("playlist") => {
@@ -167,7 +167,7 @@ impl Parameter {
     fn binding(&self) -> (&str, Mixer<'_>) {
         match self {
             Self::Track(track, field) => (track, Mixer::Track(*field)),
-            Self::Send(track, bus) => (track, Mixer::Send(bus)),
+            Self::Connection(track, bus) => (track, Mixer::Output(bus)),
             Self::Mix(track, id) => (track, Mixer::Slot(id, Slot::Mix)),
             Self::Eq(track, i, field) => (track, Mixer::Eq(*i, *field)),
         }
@@ -957,9 +957,9 @@ mod tests {
                 json!({"op":"track","track":"keys","stereo_sep":0.5}),
             ),
             (
-                Parameter::Send("keys".into(), "room".into()),
-                json!(["tracks", "keys", "sends", "room"]),
-                json!({"op":"send","track":"keys","to":"room","gain":0.5}),
+                Parameter::Connection("keys".into(), "room".into()),
+                json!(["tracks", "keys", "outputs", "room"]),
+                json!({"op":"connect","track":"keys","to":"room","gain":0.5}),
             ),
             (
                 Parameter::Eq("keys".into(), 1, EqField::Db),
@@ -990,7 +990,7 @@ mod tests {
         for cmd in [
             json!({"op":"track","track":"keys","reset":true}),
             json!({"op":"track_eq","track":"keys","reset":true}),
-            json!({"op":"send","track":"keys","to":"room","pre":true}),
+            json!({"op":"connect","track":"keys","to":"room","pre":true}),
             json!({"op":"arrange","edits":[
                 {"path":["clips","hit","gain"],"value":0.75},
                 {"path":["effects","boost","gain"],"value":1.5},

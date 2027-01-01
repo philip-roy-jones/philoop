@@ -429,10 +429,18 @@ fn path_key(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RackArea {
+    Instruments,
+    Picker,
+}
+
 enum DropTarget {
+    Rack(RackArea),
     Playlist,
     Mixer,
     Instrument(String),
+    AudioClip(String),
 }
 
 pub(crate) struct State {
@@ -1555,6 +1563,7 @@ impl Studio {
                             path: &path,
                             start: self.position,
                             track: None,
+                            row: None,
                         });
                     }
                 }
@@ -1831,19 +1840,25 @@ impl Studio {
     fn drop_target(&self, d: &Pages, item: &Item, at: Pos2) -> Option<DropTarget> {
         let win = match self.editor.windows.at(&self.ctx, at) {
             Some(Win::Instrument(id)) => DropTarget::Instrument(id),
-            Some(Win::Effect(_)) => return None,
+            Some(Win::AudioClip(id)) => DropTarget::AudioClip(id),
+            Some(Win::MidiClip) if self.editor.rack_rect.contains(at) => {
+                DropTarget::Rack(RackArea::Instruments)
+            }
+            Some(Win::Effect(_) | Win::MidiClip | Win::AutomationClip(_) | Win::Routing) => {
+                return None
+            }
             None => match self.pane_at(at)? {
+                Pane::Playlist if self.editor.picker_rect.contains(at) => {
+                    DropTarget::Rack(RackArea::Picker)
+                }
                 Pane::Playlist => DropTarget::Playlist,
                 Pane::Mixer => DropTarget::Mixer,
-                Pane::PianoRoll => return None,
             },
         };
         let takes = match (item, &win) {
-            (_, DropTarget::Playlist) => self.playlist_accepts_drop(d, item, at),
-            (Item::Sample(_), DropTarget::Instrument(_)) => true,
-            (Item::Sampler | Item::PactInstrument(_), DropTarget::Mixer) => {
-                self.editor.mixer.empty.is_some_and(|r| r.contains(at))
-            }
+            (_, DropTarget::Rack(area)) => self.rack_accepts_drop(d, item, *area, Some(at)),
+            (_, DropTarget::Playlist) => self.playlist_accepts_drop(item, at),
+            (Item::Sample(_), DropTarget::Instrument(_) | DropTarget::AudioClip(_)) => true,
             (Item::Effect(_) | Item::PactEffect(_), DropTarget::Mixer) => {
                 self.editor.mixer.drops.iter().any(|(r, ..)| r.contains(at))
             }
@@ -1854,13 +1869,13 @@ impl Studio {
 
     fn browser_drop(&mut self, s: &Song, d: &Pages, item: Item, win: DropTarget, at: Pos2) {
         match (item, win) {
+            (item, DropTarget::Rack(area)) => self.rack_load(d, item, area, Some(at)),
             (item, DropTarget::Playlist) => self.playlist_load(s, d, item, at),
             (Item::Sample(path), DropTarget::Instrument(id)) => {
                 self.instrument_drop(s, d, &id, vec![path])
             }
-            (Item::Sampler, DropTarget::Mixer) => self.load_track_instrument(None, None),
-            (Item::PactInstrument(path), DropTarget::Mixer) => {
-                self.load_track_instrument(None, Some(path))
+            (Item::Sample(path), DropTarget::AudioClip(id)) => {
+                self.load_audio_source(&id, &path);
             }
             (fx @ (Item::Effect(_) | Item::PactEffect(_)), DropTarget::Mixer) => {
                 if let Some((_, track, slot)) = self

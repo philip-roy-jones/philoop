@@ -196,11 +196,40 @@ fn describe_guides_a_listen_edit_and_checked_undo_without_a_manual() -> Result<(
         for op in philoop_agent::PLANNED.iter().chain(philoop_agent::FILED) {
             assert!(operations.iter().any(|name| name == op), "{op}");
         }
+        let cable = client.call(json!({"op":"describe","operation":"connect"}))?;
+        assert_eq!(
+            cable["fields"],
+            json!(["track", "to", "new_insert", "from", "gain", "pre", "remove"])
+        );
+        assert!(cable["example"].get("from").is_none());
+        assert_eq!(cable["example"]["track"], "midi/kick.1");
+        assert_eq!(cable["example"]["new_insert"], "Insert");
+        let clip = client.call(json!({"op":"describe","operation":"add_clip"}))?;
+        assert!(clip["example"].get("track").is_none());
+        for (operation, fields) in [
+            ("add_pattern", json!(["name", "id"])),
+            ("place_pattern", json!(["pattern", "tick", "row", "id"])),
+            ("delete_pattern", json!(["pattern"])),
+        ] {
+            let guide = client.call(json!({"op":"describe","operation":operation}))?;
+            assert_eq!(guide["fields"], fields);
+            assert_eq!(guide["example"]["op"], operation);
+        }
         let notes = client.call(json!({"op":"describe","operation":"notes"}))?;
+        assert_eq!(notes["example"]["clip"], "midi.1");
         assert_eq!(notes["example"]["set"]["hit"], guide["playlist"]["note"]);
-        assert_eq!(notes["fields"], json!(["clip", "set", "remove"]));
+        assert_eq!(
+            notes["fields"],
+            json!(["clip", "instrument", "set", "remove"])
+        );
+        assert_eq!(notes["example"]["instrument"], "snare");
         let listen = client.call(json!({"op":"describe","operation":"listen"}))?;
         assert_eq!(listen, commands["listen"]);
+        assert_eq!(
+            listen["arguments"]["properties"]["windows"]["items"]["properties"]["instrument"]
+                ["type"],
+            "string"
+        );
         assert!(client
             .call(json!({"op":"describe","operation":"unknown"}))
             .is_err());
@@ -496,13 +525,14 @@ fn cli_and_mcp_build_a_song_from_the_empty_project() -> Result<()> {
     for op in [
         "add_track",
         "track",
+        "connect",
+        "graph_position",
         "solo",
         "delete_track",
         "clone_track",
         "move_track",
         "move_playlist_track",
         "group_tracks",
-        "send",
         "add_automation",
         "automation_curve",
         "automation_clip",
@@ -511,6 +541,9 @@ fn cli_and_mcp_build_a_song_from_the_empty_project() -> Result<()> {
         "instrument",
         "load_sample",
         "sampler",
+        "add_pattern",
+        "place_pattern",
+        "delete_pattern",
         "add_clip",
         "notes",
         "clip",
@@ -525,6 +558,8 @@ fn cli_and_mcp_build_a_song_from_the_empty_project() -> Result<()> {
         "group_clips",
         "merge_clips",
         "import",
+        "audio_source",
+        "place_audio",
         "add_effect",
         "replace_effect",
         "move_effect",
@@ -536,17 +571,35 @@ fn cli_and_mcp_build_a_song_from_the_empty_project() -> Result<()> {
         assert!(described["playlist"][op].is_string(), "{op}");
     }
     let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
-    assert!(text(&described["session"]).contains("one instrument track named Sampler"));
+    assert!(text(&described["session"]).contains("no instruments"));
     assert!(text(&described["playlist"]["model"]).contains("kind (instrument, audio or bus)"));
+    assert!(text(&described["playlist"]["model"]).contains("one cable per destination"));
+    assert!(text(&described["playlist"]["model"]).contains("free lanes for every song"));
+    assert!(text(&described["playlist"]["model"]).contains("F8 to open the Routing graph"));
+    assert!(text(&described["playlist"]["model"]).contains("Right-click a cable to disconnect it"));
+    assert!(text(&described["playlist"]["model"]).contains("sweep across cables"));
+    let model = text(&described["playlist"]["model"]);
+    assert!(model.contains("Double-click a card or its placement"));
+    assert!(text(&described["playlist"]["import"]).contains("source:true"));
+    assert!(model.contains("Master followed by the buses in track order"));
+    assert!(model.contains("Add an insert in the Mixer or the Routing graph"));
+    assert!(model.contains("Outputs > Add insert creates an insert"));
+    assert!(model.contains("keeping existing cables"));
+    assert!(text(&described["playlist"]["connect"]).contains("new_insert"));
+    assert!(text(&described["playlist"]["add_track"]).contains("defaults to the name Insert"));
+    assert!(model.contains("several rack instruments, each with its own notes"));
+    assert!(model.contains("F6 to focus the Instrument rack in the piano roll"));
+    assert!(model.contains("F7 to open the MIDI clip editor"));
+    assert!(model.contains("piano roll sidebar"));
+    assert!(model.contains("Instruments without notes in this clip appear dimmed"));
+    assert!(text(&described["playlist"]["notes"]).contains("Use any rack instrument directly"));
+    assert!(text(&described["playlist"]["add_clip"]).contains("Omit track"));
     assert!(text(&described["playlist"]["clips"]).contains("linked copy that shares the notes"));
     let new = cli.call(json!({"op":"new","path":path,"bpm":120}))?;
-    assert_eq!(
-        new["score"]["tracks"],
-        json!({"sampler":{"kind":"instrument","name":"Sampler","position":0}})
-    );
+    assert_eq!(new["score"]["tracks"], json!({}));
     assert_eq!(
         new["score"]["playlist"],
-        json!({"samplers":{"sampler":{}},"patterns":{},"placements":{},"markers":{}})
+        json!({"samplers":{},"patterns":{},"placements":{},"markers":{}})
     );
     assert_eq!(new["score"]["instruments"], json!({}));
     assert_eq!(new["frames"], BAR);
@@ -554,10 +607,22 @@ fn cli_and_mcp_build_a_song_from_the_empty_project() -> Result<()> {
     let mut receipts = vec![];
     let r = &mut receipts;
     let v = gesture(
+        &mut cli,
+        r,
+        json!({"op":"add_track","kind":"instrument"}),
+        &new,
+    )?;
+    assert_eq!(v["id"], "sampler");
+    assert_eq!(
+        v["score"]["tracks"],
+        json!({"sampler":{"kind":"instrument","name":"Sampler","position":0}})
+    );
+    assert_eq!(v["score"]["playlist"]["samplers"], json!({"sampler":{}}));
+    let v = gesture(
         &mut mcp,
         r,
         json!({"op":"add_track","kind":"instrument","file":bass_wav}),
-        &new,
+        &v,
     )?;
     assert_eq!(v["id"], "sub-bass");
     assert_eq!(
@@ -789,9 +854,13 @@ fn cli_and_mcp_build_a_song_from_the_empty_project() -> Result<()> {
         json!({"op":"delete_clip","clip":"sub-bass.3"}),
         &v,
     )?;
-    assert!(v["score"]["playlist"]["patterns"]
+    assert!(v["score"]["playlist"]["placements"]
         .get("sub-bass.3")
         .is_none());
+    assert_eq!(
+        v["score"]["playlist"]["patterns"]["sub-bass.3"]["name"],
+        "Turn"
+    );
     let v = gesture(&mut cli, r, json!({"op":"delete_track","track":"clap"}), &v)?;
     assert!(v["score"]["tracks"].get("clap").is_none());
     assert!(v["score"]["playlist"]["samplers"].get("clap").is_none());
@@ -859,7 +928,7 @@ fn cli_and_mcp_build_a_song_from_the_empty_project() -> Result<()> {
             "itself",
         ),
         (
-            json!({"op":"send","track":"low-end","to":"low-end"}),
+            json!({"op":"connect","track":"low-end","to":"low-end"}),
             "itself",
         ),
         (
@@ -950,12 +1019,12 @@ fn cli_and_mcp_refuse_the_removed_and_earlier_operations() -> Result<()> {
         "pattern",
         "split_pattern",
         "clone_pattern",
-        "delete_pattern",
         "place",
         "make_unique",
         "insert",
         "solo_insert",
         "route_insert",
+        "send",
         "insert_eq",
         "insert_mixer_tracks",
         "delete_mixer_tracks",
@@ -1007,7 +1076,9 @@ fn cli_and_mcp_refuse_the_removed_and_earlier_operations() -> Result<()> {
         }
     }
     for (cmd, field) in [
+        (json!({"op":"delete_pattern","clip":"kick.1"}), "clip"),
         (json!({"op":"notes","pattern":"kick.1","set":{}}), "pattern"),
+        (json!({"op":"connect","track":"kick","send":"room"}), "send"),
         (
             json!({"op":"move_clip","placement":"kick.8","tick":0}),
             "placement",
@@ -1079,8 +1150,9 @@ fn two_processes_one_playlist() -> Result<()> {
     let new = cli.call(json!({"op":"new","path":path,"playlist":true,"bpm":120}))?;
     let opened = mcp.call(json!({"op":"open","path":path}))?;
     assert_eq!(new["digest"], opened["digest"]);
-    let sampler =
-        mcp.call(json!({"op":"load_sample","track":"sampler","file":wav,"token":new["token"]}))?;
+    let sampler = mcp.call(
+        json!({"op":"add_track","kind":"instrument","id":"sampler","file":wav,"token":new["token"]}),
+    )?;
     assert_eq!(sampler["score"]["clips"], json!({}));
     let placed =
         cli.call(json!({"op":"import","path":wav,"start":48000,"token":sampler["token"]}))?;
@@ -1860,6 +1932,621 @@ impl Turns {
     }
 }
 
+fn new_playlist(path: &std::path::Path) -> Result<(Turns, Value)> {
+    let mut t = Turns {
+        clients: [Caller::start(false)?, Caller::start(true)?],
+        step: 0,
+        receipts: vec![],
+    };
+    let song = t.clients[0].call(json!({"op":"new","path":path,"bpm":120}))?;
+    t.clients[1].call(json!({"op":"open","path":path}))?;
+    Ok((t, song))
+}
+
+fn drum_clip(path: &std::path::Path) -> Result<(Turns, Value)> {
+    let (mut t, mut song) = new_playlist(path)?;
+    for name in ["Kick", "Snare"] {
+        let file = path.parent().unwrap().join(format!("{name}.wav"));
+        fixture::write_sound(&file, name)?;
+        song = t.go(
+            json!({"op":"add_track","kind":"instrument","file":file}),
+            &song,
+        )?;
+    }
+    let clip = t.go(json!({"op":"add_clip","track":"kick","tick":0}), &song)?;
+    let base = t.go(
+        json!({"op":"notes","clip":"kick.1","set":{
+            "hit":{"tick":0,"duration":240,"pitch":60,"velocity":110}
+        }}),
+        &clip,
+    )?;
+    Ok((t, base))
+}
+
+#[test]
+fn cli_and_mcp_edit_place_and_reuse_a_pattern_outside_the_timeline() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("patterns.phlp");
+    let (mut t, song) = new_playlist(&path)?;
+    let file = dir.path().join("Kick.wav");
+    fixture::write_sound(&file, "Kick")?;
+    let song = t.go(
+        json!({"op":"add_track","kind":"instrument","file":file}),
+        &song,
+    )?;
+    let added = t.go(json!({"op":"add_pattern","id":"riff"}), &song)?;
+    assert_eq!(added["id"], "riff");
+    let named = t.go(
+        json!({"op":"clip","clip":"midi/riff","name":"Intro","color":"#70CEAB"}),
+        &added,
+    )?;
+    let notes = t.go(
+        json!({"op":"notes","clip":"midi/riff","instrument":"kick","set":{
+            "first":{"tick":0,"duration":240,"pitch":60,"velocity":110},
+            "last":{"tick":7680,"duration":240,"pitch":60,"velocity":100}
+        }}),
+        &named,
+    )?;
+    let routed = t.go(
+        json!({"op":"connect","track":"midi/riff","from":"master","new_insert":"Intro"}),
+        &notes,
+    )?;
+    let source = t.go(
+        json!({"op":"graph_position","track":"midi/riff","x":70,"y":90}),
+        &routed,
+    )?;
+    assert_eq!(source["frames"], song["frames"]);
+    assert_eq!(
+        source["score"]["playlist"]["patterns"]["riff"]["track"],
+        "kick"
+    );
+    assert!(t
+        .fresh(&path, &source, 2400)?
+        .iter()
+        .flatten()
+        .all(|v| *v == 0.));
+    let refresh = t.clients[1].call(json!({"op":"refresh"}))?;
+    let pages = &refresh["song"]["pages"];
+    assert_eq!(pages["clips"], json!([]));
+    assert_eq!(pages["bounds"], json!({}));
+    assert_eq!(pages["miniatures"], json!({}));
+    let pattern = &pages["unplaced"][0];
+    assert_eq!(pattern["id"], "midi/riff");
+    assert_eq!(pattern["name"], "Intro");
+    assert_eq!(pattern["color"], "#70CEAB");
+    assert_eq!(pattern["tick"], 0);
+    assert_eq!(pattern["length"], 11520);
+    assert_eq!(pattern["instruments"], json!(["kick"]));
+    assert_eq!(pattern["notes"], 2);
+    assert_eq!(pages["midi_sources"][0]["outputs"][0]["bus"], "intro");
+    let request =
+        json!({"text":"Soften the ending","selection":{"clip":"midi/riff","events":["last"]}});
+    let handoff = philoop_agent::harness::task(&path, &source, &request)?;
+    assert!(handoff.get("frames").is_none());
+    philoop_agent::harness::verify_request(&path, &handoff)?;
+    let listen = t.clients[1].call(json!({"op":"listen","token":source["token"],
+        "arguments":{"windows":[{"clip":"midi/riff","event":"first","after":2400}]}}))?;
+    assert_eq!(listen["content"].as_array().unwrap().len(), 1);
+    let info: Value = serde_json::from_str(listen["content"][0]["text"].as_str().unwrap())?;
+    assert_eq!(info["missing"], true);
+    for mut bad in [
+        json!({"op":"place_pattern","pattern":"riff"}),
+        json!({"op":"place_pattern","pattern":"riff","tick":0,"row":501}),
+        json!({"op":"place_pattern","pattern":"midi/riff","tick":0}),
+    ] {
+        bad["token"] = source["token"].clone();
+        assert!(t.clients[0].call(bad).is_err());
+    }
+    let first = t.go(
+        json!({"op":"place_pattern","pattern":"riff","tick":0,"id":"intro","row":7}),
+        &source,
+    )?;
+    assert_eq!(first["id"], "intro");
+    assert_eq!(first["score"]["playlist"]["placements"]["intro"]["row"], 7);
+    assert!(first["score"]["playlist"]["patterns"]["riff"]
+        .get("track")
+        .is_none());
+    assert!(t
+        .fresh(&path, &first, 2400)?
+        .iter()
+        .flatten()
+        .any(|v| *v != 0.));
+    assert!(philoop_agent::harness::task(&path, &first, &request).is_err());
+    assert!(t.clients[1]
+        .call(json!({"op":"delete_pattern","pattern":"riff","token":first["token"]}))
+        .is_err());
+    let linked = t.go(
+        json!({"op":"place_pattern","pattern":"riff","tick":11520}),
+        &first,
+    )?;
+    let refresh = t.clients[0].call(json!({"op":"refresh"}))?;
+    let pages = &refresh["song"]["pages"];
+    assert_eq!(pages["unplaced"], json!([]));
+    assert_eq!(pages["midi_sources"].as_array().unwrap().len(), 1);
+    assert_eq!(pages["clips"].as_array().unwrap().len(), 2);
+    assert!(pages["clips"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|clip| clip["linked"] == true));
+    let once = t.go(json!({"op":"delete_clip","clip":"intro"}), &linked)?;
+    let gone = t.go(json!({"op":"delete_clip","clip":linked["id"]}), &once)?;
+    assert_eq!(gone["score"], source["score"]);
+    let saved = t.clients[1].call(json!({"op":"open","path":path}))?;
+    assert_eq!(saved["score"], source["score"]);
+    let deleted = t.go(json!({"op":"delete_pattern","pattern":"riff"}), &saved)?;
+    let refresh = t.clients[0].call(json!({"op":"refresh"}))?;
+    assert_eq!(refresh["song"]["pages"]["unplaced"], json!([]));
+    assert_eq!(refresh["song"]["pages"]["midi_sources"], json!([]));
+    let restored = t.clients[1]
+        .call(json!({"op":"undo","token":deleted["token"],"checked":saved["digest"]}))?;
+    assert_eq!(restored["score"], source["score"]);
+    Ok(())
+}
+
+#[test]
+fn unassigned_clips_can_be_routed_and_linked_before_the_first_instrument() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("empty.phlp");
+    let (mut t, empty) = new_playlist(&path)?;
+    let clip = t.go(json!({"op":"add_clip","tick":0,"name":"Intro"}), &empty)?;
+    assert_eq!(clip["id"], "midi.1");
+    let place = &clip["score"]["playlist"]["placements"]["midi.1"];
+    assert!(place.get("track").is_none());
+    assert_eq!(place["row"], 1);
+    let refreshed = t.clients[0].call(json!({"op":"refresh"}))?;
+    let pages = &refreshed["song"]["pages"];
+    assert_eq!(pages["tracks"], json!([]));
+    assert_eq!(pages["clips"][0]["track"], "");
+    assert_eq!(pages["clips"][0]["instruments"], json!([]));
+    assert_eq!(pages["clips"][0]["name"], "Intro");
+    assert_eq!(pages["clips"][0]["length"], 3840);
+    let node = &pages["midi_sources"][0];
+    assert_eq!(node["id"], "midi/midi.1");
+    assert!(node["instrument"].is_null());
+    assert_eq!(
+        node["outputs"],
+        json!([{"bus":"backing","name":"Master","gain":1.0,"pre":false}])
+    );
+    let routed = t.go(
+        json!({"op":"connect","track":"midi/midi.1","from":"master","new_insert":"Drums"}),
+        &clip,
+    )?;
+    let linked = t.go(
+        json!({"op":"duplicate_clip","clip":"midi.1","id":"repeat","linked":true}),
+        &routed,
+    )?;
+    let file = dir.path().join("Kick.wav");
+    fixture::write_sound(&file, "Kick")?;
+    let voice = t.go(
+        json!({"op":"add_track","kind":"instrument","file":file}),
+        &linked,
+    )?;
+    let selection = json!({"clip":"repeat","instrument":"kick"});
+    let task = philoop_agent::harness::task(
+        &path,
+        &voice,
+        &json!({"text":"Write a kick part","track":"kick","selection":selection}),
+    )?;
+    assert_eq!(task["selection"], selection);
+    let mut notes = json!({"op":"notes","clip":"repeat","set":{
+        "hit":{"tick":0,"duration":240,"pitch":60,"velocity":110}
+    }});
+    let mut premature = notes.clone();
+    premature["token"] = voice["token"].clone();
+    assert!(t.clients[0].call(premature).is_err());
+    assert!(t
+        .fresh(&path, &voice, 2400)?
+        .iter()
+        .flatten()
+        .all(|s| *s == 0.));
+    notes["instrument"] = json!("kick");
+    let played = t.go(notes, &voice)?;
+    let reopened = t.clients[1].call(json!({"op":"open","path":path}))?;
+    assert_eq!(reopened["score"], played["score"]);
+    let refreshed = t.clients[1].call(json!({"op":"refresh"}))?;
+    let pages = &refreshed["song"]["pages"];
+    assert_eq!(pages["midi_sources"].as_array().unwrap().len(), 1);
+    assert_eq!(pages["midi_sources"][0]["outputs"][0]["bus"], "drums");
+    let placements = pages["clips"].as_array().unwrap();
+    assert_eq!(placements.len(), 2);
+    for clip in placements {
+        assert_eq!(clip["track"], "kick");
+        assert_eq!(clip["instruments"], json!(["kick"]));
+        assert_eq!(clip["notes"], 1);
+    }
+    assert!(t
+        .fresh(&path, &reopened, 2400)?
+        .iter()
+        .flatten()
+        .any(|s| *s != 0.));
+    Ok(())
+}
+
+#[test]
+fn outputs_add_creates_a_distinct_insert_and_keeps_the_other_cables_in_one_edit() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("outputs.phlp");
+    let (mut t, base) = drum_clip(&path)?;
+    let first = t.go(json!({"op":"add_track","kind":"bus"}), &base)?;
+    assert_eq!(first["id"], "insert");
+    assert_eq!(first["score"]["tracks"]["insert"]["name"], "Insert");
+    let routed = t.go(
+        json!({"op":"connect","track":"kick","to":"insert","gain":0.25,"pre":true}),
+        &first,
+    )?;
+    let added = t.go(
+        json!({"op":"connect","track":"kick","new_insert":"Insert"}),
+        &routed,
+    )?;
+    assert_eq!(added["id"], "insert-2");
+    let tracks = &added["score"]["tracks"];
+    assert_eq!(tracks["insert-2"]["name"], "Insert");
+    assert_eq!(tracks["insert-2"]["kind"], "bus");
+    assert_eq!(
+        tracks["kick"]["outputs"],
+        json!({"backing":1.0,"insert":0.25,"insert-2":1.0})
+    );
+    assert_eq!(tracks["kick"]["pre_outputs"], json!(["insert"]));
+    let undone = t.clients[1]
+        .call(json!({"op":"undo","token":added["token"],"checked":routed["digest"]}))?;
+    assert_eq!(undone["score"], routed["score"]);
+    Ok(())
+}
+
+#[test]
+fn cli_and_mcp_route_by_bus_id_and_save_the_routing_graph() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("routing.phlp");
+    let (mut t, base) = drum_clip(&path)?;
+    let original = render(&path, &base, 2400)?;
+    let route = json!({"op":"connect","track":"kick","from":"master","new_insert":"Drum Mix"});
+    let routed = t.go(route.clone(), &base)?;
+    assert_eq!(routed["id"], "drum-mix");
+    let tracks = &routed["score"]["tracks"];
+    assert_eq!(
+        tracks.as_object().unwrap().len(),
+        base["score"]["tracks"].as_object().unwrap().len() + 1
+    );
+    assert_eq!(tracks["kick"]["outputs"], json!({"drum-mix":1.0}));
+    assert_eq!(tracks["drum-mix"]["name"], "Drum Mix");
+    assert!(tracks["drum-mix"].get("insert").is_none());
+    assert!(t.fresh(&path, &routed, 2400)? == original);
+    let undone =
+        t.clients[1].call(json!({"op":"undo","token":routed["token"],"checked":base["digest"]}))?;
+    assert_eq!(undone["score"], base["score"]);
+    let routed = t.go(route, &undone)?;
+    let bus = t.go(
+        json!({"op":"add_track","kind":"bus","id":"room","name":"Room","at":0}),
+        &routed,
+    )?;
+    assert_eq!(bus["id"], "room");
+    let via = t.go(
+        json!({"op":"connect","track":"drum-mix","from":"backing","to":"room"}),
+        &bus,
+    )?;
+    assert_eq!(via["id"], "room");
+    let same = t.clients[0]
+        .call(json!({"op":"connect","track":"drum-mix","to":"room","token":via["token"]}))?;
+    assert_eq!(same["id"], "room");
+    assert_eq!(same["changed"], false);
+    let sent = t.go(
+        json!({"op":"connect","track":"kick","to":"room","gain":0.5}),
+        &via,
+    )?;
+    let mix = t.fresh(&path, &sent, 2400)?;
+    assert!(mix != original);
+    let moved = t.go(
+        json!({"op":"graph_position","track":"room","x":-75.5,"y":40}),
+        &sent,
+    )?;
+    let placed = t.go(
+        json!({"op":"graph_position","track":"master","x":260,"y":-10}),
+        &moved,
+    )?;
+    assert!(t.fresh(&path, &placed, 2400)? == mix);
+    let reopened = t.clients[1].call(json!({"op":"open","path":path}))?;
+    assert_eq!(reopened["score"], placed["score"]);
+    let view = t.clients[1].call(json!({"op":"refresh"}))?;
+    let pages = &view["song"]["pages"];
+    assert_eq!(
+        pages["score"]["playlist"]["graph_positions"],
+        json!({"room":[-75.5,40.0],"backing":[260.0,-10.0]})
+    );
+    let strips = pages["tracks"].as_array().unwrap();
+    let buses: Vec<_> = strips.iter().filter(|row| row["kind"] == "bus").collect();
+    assert_eq!(buses.len(), 2);
+    assert!(strips.iter().all(|row| row.get("insert").is_none()));
+    assert_eq!(buses[0]["id"], "room");
+    let bus = buses[1];
+    assert_eq!(bus["id"], "drum-mix");
+    assert_eq!(
+        bus["outputs"],
+        json!([{"bus":"room","name":"Room","gain":1.0,"pre":false}])
+    );
+    assert_eq!(bus["strip"]["inputs"], json!(["kick"]));
+    for mut invalid in [
+        json!({"op":"add_track","kind":"bus","insert":37}),
+        json!({"op":"add_track","kind":"instrument","insert":23}),
+        json!({"op":"connect","track":"room","insert":37}),
+        json!({"op":"connect","track":"room","to":"drum-mix"}),
+        json!({"op":"connect","track":"kick","new_insert":37}),
+        json!({"op":"connect","track":"kick","new_insert":" "}),
+        json!({"op":"connect","track":"kick","new_insert":"Return","remove":true}),
+        json!({"op":"connect","track":"kick"}),
+        json!({"op":"connect","track":"kick","new_insert":"Return","to":"room"}),
+        json!({"op":"connect","track":"kick","gain":2.0,"to":"room"}),
+        json!({"op":"track","track":"kick","output":"master"}),
+        json!({"op":"graph_position","track":"room","x":1}),
+        json!({"op":"graph_position","track":"kick","x":1000001,"y":0}),
+    ] {
+        invalid["token"] = placed["token"].clone();
+        assert!(t.clients[0].call(invalid.clone()).is_err(), "{invalid}");
+    }
+    let clear = t.go(json!({"op":"graph_position","track":"master"}), &placed)?;
+    assert_eq!(clear["score"], moved["score"]);
+    let clear = t.go(json!({"op":"graph_position","track":"room"}), &clear)?;
+    assert_eq!(clear["score"], sent["score"]);
+    let direct = t.go(
+        json!({"op":"connect","track":"kick","from":"drum-mix","to":"master"}),
+        &clear,
+    )?;
+    assert_eq!(direct["id"], "backing");
+    assert_eq!(
+        direct["score"]["tracks"]["kick"]["outputs"],
+        json!({"backing":1.0,"room":0.5})
+    );
+    let direct = t.go(
+        json!({"op":"connect","track":"drum-mix","from":"room","to":"backing"}),
+        &direct,
+    )?;
+    assert_eq!(direct["id"], "backing");
+    assert_eq!(
+        direct["score"]["tracks"]["drum-mix"]["outputs"],
+        json!({"backing":1.0})
+    );
+    Ok(())
+}
+
+#[test]
+fn a_master_cable_can_move_with_its_level_tap_and_automation_then_disconnect() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("cables.phlp");
+    let (mut t, base) = drum_clip(&path)?;
+    let post = render(&path, &base, 2400)?;
+    let pre = t.go(
+        json!({"op":"connect","track":"kick","to":"master","pre":true,"gain":0.5}),
+        &base,
+    )?;
+    assert_eq!(
+        pre["score"]["tracks"]["kick"]["outputs"],
+        json!({"backing":0.5})
+    );
+    let down = t.go(json!({"op":"track","track":"kick","gain":0.0}), &pre)?;
+    let half = t.fresh(&path, &down, 2400)?;
+    assert!(half.iter().any(|sample| sample[0].abs() > 0.001));
+    assert!(half
+        .iter()
+        .zip(&post)
+        .all(|(a, b)| *a == [b[0] * 0.5, b[1] * 0.5]));
+    let automated = t.go(
+        json!({"op":"automation","track":"kick","parameter":"output:backing","lane":{"points":[[0,0.1],[60,1.0]]}}),
+        &down,
+    )?;
+    let before = t.fresh(&path, &automated, 2400)?;
+    assert!(before != half);
+    let moved = t.go(
+        json!({"op":"connect","track":"kick","from":"master","new_insert":"Parallel"}),
+        &automated,
+    )?;
+    let kick = &moved["score"]["tracks"]["kick"];
+    assert_eq!(kick["outputs"], json!({"parallel":0.5}));
+    assert_eq!(kick["pre_outputs"], json!(["parallel"]));
+    let lanes = &moved["score"]["playlist"]["automation"]["kick"];
+    assert_eq!(
+        lanes["output:parallel"],
+        automated["score"]["playlist"]["automation"]["kick"]["output:backing"]
+    );
+    assert!(lanes.get("output:backing").is_none());
+    assert!(t.fresh(&path, &moved, 2400)? == before);
+    let disconnected = t.go(
+        json!({"op":"connect","track":"kick","to":"parallel","remove":true}),
+        &moved,
+    )?;
+    assert_eq!(
+        disconnected["score"]["tracks"]["kick"]["outputs"],
+        json!({})
+    );
+    assert!(disconnected["score"]["playlist"]["automation"]["kick"]
+        .get("output:parallel")
+        .is_none());
+    let reopened = t.clients[0].call(json!({"op":"open","path":path}))?;
+    assert!(t
+        .fresh(&path, &reopened, 2400)?
+        .iter()
+        .all(|f| *f == [0., 0.]));
+    let undo = t.clients[1]
+        .call(json!({"op":"undo","token":reopened["token"],"checked":moved["digest"]}))?;
+    assert_eq!(undo["score"], moved["score"]);
+    assert!(t.fresh(&path, &undo, 2400)? == before);
+    Ok(())
+}
+
+#[test]
+fn cli_and_mcp_list_only_instruments_with_notes_across_linked_clips() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("selection.phlp");
+    let (mut t, base) = drum_clip(&path)?;
+    let original = render(&path, &base, 2400)?;
+    let note = json!({"tick":0,"duration":240,"pitch":60,"velocity":100});
+    let both = t.go(
+        json!({"op":"notes","clip":"kick.1","instrument":"snare",
+        "set":{"hit":note}}),
+        &base,
+    )?;
+    let linked = t.go(
+        json!({"op":"duplicate_clip","clip":"kick.1","linked":true}),
+        &both,
+    )?;
+    let pages = t.clients[1].call(json!({"op":"refresh"}))?;
+    for clip in pages["song"]["pages"]["clips"].as_array().unwrap() {
+        assert_eq!(clip["instruments"], json!(["kick", "snare"]));
+        assert_eq!(clip["notes"], 2);
+    }
+    let snare = t.go(
+        json!({"op":"notes","clip":"kick.1","remove":["hit"]}),
+        &linked,
+    )?;
+    let pages = t.clients[0].call(json!({"op":"refresh"}))?;
+    assert_eq!(
+        pages["song"]["pages"]["clips"][0]["instruments"],
+        json!(["snare"])
+    );
+    let one = render(&path, &snare, 2400)?;
+    assert!(one.iter().flatten().any(|v| *v != 0.));
+    assert!(one != original);
+    let silent = t.go(
+        json!({"op":"notes","clip":linked["id"],"instrument":"snare","remove":["hit"]}),
+        &snare,
+    )?;
+    assert_eq!(
+        silent["score"]["playlist"]["placements"],
+        linked["score"]["playlist"]["placements"]
+    );
+    assert!(render(&path, &silent, 2400)?
+        .iter()
+        .flatten()
+        .all(|v| *v == 0.));
+    let saved = t.clients[1].call(json!({"op":"open","path":path}))?;
+    let pattern = &saved["score"]["playlist"]["patterns"]["kick.1"];
+    assert!(pattern.get("instruments").is_none());
+    assert_eq!(pattern["events"], json!({}));
+    assert!(pattern.get("parts").is_none());
+    let projection = t.clients[1].call(json!({"op":"refresh"}))?;
+    let pages = &projection["song"]["pages"];
+    assert_eq!(pages["clips"].as_array().unwrap().len(), 2);
+    for clip in pages["clips"].as_array().unwrap() {
+        assert_eq!(clip["track"], "kick");
+        assert_eq!(clip["instruments"], json!([]));
+        assert_eq!(clip["notes"], 0);
+        assert_eq!(pages["miniatures"][clip["id"].as_str().unwrap()], json!([]));
+    }
+    let listen = t.clients[0].call(json!({"op":"listen","token":saved["token"],
+        "arguments":{"windows":[{"clip":"kick.1","instrument":"snare","event":"hit","after":2400}]}}))?;
+    let info: Value = serde_json::from_str(listen["content"][0]["text"].as_str().unwrap())?;
+    assert_eq!(info["missing"], true);
+    let restored = t.go(
+        json!({"op":"notes","clip":"kick.1","instrument":"snare","set":{"hit":note}}),
+        &saved,
+    )?;
+    assert_eq!(restored["score"], snare["score"]);
+    assert_eq!(render(&path, &restored, 2400)?, one);
+    let undo = t.clients[1]
+        .call(json!({"op":"undo","token":restored["token"],"checked":saved["digest"]}))?;
+    assert_eq!(undo["score"], saved["score"]);
+    Ok(())
+}
+
+#[test]
+fn cli_and_mcp_edit_hear_and_restore_independent_parts_of_one_midi_clip() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("parts.phlp");
+    let (mut t, base) = drum_clip(&path)?;
+    let first = render(&path, &base, 2400)?;
+    let extra = json!({"tick":4800,"duration":240,"pitch":62,"velocity":90});
+    let both = t.go(
+        json!({"op":"notes","clip":"kick.1","instrument":"snare",
+        "set":{"hit":extra}}),
+        &base,
+    )?;
+    let pattern = &both["score"]["playlist"]["patterns"]["kick.1"];
+    assert_eq!(
+        pattern["events"],
+        base["score"]["playlist"]["patterns"]["kick.1"]["events"]
+    );
+    assert_eq!(pattern["parts"]["snare"]["hit"]["tick"], 4800);
+    assert_eq!(both["frames"], 192000);
+    let mixed = render(&path, &both, 122400)?;
+    assert!(first.iter().flatten().any(|&v| v != 0.));
+    assert_eq!(&mixed[..2400], first);
+    assert!(mixed[120000..].iter().flatten().any(|&v| v != 0.));
+
+    let mut reopened = Caller::start(false)?;
+    let saved = reopened.call(json!({"op":"open","path":path}))?;
+    assert_eq!(saved["score"], both["score"]);
+    let projection = reopened.call(json!({"op":"refresh"}))?;
+    let pages = &projection["song"]["pages"];
+    assert_eq!(pages["clips"].as_array().unwrap().len(), 1);
+    assert_eq!(pages["clips"][0]["track"], "kick");
+    assert_eq!(pages["clips"][0]["instruments"], json!(["kick", "snare"]));
+    assert_eq!(pages["clips"][0]["parts"], json!(["snare"]));
+    assert_eq!(pages["clips"][0]["notes"], 2);
+    assert_eq!(
+        pages["miniatures"]["kick.1"],
+        json!([[0, 6000, 60], [120000, 126000, 62]])
+    );
+
+    let selection = json!({"clip":"kick.1","instrument":"snare","events":["hit"]});
+    let task = philoop_agent::harness::task(
+        &path,
+        &saved,
+        &json!({"text":"Soften the snare","track":"snare","selection":selection}),
+    )?;
+    philoop_agent::harness::verify_request(&path, &task)?;
+    assert_eq!(task["selection"], selection);
+    let heard = t.clients[1].call(json!({"op":"listen","token":both["token"],
+    "arguments":{"windows":[
+        {"clip":"kick.1","event":"hit","after":2400},
+        {"clip":"kick.1","event":"hit","instrument":"snare","after":2400}
+    ]}}))?;
+    for (index, start) in [(0, 0), (2, 120000)] {
+        let info: Value = serde_json::from_str(heard["content"][index]["text"].as_str().unwrap())?;
+        assert_eq!(info["frames"], json!([start, start + 2400]));
+        assert_eq!(
+            heard["content"][index + 1]["data"],
+            STANDARD.encode(philoop_agent::listen::wav(
+                48000,
+                &mixed[start..start + 2400],
+                true
+            )?)
+        );
+    }
+    for instrument in [
+        json!("unknown"),
+        json!("master"),
+        json!(""),
+        json!(7),
+        Value::Null,
+    ] {
+        assert!(reopened
+            .call(json!({"op":"notes","token":both["token"],"clip":"kick.1",
+            "instrument":instrument,"set":{"hit":extra}}))
+            .is_err());
+    }
+    assert_eq!(
+        reopened.call(json!({"op":"inspect"}))?["token"],
+        both["token"]
+    );
+
+    let linked = t.go(
+        json!({"op":"duplicate_clip","clip":"kick.1","linked":true}),
+        &both,
+    )?;
+    let removed = t.go(
+        json!({"op":"notes","clip":linked["id"],"instrument":"snare",
+        "remove":["hit"]}),
+        &linked,
+    )?;
+    assert_eq!(
+        removed["score"]["playlist"]["patterns"],
+        base["score"]["playlist"]["patterns"]
+    );
+    let undo =
+        reopened.call(json!({"op":"undo","token":removed["token"],"checked":linked["digest"]}))?;
+    assert_eq!(undo["score"], linked["score"]);
+    Ok(())
+}
+
 #[test]
 fn every_track_and_clip_operation_works_through_cli_and_mcp() -> Result<()> {
     const BAR: u64 = fixture::BAR_FRAMES;
@@ -1927,22 +2614,28 @@ fn every_track_and_clip_operation_works_through_cli_and_mcp() -> Result<()> {
     assert_eq!(tracks(&v)["hat"]["output"], "drums");
     let v = t.go(json!({"op":"add_track","kind":"bus","name":"Verb"}), &v)?;
     assert_eq!(v["id"], "verb");
-    let v = t.go(json!({"op":"send","track":"keys","to":"verb"}), &v)?;
-    assert_eq!(tracks(&v)["keys"]["sends"], json!({"verb":1.0}));
+    let v = t.go(json!({"op":"connect","track":"keys","to":"verb"}), &v)?;
+    assert_eq!(
+        tracks(&v)["keys"]["outputs"],
+        json!({"backing":1.0,"verb":1.0})
+    );
     let v = t.go(
-        json!({"op":"send","track":"keys","to":"verb","gain":0.5,"pre":true}),
+        json!({"op":"connect","track":"keys","to":"verb","gain":0.5,"pre":true}),
         &v,
     )?;
-    assert_eq!(tracks(&v)["keys"]["sends"], json!({"verb":0.5}));
-    assert_eq!(tracks(&v)["keys"]["pre_sends"], json!(["verb"]));
+    assert_eq!(
+        tracks(&v)["keys"]["outputs"],
+        json!({"backing":1.0,"verb":0.5})
+    );
+    assert_eq!(tracks(&v)["keys"]["pre_outputs"], json!(["verb"]));
     let v = t.go(json!({"op":"track","track":"verb","output":"drums"}), &v)?;
     assert_eq!(tracks(&v)["verb"]["output"], "drums");
     t.fresh(&path, &v, 2 * FAST_BAR)?;
     let v = t.go(
-        json!({"op":"send","track":"keys","to":"verb","remove":true}),
+        json!({"op":"connect","track":"keys","to":"verb","remove":true}),
         &v,
     )?;
-    assert!(tracks(&v)["keys"].get("sends").is_none());
+    assert_eq!(tracks(&v)["keys"]["outputs"], json!({"backing":1.0}));
     let v = t.go(
         json!({"op":"track_eq","track":"keys","band":1,"db":6.0,"hz":1200.0}),
         &v,
@@ -2103,7 +2796,10 @@ fn every_track_and_clip_operation_works_through_cli_and_mcp() -> Result<()> {
     let v = t.go(json!({"op":"merge_clips","clips":["keys.5","keys.6"]}), &v)?;
     assert_eq!(v["id"], "keys.12");
     let list = &v["score"]["playlist"];
-    assert!(list["placements"].get("keys.5").is_none() && list["patterns"].get("keys.6").is_none());
+    for id in ["keys.5", "keys.6"] {
+        assert!(list["placements"].get(id).is_none());
+        assert_eq!(list["patterns"][id]["track"], "keys");
+    }
     assert_eq!(
         list["placements"]["keys.12"],
         json!({"pattern":"keys.12","tick":15360,"track":"keys"})
@@ -2116,7 +2812,11 @@ fn every_track_and_clip_operation_works_through_cli_and_mcp() -> Result<()> {
         10
     );
     let v = t.go(json!({"op":"delete_clip","clip":"keys.7"}), &v)?;
-    assert!(v["score"]["playlist"]["patterns"].get("keys.7").is_none());
+    assert!(v["score"]["playlist"]["placements"].get("keys.7").is_none());
+    assert_eq!(
+        v["score"]["playlist"]["patterns"]["keys.7"]["track"],
+        "keys"
+    );
     let v = t.go(json!({"op":"import","path":wav,"start":FAST_BAR}), &v)?;
     assert_eq!(
         (v["id"].clone(), v["track"].clone()),
@@ -2214,7 +2914,10 @@ fn places(v: &Value) -> Vec<String> {
         .unwrap()
         .into_iter()
         .map(|(id, row)| {
-            let parent = row.output.map(|bus| format!("{bus}/")).unwrap_or_default();
+            let parent = row
+                .parent()
+                .map(|bus| format!("{bus}/"))
+                .unwrap_or_default();
             format!("{parent}{id}:{}", row.position)
         })
         .collect()
@@ -2289,7 +2992,20 @@ fn cli_and_mcp_draw_before_linking_automation_to_multiple_targets() -> Result<()
         json!({"op":"automation_curve","id":"1","remove":true}),
         &cleared,
     )?;
-    assert_eq!(deleted["score"], song["score"]);
+    let mut expected = song["score"].clone();
+    for placement in expected["playlist"]["placements"]
+        .as_object_mut()
+        .unwrap()
+        .values_mut()
+    {
+        let original_lane = ["kick", "snare", "hat", "keys"]
+            .iter()
+            .position(|id| placement["track"] == *id)
+            .unwrap()
+            + 1;
+        placement["row"] = json!(original_lane);
+    }
+    assert_eq!(deleted["score"], expected);
     Ok(())
 }
 
@@ -2393,10 +3109,15 @@ fn cli_and_mcp_move_automation_rows_independently_without_changing_the_mix() -> 
     );
     let projection = t.clients[0].call(json!({"op":"refresh"}))?;
     assert_eq!(projection["song"]["pages"]["playlist_order"], list["order"]);
-    assert_eq!(
-        list["automation"],
-        before["score"]["playlist"]["automation"]
-    );
+    for (track, key, row) in [("drums", "pan", 8), ("backing", "gain", 9)] {
+        let clip = &list["automation"][track][key]["clips"][0];
+        assert_eq!(clip["row"], row);
+        assert_eq!(clip["tick"], 0);
+        assert_eq!(
+            clip["source"]["points"],
+            before["score"]["playlist"]["automation"][track][key]["points"]
+        );
+    }
     assert_eq!(song["score"]["tracks"], before["score"]["tracks"]);
     assert_eq!(render(&path, &song, 24000)?, sound);
     let moved = t.go(

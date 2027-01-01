@@ -196,13 +196,19 @@ impl Studio {
         self.settings = Some(settings);
         if let Some(layout) = saved.get("windows") {
             match serde_json::from_value(layout.clone()) {
-                Ok(editor::WorkspaceLayout { windows, bottom }) => {
+                Ok(editor::WorkspaceLayout {
+                    windows,
+                    bottom,
+                    rack_width,
+                }) => {
                     self.editor.windows = windows;
                     self.editor.bottom = bottom;
+                    self.editor.rack_width = rack_width;
                 }
                 Err(_) => {
                     self.editor.windows = Default::default();
                     self.editor.bottom = Default::default();
+                    self.editor.rack_width = None;
                     self.remember_layout();
                 }
             }
@@ -567,8 +573,14 @@ impl Studio {
                 }
             } else if modifiers.is_none() && !repeat {
                 match key {
-                    Key::F7 => self.toggle_pane(editor::Pane::PianoRoll),
-                    Key::F9 => self.toggle_pane(editor::Pane::Mixer),
+                    Key::F6 if s.pages.is_some() => self.show_instrument_rack(),
+                    Key::F7 => {
+                        if let Some(d) = &s.pages {
+                            self.toggle_midi_editor(d);
+                        }
+                    }
+                    Key::F8 if s.pages.is_some() => self.toggle_window(windows::Win::Routing),
+                    Key::F9 => self.toggle_mixer(),
                     Key::F2 => {
                         if let Some(d) = &s.pages {
                             self.context_rename(d);
@@ -649,6 +661,24 @@ impl Studio {
             "Waiting for edits to save. Close again when finished."
         } else {
             "Waiting for the current task. Close again when it finishes."
+        }
+    }
+
+    fn project_label(&self, song: &Song) -> String {
+        if self.dirty() {
+            format!("{}*", song.title)
+        } else {
+            song.title.clone()
+        }
+    }
+
+    fn sync_window_title(&self, ctx: &Context) {
+        let title = match &self.song {
+            Some(song) => format!("{} - Philoop", self.project_label(song)),
+            None => "Philoop".to_owned(),
+        };
+        if ctx.input(|i| i.viewport().title.as_ref() != Some(&title)) {
+            ctx.send_viewport_cmd(ViewportCommand::Title(title));
         }
     }
 
@@ -748,6 +778,7 @@ impl Studio {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
         self.end_input(ctx);
+        self.sync_window_title(ctx);
         self.autosave_sessions(ctx);
         if ctx.input(|i| i.viewport().close_requested()) {
             self.stop_for_close();

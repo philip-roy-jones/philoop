@@ -158,6 +158,12 @@ fn all_imports_respect_a_busy_save_and_retry() -> Result<()> {
         fs::write(&kick, listen::wav(48000, &[[0.5; 2]; 2048], false)?)?;
         let mut desk = Desk::default();
         let mut v = desk.request(&json!({"op":"new","path":path}), false)?;
+        if !matches!(op, "import" | "add_track") {
+            v = desk.request(
+                &json!({"op":"add_track","kind":"instrument","token":v["token"]}),
+                false,
+            )?;
+        }
         if op == "replace_effect" {
             v=desk.request(&json!({"op":"add_effect","track":"sampler","slot":1,"kind":"lowpass","token":v["token"]}),false)?;
         }

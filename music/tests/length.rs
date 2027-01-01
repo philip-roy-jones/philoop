@@ -1,5 +1,5 @@
 use anyhow::Result;
-use philoop_music::{length, project, render, Output, Registry, Session, Stop};
+use philoop_music::{length, playlist::Playlist, project, render, Output, Registry, Session, Stop};
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -430,7 +430,7 @@ fn a_saved_copy_shrinks_back_to_the_recording_under_it() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (bed, files) = recording(dir.path(), 4 * BAR)?;
     let score = playlist(
-        json!({"keys":{"name":"Keys","events":{"a":event(0, 240)}}}),
+        json!({"keys":{"name":"Keys","track":"bell","events":{"a":event(0, 240)}}}),
         json!({}),
         json!({}),
     );
@@ -440,18 +440,21 @@ fn a_saved_copy_shrinks_back_to_the_recording_under_it() -> Result<()> {
         json!({"op":"create","project":bed,"files":files,"score":score}),
     )?;
     assert_eq!(v["frames"], 4 * BAR);
-    let longer = edit(
-        &db,
-        &v,
-        json!([{"path":["playlist","placements","p"],"value":{"pattern":"keys","tick":76800,"track":"bell"}}]),
-    )?;
+    let (_, edits) =
+        Playlist::read(&v["score"])?.place_pattern_edits("keys", Some("p"), 76800, None)?;
+    let longer = edit(&db, &v, json!(edits))?;
     assert_eq!(longer["frames"], 21 * BAR);
     let copy = dir.path().join("copy.phlp");
     let copied = philoop_music::copy_workspace(&db, &copy)?;
     for (db, v) in [(&db, &longer), (&copy, &copied)] {
         let name = db.file_name().unwrap().to_string_lossy();
         assert_eq!(v["frames"], 21 * BAR, "{name}");
-        let shorter = edit(db, v, json!([{"path":["playlist","placements","p"]}]))?;
+        let cuts = Playlist::read(&v["score"])?.delete_clip_edits("p")?;
+        let shorter = edit(db, v, json!(cuts))?;
+        assert_eq!(
+            shorter["score"]["playlist"]["patterns"]["keys"]["track"],
+            "bell"
+        );
         assert_eq!(shorter["frames"], 4 * BAR, "{name}");
         assert_eq!(lengths(db)?, [4 * BAR; 3], "{name}");
     }

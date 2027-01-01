@@ -75,6 +75,10 @@ impl Studio {
             windows.is_visible(win)
                 && pages.is_some_and(|d| {
                     let spec = match win {
+                        Win::MidiClip
+                        | Win::AudioClip(_)
+                        | Win::AutomationClip(_)
+                        | Win::Routing => return false,
                         Win::Instrument(id) => &d.score["instruments"][id],
                         Win::Effect(id) => &d.score["effects"][id],
                     };

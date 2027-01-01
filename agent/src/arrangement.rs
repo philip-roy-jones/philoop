@@ -1,8 +1,6 @@
 use super::*;
 use music::automation::ClipEdit;
-use music::playlist::{
-    self, EqChange, Instrument, Kind, NewTrack, Note, Playlist, Sampler, Track, TrackChange,
-};
+use music::playlist::{self, EqChange, Instrument, NewTrack, Note, Playlist, Sampler, TrackChange};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) const SLOTS: usize = playlist::FX_SLOTS;
@@ -10,14 +8,6 @@ pub(crate) const EFFECTS: [&str; 2] = ["gain", "lowpass"];
 
 pub(crate) fn key(name: &str, fallback: &str, taken: impl Fn(&str) -> bool) -> String {
     playlist::slug_id(name, fallback, taken)
-}
-
-pub(crate) fn empty(score: &mut Value) -> Result<()> {
-    let mut list = Playlist::default();
-    list.samplers.insert("sampler".into(), Sampler::empty());
-    score["tracks"]["sampler"] = serde_json::to_value(Track::new(Kind::Instrument, "Sampler", 0))?;
-    score["playlist"] = serde_json::to_value(list)?;
-    Ok(())
 }
 
 /// Lower one editor action into score paths while the original time units,
@@ -119,6 +109,12 @@ pub(crate) fn track_arg<'a>(cmd: &'a Value, key: &str) -> Result<&'a str> {
             .filter(|s| !s.is_empty())
             .with_context(|| format!("Name the {key} by its track ID, like \"kick\"")),
     }
+}
+
+pub(crate) fn instrument_arg(cmd: &Value) -> Result<Option<&str>> {
+    cmd.get("instrument")
+        .map(|_| track_arg(cmd, "instrument"))
+        .transpose()
 }
 
 fn playlist_row_arg(cmd: &Value) -> Result<String> {
@@ -326,6 +322,52 @@ impl ArrangementEdit {
                 }
                 Ok(Self::edit(edits, sound))
             }
+            "add_track" => {
+                ensure!(field(cmd, "kind")? == "bus", "Choose a bus track");
+                ensure!(
+                    INSTRUMENT_FIELDS.iter().all(|k| cmd.get(*k).is_none()),
+                    "Instruments go on instrument tracks. Import a recording onto an audio track."
+                );
+                Ok(Self::made(
+                    list()?.add_track_edits(
+                        score,
+                        id,
+                        name.unwrap_or("Insert"),
+                        NewTrack::Bus,
+                        opt(cmd, "at")?,
+                        opt::<String>(cmd, "output")?.as_deref(),
+                    )?,
+                    false,
+                ))
+            }
+            "connect" => {
+                let change = playlist::ConnectionChange {
+                    to: opt(cmd, "to")?,
+                    new_insert: opt(cmd, "new_insert")?,
+                    from: opt(cmd, "from")?,
+                    gain: opt(cmd, "gain")?,
+                    pre: opt(cmd, "pre")?,
+                    remove: opt(cmd, "remove")?.unwrap_or_default(),
+                };
+                Ok(Self::made(
+                    playlist::connect_edits(score, track_arg(cmd, "track")?, &change)?,
+                    sound,
+                ))
+            }
+            "graph_position" => {
+                let position = match (cmd.get("x"), cmd.get("y")) {
+                    (None, None) => None,
+                    (Some(x), Some(y)) => Some(
+                        serde_json::from_value(json!([x, y]))
+                            .context("Graph coordinates must be numbers")?,
+                    ),
+                    _ => bail!("Supply both x and y or omit both for automatic positioning"),
+                };
+                Ok(Self::edit(
+                    list()?.graph_position_edits(score, track_arg(cmd, "track")?, position)?,
+                    false,
+                ))
+            }
             "track" => {
                 let list = list()?;
                 let track = track_arg(cmd, "track")?;
@@ -407,18 +449,6 @@ impl ArrangementEdit {
                     sound,
                 ))
             }
-            "send" => {
-                let remove = opt::<bool>(cmd, "remove")?.unwrap_or(false);
-                let edits = playlist::send_edits(
-                    score,
-                    track_arg(cmd, "track")?,
-                    track_arg(cmd, "to")?,
-                    opt(cmd, "gain")?,
-                    opt(cmd, "pre")?,
-                    remove,
-                )?;
-                Ok(Self::edit(edits, sound))
-            }
             "add_automation" => {
                 let list = list()?;
                 let id = id
@@ -439,7 +469,13 @@ impl ArrangementEdit {
                     list.automation.get(owner).and_then(|lanes| lanes.get(key))
                 }
                 .with_context(|| format!("Unknown automation row {row}"))?;
-                let edit: ClipEdit = opt(cmd, "edit")?.context("Supply an automation clip edit")?;
+                let mut edit: ClipEdit =
+                    opt(cmd, "edit")?.context("Supply an automation clip edit")?;
+                if owner.is_empty() {
+                    if let ClipEdit::Duplicate { linked, .. } = &mut edit {
+                        *linked = true;
+                    }
+                }
                 let made = match &edit {
                     ClipEdit::Add { id, .. } => Some(id.clone()),
                     ClipEdit::Duplicate { new_id, .. } | ClipEdit::Slice { new_id, .. } => {
@@ -447,11 +483,18 @@ impl ArrangementEdit {
                     }
                     _ => None,
                 };
-                let next = lane.edit_clip(bar()?, edit)?;
-                let edits = if owner.is_empty() {
-                    list.curve_edits(score, key, Some(&next))?
+                let edits = if owner.is_empty()
+                    && matches!(edit, ClipEdit::Add { .. })
+                    && cmd["edit"].get("source").is_none()
+                {
+                    list.place_curve_edits(key, bar()?, edit)?
                 } else {
-                    list.automation_edits(score, owner, key, Some(&next))?
+                    let next = lane.edit_clip(bar()?, edit)?;
+                    if owner.is_empty() {
+                        list.curve_edits(score, key, Some(&next))?
+                    } else {
+                        list.automation_edits(score, owner, key, Some(&next))?
+                    }
                 };
                 Ok(Self {
                     edits,
@@ -461,6 +504,18 @@ impl ArrangementEdit {
             }
             op @ ("automation" | "automation_curve") => {
                 let remove = opt::<bool>(cmd, "remove")?.unwrap_or(false);
+                if let Some(source) = cmd.get("source") {
+                    ensure!(
+                        op == "automation_curve" && !remove && cmd.get("lane").is_none(),
+                        "Supply only the local curve source"
+                    );
+                    let lane = serde_json::from_value(source.clone())
+                        .context("Invalid automation source")?;
+                    return Ok(Self::edit(
+                        list()?.curve_source_edits(field(cmd, "id")?, bar()?, lane)?,
+                        false,
+                    ));
+                }
                 ensure!(
                     remove != cmd.get("lane").is_some(),
                     "Supply a complete automation lane or remove:true"
@@ -497,19 +552,65 @@ impl ArrangementEdit {
                     false,
                 ))
             }
+            "audio_source" => {
+                let track = track_arg(cmd, "track")?;
+                let list = list()?;
+                let mut source = list
+                    .audio_sources
+                    .get(track)
+                    .context("Load audio first")?
+                    .clone();
+                ensure!(
+                    ["gain", "pan", "speed", "reverse"]
+                        .iter()
+                        .any(|k| cmd.get(*k).is_some()),
+                    "Supply gain, pan, speed or reverse"
+                );
+                source.gain = opt(cmd, "gain")?.unwrap_or(source.gain);
+                source.pan = opt(cmd, "pan")?.unwrap_or(source.pan);
+                source.speed = opt(cmd, "speed")?.unwrap_or(source.speed);
+                source.reverse = opt(cmd, "reverse")?.unwrap_or(source.reverse);
+                Ok(Self::edit(
+                    list.audio_source_edits(score, clock, track, &source)?,
+                    sound,
+                ))
+            }
+            "place_audio" => Ok(Self::made(
+                list()?.place_audio_edits(
+                    score,
+                    clock.rate(),
+                    track_arg(cmd, "track")?,
+                    id,
+                    cmd["start"].as_u64().context("Expected a start frame")?,
+                    playlist::clip_row(cmd)?,
+                )?,
+                sound,
+            )),
+            "add_pattern" => Ok(Self::made(list()?.add_pattern_edits(id, name)?, false)),
+            "place_pattern" => Ok(Self::made(
+                list()?.place_pattern_edits(
+                    field(cmd, "pattern")?,
+                    id,
+                    cmd["tick"].as_u64().context("Expected a tick")?,
+                    playlist::clip_row(cmd)?,
+                )?,
+                sound,
+            )),
+            "delete_pattern" => Ok(Self::edit(
+                list()?.delete_pattern_edits(field(cmd, "pattern")?)?,
+                false,
+            )),
             "add_clip" => {
                 let tick = cmd["tick"].as_u64().context("Expected a tick")?;
-                Ok(Self::made(
-                    list()?.add_clip_edits(
-                        score,
-                        id,
-                        track_arg(cmd, "track")?,
-                        tick,
-                        opt(cmd, "length")?,
-                        name,
-                    )?,
-                    false,
-                ))
+                let length = opt(cmd, "length")?;
+                let list = list()?;
+                let clip = if cmd.get("track").is_some() {
+                    let track = track_arg(cmd, "track")?;
+                    list.add_clip_edits(score, id, track, tick, length, name)?
+                } else {
+                    list.add_empty_clip_edits(id, tick, length, name)?
+                };
+                Ok(Self::made(clip, false))
             }
             "notes" => {
                 let set: BTreeMap<String, Note> = opt(cmd, "set")?.unwrap_or_default();
@@ -519,7 +620,13 @@ impl ArrangementEdit {
                     "Supply notes to set or remove"
                 );
                 Ok(Self::edit(
-                    list()?.note_edits(field(cmd, "clip")?, &set, &remove)?,
+                    list()?.part_note_edits(
+                        score,
+                        field(cmd, "clip")?,
+                        instrument_arg(cmd)?,
+                        &set,
+                        &remove,
+                    )?,
                     sound,
                 ))
             }
@@ -696,18 +803,24 @@ pub const PLANNED: &[&str] = &[
     "arrange",
     "tempo",
     "track",
+    "connect",
+    "graph_position",
     "solo",
     "delete_track",
     "clone_track",
     "move_track",
     "move_playlist_track",
     "group_tracks",
-    "send",
     "automation",
     "add_automation",
     "automation_curve",
     "automation_clip",
     "track_eq",
+    "audio_source",
+    "place_audio",
+    "add_pattern",
+    "place_pattern",
+    "delete_pattern",
     "add_clip",
     "notes",
     "clip",
@@ -782,15 +895,16 @@ pub(crate) fn fields(op: &str) -> Option<&'static [&'static str]> {
             "swing_mix",
             "reset",
         ],
+        "connect" => &["track", "to", "new_insert", "from", "gain", "pre", "remove"],
+        "graph_position" => &["track", "x", "y"],
         "solo" => &["tracks"],
         "delete_track" => &["track"],
         "clone_track" => &["track", "id", "name"],
         "move_track" | "move_playlist_track" => &["track", "to"],
         "group_tracks" => &["tracks", "name", "id"],
-        "send" => &["track", "to", "gain", "pre", "remove"],
         "automation" => &["track", "parameter", "lane", "remove"],
         "add_automation" => &["id"],
-        "automation_curve" => &["id", "lane", "remove"],
+        "automation_curve" => &["id", "lane", "source", "remove"],
         "automation_clip" => &["track", "edit"],
         "link_automation" => &["id", "track", "parameter", "remove"],
         "track_eq" => &["track", "band", "db", "hz", "width", "eq", "reset"],
@@ -814,8 +928,13 @@ pub(crate) fn fields(op: &str) -> Option<&'static [&'static str]> {
             "swap_stereo",
             "invert_phase",
         ],
+        "audio_source" => &["track", "gain", "pan", "speed", "reverse"],
+        "place_audio" => &["track", "start", "row", "id"],
+        "add_pattern" => &["name", "id"],
+        "place_pattern" => &["pattern", "tick", "row", "id"],
+        "delete_pattern" => &["pattern"],
         "add_clip" => &["track", "tick", "length", "name", "id"],
-        "notes" => &["clip", "set", "remove"],
+        "notes" => &["clip", "instrument", "set", "remove"],
         "clip" => &["clip", "name", "color"],
         "duplicate_clip" => &["clip", "tick", "track", "linked", "id"],
         "unlink_clip" => &["clip", "id"],
@@ -1435,7 +1554,10 @@ impl Desk {
         ensure!(score.get("playlist").is_some(), "Expected a Playlist");
         let list = || Playlist::read(score);
         let root = path.parent().context("Missing song folder")?;
-        if PLANNED.contains(&op) || op == "link_automation" {
+        if PLANNED.contains(&op)
+            || op == "link_automation"
+            || (op == "add_track" && cmd["kind"] == "bus")
+        {
             let mut plan = if op == "link_automation" {
                 link_automation(root, view, cmd)?
             } else {
@@ -1443,7 +1565,11 @@ impl Desk {
                 ArrangementEdit::plan(score, &clock, cmd)?
             };
             if plan.edits.is_empty() {
-                return unchanged();
+                let mut result = unchanged()?;
+                if let Some(id) = plan.id {
+                    result["id"] = json!(id);
+                }
+                return Ok(result);
             }
             if matches!(op, "automation" | "link_automation")
                 && cmd["parameter"] == "sampler/normalize"
@@ -1489,7 +1615,7 @@ impl Desk {
                 let add = |name: &str, track: NewTrack| {
                     list.add_track_edits(score, id.as_deref(), name, track, at, output.as_deref())
                 };
-                let (track, base) = match field(cmd, "kind")? {
+                match field(cmd, "kind")? {
                     "instrument" => {
                         let sound = self.sound(view, cmd, root, rate)?;
                         let name = named.unwrap_or_else(|| sound.name.clone());
@@ -1500,16 +1626,15 @@ impl Desk {
                         result["id"] = json!(id);
                         return Ok(result);
                     }
-                    "audio" => (NewTrack::Audio, "Audio"),
-                    "bus" => (NewTrack::Bus, "Bus"),
+                    "audio" => {}
                     _ => bail!("Choose an instrument, audio or bus track"),
                 };
                 ensure!(
                     INSTRUMENT_FIELDS.iter().all(|k| cmd.get(*k).is_none()),
                     "Instruments go on instrument tracks. Import a recording onto an audio track."
                 );
-                let name = named.unwrap_or_else(|| playlist::numbered_name(score, base));
-                let (id, edits) = add(&name, track)?;
+                let name = named.unwrap_or_else(|| playlist::numbered_name(score, "Audio"));
+                let (id, edits) = add(&name, NewTrack::Audio)?;
                 let mut result = run(json!({"op":"edit","edits":edits}))?;
                 result["id"] = json!(id);
                 Ok(result)
@@ -1705,19 +1830,41 @@ pub(crate) fn audio_clip(
     score: &Value,
     track: Option<&str>,
     title: &str,
-    file: &str,
-    span: [u64; 2],
+    file: &Import,
+    song_rate: u32,
+    span: Option<[u64; 2]>,
 ) -> Result<(String, String, Vec<Value>)> {
     let list = Playlist::read(score)?;
     let take = take_name(score, title);
-    let id = key(title, "clip", |k| score["clips"].get(k).is_some());
     let (track, added) = match track {
         Some(track) => (track.to_owned(), vec![]),
         None => list.add_track_edits(score, None, title, NewTrack::Audio, None, None)?,
     };
     let next = music::project_edits(score, &added)?;
-    let mut edits = vec![json!({"path":["takes",take],"value":file})];
+    let mut edits = vec![json!({"path":["takes",take],"value":file.name})];
     edits.extend(added);
+    if span.is_none()
+        || (!list.audio_sources.contains_key(&track)
+            && !score["clips"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .any(|(_, c)| c["track"] == track))
+    {
+        let mut source = playlist::AudioSource::new(take.clone(), file.frames, file.rate);
+        if let Some(old) = list.audio_sources.get(&track) {
+            source.gain = old.gain;
+            source.pan = old.pan;
+            source.speed = old.speed;
+            source.reverse = old.reverse;
+        }
+        let clock = music::Clock::new(song_rate, u64::MAX, &next)?;
+        edits.extend(list.audio_source_edits(&next, &clock, &track, &source)?);
+    }
+    let Some(span) = span else {
+        return Ok((track.clone(), track, edits));
+    };
+    let id = key(title, "clip", |k| score["clips"].get(k).is_some());
     edits.extend(list.audio_clip_edits(&next, &id, &track, &take, json!(span))?);
     Ok((id, track, edits))
 }
@@ -1733,10 +1880,31 @@ fn imported_audio_appends_to_the_arrangement_or_reuses_an_existing_row() -> Resu
         "clips":{},
         "playlist":{"samplers":{"lead":{}},"order":["vox","lead"]}
     });
-    let (_, id, edits) = audio_clip(&score, None, "Intro", "Intro.wav", [0, 200])?;
+    let wav = |name: &str| Import {
+        file: None,
+        name: name.into(),
+        pin: String::new(),
+        frames: 200,
+        rate: 48000,
+    };
+    let (_, id, edits) = audio_clip(
+        &score,
+        None,
+        "Intro",
+        &wav("Intro.wav"),
+        48000,
+        Some([0, 200]),
+    )?;
     let added = music::project_edits(&score, &edits)?;
     assert_eq!(added["playlist"]["order"], json!(["vox", "lead", id]));
-    let (_, _, edits) = audio_clip(&added, Some("vox"), "Outro", "Outro.wav", [200, 400])?;
+    let (_, _, edits) = audio_clip(
+        &added,
+        Some("vox"),
+        "Outro",
+        &wav("Outro.wav"),
+        48000,
+        Some([200, 400]),
+    )?;
     let reused = music::project_edits(&added, &edits)?;
     assert_eq!(reused["playlist"]["order"], added["playlist"]["order"]);
     Ok(())
@@ -1778,19 +1946,4 @@ fn every_playlist_operation_is_planned_or_filed_once_with_its_fields() {
         assert!(fields("add_track").unwrap().contains(&k), "{k}");
         assert!(fields("instrument").unwrap().contains(&k), "{k}");
     }
-}
-
-#[test]
-fn the_empty_song_is_one_sampler_track() -> Result<()> {
-    let mut score = json!({"tempo":[[0,140]],"tracks":{}});
-    empty(&mut score)?;
-    assert_eq!(
-        score["tracks"],
-        json!({"sampler":{"kind":"instrument","name":"Sampler","position":0}})
-    );
-    assert_eq!(
-        score["playlist"],
-        json!({"samplers":{"sampler":{}},"patterns":{},"placements":{},"markers":{}})
-    );
-    Ok(())
 }

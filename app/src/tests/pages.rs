@@ -5,6 +5,13 @@ pub(super) mod motion;
 pub(super) fn open() -> Desktop {
     open_with(Output::Manual)
 }
+
+pub(super) fn show_rack(d: &mut Desktop) {
+    d.key(Key::F6, Modifiers::NONE);
+    pause(d);
+    assert!(d.app.editor.rack_rect.is_positive());
+}
+
 pub(super) fn open_with(output: Output) -> Desktop {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("test.phlp");
@@ -164,7 +171,7 @@ fn a_playlist_song_shows_its_tracks_and_clips() {
         assert_eq!(track.name, name);
         assert_eq!(track.index, i);
         assert!(track.instrument.as_ref().unwrap().sampler);
-        assert_eq!(track.output, "backing");
+        assert_eq!(track.outputs[0].bus, "backing");
     }
     assert_eq!(
         view.tracks[3].strip.effects,

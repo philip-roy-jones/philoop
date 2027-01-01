@@ -20,7 +20,7 @@ pub fn create(path: &Path, cmd: &Value) -> Result<()> {
     );
     let mut score = json!({"tempo":[[0,bpm]],"tracks":{},"takes":{},"clips":{},"regions":{},"instruments":{},"effects":{},"notes":{}});
     if playlist {
-        super::arrangement::empty(&mut score)?;
+        score["playlist"] = serde_json::to_value(music::playlist::Playlist::default())?;
     }
     music::project(
         path,

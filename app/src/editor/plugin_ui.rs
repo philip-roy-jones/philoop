@@ -42,14 +42,17 @@ pub(super) enum Target<'a> {
 }
 
 impl<'a> Target<'a> {
-    fn for_window(d: &'a Pages, win: &'a Win) -> Self {
-        match win {
+    fn for_window(d: &'a Pages, win: &'a Win) -> Option<Self> {
+        Some(match win {
+            Win::MidiClip | Win::AudioClip(_) | Win::AutomationClip(_) | Win::Routing => {
+                return None
+            }
             Win::Instrument(id) => Self::Track(id),
             Win::Effect(id) => Self::Effect {
                 id,
                 owner: effect_slot(d, id).map(|(track, _, _)| track),
             },
-        }
+        })
     }
 
     fn window(self) -> Win {
@@ -130,6 +133,7 @@ struct Released {
 impl Released {
     fn settle(self) {
         let (effect, id) = match &self.win {
+            Win::MidiClip | Win::AudioClip(_) | Win::AutomationClip(_) | Win::Routing => return,
             Win::Instrument(id) => (false, id),
             Win::Effect(id) => (true, id),
         };
@@ -525,7 +529,9 @@ impl Studio {
 
     fn open_pact_editor(&mut self, win: Win, d: &Pages, bundle: Arc<CachedBundle>) {
         let Some(editor) = &bundle.editor else { return };
-        let target = Target::for_window(d, &win);
+        let Some(target) = Target::for_window(d, &win) else {
+            return;
+        };
         let spec = target.spec(d);
         let pin = spec["bundle_pin"].as_str().unwrap_or_default();
         let view = bundle.view(spec);
@@ -811,7 +817,7 @@ impl Studio {
         let mut editors = std::mem::take(&mut self.editor.plugins.editors);
         let feedback = self.editor.plugins.feedback.clone();
         editors.retain(|win, (bundle, connection)| {
-            let target = Target::for_window(d, win);
+            let Some(target) = Target::for_window(d, win) else { return false };
             let id = target.id();
             let field = target.cmd_field();
             let effect = matches!(target, Target::Effect { .. });
