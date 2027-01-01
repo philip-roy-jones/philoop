@@ -1175,9 +1175,25 @@ fn a_queued_lane_change_cannot_target_a_clip_recreated_during_the_wait() {
     tx.send(first).unwrap();
     d.frame(vec![]);
     d.app.bridge.events = original;
-    d.wait(|s| !s.bridge.unsettled() && !s.pages.needs_refresh && !s.reloading);
+    d.wait(|s| !s.close_pending() && !s.pages.needs_refresh && !s.reloading);
     assert_eq!(d.app.unconfirmed.len(), 1);
     assert_eq!(data(&d).score["playlist"]["placements"]["keys.1"], clip);
+
+    let unconfirmed = d.app.unconfirmed.clone();
+    assert!(d.draw_frame(vec![], true));
+    assert!(d.app.dialog == Dialog::Recovery);
+    d.key(Key::Escape, Modifiers::NONE);
+    assert!(d.app.dialog == Dialog::None);
+
+    let before = token(&d);
+    click(&mut d, "hit-key2");
+    d.key(Key::Delete, Modifiers::NONE);
+    settle(&mut d, &before);
+    assert!(note(&d, "key2").is_none());
+    assert_eq!(data(&d).score["playlist"]["placements"]["keys.1"], clip);
+    assert_eq!(d.app.unconfirmed, unconfirmed);
+    assert!(d.draw_frame(vec![], true));
+    assert!(d.app.dialog == Dialog::Recovery);
 }
 
 #[test]
