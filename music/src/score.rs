@@ -280,7 +280,7 @@ impl PatternOutputs {
         if !has_pattern_outputs(raw) {
             return Ok(result);
         }
-        let list = crate::playlist::Playlist::read(raw)?;
+        let list = crate::playlist::Playlist::playing(raw)?;
         let step = |initial| Lane {
             mode: Mode::Step,
             points: vec![(0, initial)],
@@ -352,6 +352,7 @@ pub struct Score {
     pub silenced: BTreeSet<String>,
     /// Project panning law (Circular default for Playlist songs, Triangular for plain scores).
     pub pan_law: crate::mixer::PanLaw,
+    lanes: crate::playlist::Lanes,
     pub(crate) muted_clips: BTreeSet<String>,
     layout: Layout,
 }
@@ -395,9 +396,11 @@ pub(crate) fn visual(e: &Value) -> bool {
     }
     let seg = |i: usize| p.get(i).and_then(Value::as_str);
     match (seg(0), seg(1), p.len()) {
-        (Some("playlist"), Some("order"), 2) => true,
+        (Some("playlist"), Some("order"), 2) | (Some("playlist"), Some("picker"), 3) => true,
         (Some("playlist"), Some("markers" | "graph_positions"), 2..=3) => true,
-        (Some("playlist"), Some("patterns"), 4) => matches!(seg(3), Some("name" | "color")),
+        (Some("playlist"), Some("patterns" | "rows"), 4) => {
+            matches!(seg(3), Some("name" | "color"))
+        }
         (Some("playlist"), Some("placements"), 4) => seg(3) == Some("row"),
         (Some("clips"), Some(_), 3) => seg(2) == Some("row"),
         (Some("tracks"), Some(id), 3) => {
@@ -406,6 +409,13 @@ pub(crate) fn visual(e: &Value) -> bool {
         (Some("instruments" | "effects"), Some(_), 3) => seg(2) == Some("view"),
         _ => false,
     }
+}
+
+/// Display-only edits that can silence a clip, or let it play, while any lane
+/// is silent. Audio clips that change lanes update in place instead.
+pub(crate) fn changes_lane(e: &Value) -> bool {
+    let p = &e["path"];
+    p[0] == "playlist" && (p[1] == "order" || (p[1] == "placements" && p[3] == "row"))
 }
 
 pub(crate) fn routing(e: &Value) -> bool {
@@ -512,7 +522,7 @@ impl Score {
         let clock = Clock::new(rate, frames, &raw)?;
         let omitted_maps = ["notes", "clips"].map(|k| raw.get(k).is_none());
         let mut sampler_notes = Default::default();
-        let (muted_clips, automation) =
+        let (lanes, muted_clips, automation) =
             crate::playlist::expand(&mut raw, &clock, frames, &mut sampler_notes)?;
         let pattern_outputs = PatternOutputs::compile(&raw, &clock)?;
         let silenced = crate::mixer::silenced(&raw);
@@ -542,6 +552,7 @@ impl Score {
             output: data["output"].as_str().context("output")?.into(),
             silenced,
             pan_law,
+            lanes,
             muted_clips,
         })
     }
@@ -1164,6 +1175,7 @@ impl Score {
     fn swap(&mut self, edit: &Value, keys: &mut Keys) -> Result<Value> {
         ensure!(
             (supported(edit) || visual(edit) || routing(edit))
+                && !(self.lanes.any_silent() && changes_lane(edit))
                 && edit
                     .as_object()
                     .unwrap()
@@ -1200,6 +1212,10 @@ impl Score {
         } else {
             None
         };
+        let card = crate::playlist::is_card(p);
+        if card && edit.get("value").is_some() && self.raw["playlist"].get("picker").is_none() {
+            self.raw["playlist"]["picker"] = json!({});
+        }
         let mut parent = &mut self.raw;
         for segment in &p[..p.len() - 1] {
             parent = parent
@@ -1213,6 +1229,12 @@ impl Score {
         } else {
             Some(parent.remove(key).context("cannot remove missing key")?)
         };
+        if card && parent.is_empty() {
+            self.raw["playlist"]
+                .as_object_mut()
+                .unwrap()
+                .remove("picker");
+        }
         if kind == "tracks" && (p.len() == 2 || key == "solo") {
             self.silenced = crate::mixer::silenced(&self.raw);
         }
@@ -1221,10 +1243,14 @@ impl Score {
         }
         if kind == "clips" && self.raw.get("playlist").is_some() {
             let row = &self.raw[kind][id];
-            if row.is_object() && row["mute"] == true {
-                self.muted_clips.insert(id.into());
+            let muted = row.is_object() && (row["mute"] == true || self.lanes.silences_audio(row));
+            let changed = if muted {
+                self.muted_clips.insert(id.into())
             } else {
-                self.muted_clips.remove(id);
+                self.muted_clips.remove(id)
+            };
+            if changed && visual(edit) {
+                keys.insert((kind.into(), id.into()));
             }
         }
         let sep_changed = kind == "tracks"

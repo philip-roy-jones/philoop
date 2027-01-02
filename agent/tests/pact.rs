@@ -52,7 +52,7 @@ fn pact_automation_tracks_its_plugin_through_clone_reroute_and_replacement() -> 
     let cutoff = "instrument/filter/cutoff";
     let boost = "effect/gain-drive/drive/boost";
     let channel = |mode: &str, row: u16, source: Value| {
-        json!({"mode":mode,"bypass":false,"clips":[{
+        json!({"mode":mode,"clips":[{
             "id":"1","tick":0,"length":3840,"row":row,"mute":false,"offset":0,"source":source
         }]})
     };

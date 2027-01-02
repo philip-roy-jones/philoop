@@ -588,7 +588,7 @@ impl Routes {
             targets.insert(id.clone(), outputs.into_keys().collect());
         }
         if has_pattern_outputs(score) {
-            if let Ok(list) = crate::playlist::Playlist::read(score) {
+            if let Ok(list) = crate::playlist::Playlist::playing(score) {
                 for (id, changes) in pattern_timeline(&list) {
                     let Some(to) = targets.get_mut(id) else {
                         continue;

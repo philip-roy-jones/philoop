@@ -23,7 +23,6 @@ pub struct Lane {
     /// Optional exponential bend by starting tick. Zero is a straight segment.
     pub bends: BTreeMap<u64, f64>,
     pub mode: Mode,
-    pub bypass: bool,
     pub clips: Vec<AutomationClip>,
 }
 
@@ -141,13 +140,11 @@ impl Lane {
         } else {
             stroke.extend([left, right]);
         }
-        let bypass = self.bypass;
         if self.points.is_empty() {
             self.write(&stroke);
         } else {
             self.record(left.1, &stroke);
         }
-        self.bypass = bypass;
     }
 
     /// Replace just the intervals covered by this gesture. A loop wrap starts
@@ -167,7 +164,6 @@ impl Lane {
                 }
             }
             self.points.splice(start..end, latest);
-            self.bypass = false;
         }
     }
 
@@ -197,7 +193,7 @@ impl Lane {
         }
     }
 
-    /// The curve itself, even when bypassed. Hold both endpoints.
+    /// The curve at this tick. Hold both endpoints.
     pub fn value(&self, tick: u64) -> Option<f64> {
         (!self.points.is_empty()).then(|| {
             philoop_engine::automation::curved_value(
@@ -328,11 +324,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sorted_points_interpolate_and_hold_even_when_bypassed() {
-        let mut lane = Lane {
-            bypass: true,
-            ..Lane::default()
-        };
+    fn sorted_points_interpolate_and_hold() {
+        let mut lane = Lane::default();
         assert_eq!(lane.value(0), None);
         lane.set(1200, 1.);
         lane.set(240, 0.);
@@ -373,7 +366,6 @@ mod tests {
             let mut lane = Lane {
                 mode,
                 points: vec![(0, 0.5), (14, 1.), (23, 0.), (40, 0.5)],
-                bypass: true,
                 ..Lane::default()
             };
             lane.bend(0, 0.75);
@@ -385,7 +377,6 @@ mod tests {
             }
             lane.paint((20, 0.75), (12, 0.25), Some(4));
             lane.paint((12, 0.25), (12, 1.), Some(4));
-            assert!(lane.bypass);
             for tick in 0..=40 {
                 let expected = match tick {
                     8..=11 => 0.,
@@ -439,13 +430,12 @@ mod tests {
             points: (0..=9).map(|i| (i, 0.)).collect(),
             bends: BTreeMap::new(),
             mode: Mode::Step,
-            bypass: true,
             ..Lane::default()
         };
+        let original = lane.clone();
         lane.write(&[]);
-        assert!(lane.bypass);
+        assert_eq!(lane, original);
         lane.write(&[(6, 1.), (8, 1.), (1, 1.), (1, 0.5), (3, 1.)]);
-        assert!(!lane.bypass);
         assert_eq!(lane.mode, Mode::Step);
         assert_eq!(
             lane.points,
@@ -486,14 +476,12 @@ mod tests {
                 points: vec![(0, 0.), (8, 1.), (16, 0.)],
                 bends: BTreeMap::new(),
                 mode,
-                bypass: true,
                 ..Lane::default()
             };
             let mut lane = original.clone();
             lane.record(0.5, &[]);
             assert_eq!(lane, original);
             lane.record(0.5, &[(7, 0.), (11, 0.), (1, 1.), (3, 1.)]);
-            assert!(!lane.bypass);
             for tick in 0..=16 {
                 let expected = match tick {
                     1..=3 => Some(1.),

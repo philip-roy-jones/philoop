@@ -70,6 +70,7 @@ pub(crate) struct CopiedAudio {
 pub(crate) enum RenameTarget {
     Track(String),
     Clip(String),
+    Lane(u16),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -357,16 +358,19 @@ impl Studio {
         if let Some(target) = self.editor.rename.target.clone() {
             let mut open = true;
             let mut save = false;
-            let title = match &target {
-                RenameTarget::Clip(_) => "Rename, color clip",
-                RenameTarget::Track(_) => "Rename, color track",
+            let (title, unnamed) = match &target {
+                RenameTarget::Clip(_) => ("Rename, color clip", "Name".into()),
+                RenameTarget::Track(_) => ("Rename, color track", "Name".into()),
+                RenameTarget::Lane(n) => {
+                    ("Rename, color lane", philoop_music::playlist::lane_name(*n))
+                }
             };
             let modal =
                 crate::modal::Modal::new(Id::new("fl-rename-color"), title).show(ctx, |ui| {
                     let resp = ui.add(
                         TextEdit::singleline(&mut self.editor.rename.text)
                             .desired_width(220.)
-                            .hint_text("Name"),
+                            .hint_text(RichText::new(unnamed).color(QUIET)),
                     );
                     if self.editor.rename.focus {
                         resp.request_focus();
@@ -436,15 +440,20 @@ impl Studio {
             if save {
                 let text = self.editor.rename.text.trim().to_owned();
                 let color = self.editor.rename.color.clone();
-                if !text.is_empty() {
-                    match target {
-                        RenameTarget::Clip(id) => {
-                            self.edit(json!({"op":"clip","clip":id,"name":text,"color":color}));
-                        }
-                        RenameTarget::Track(id) => {
-                            self.edit(json!({"op":"track","track":id,"name":text,"color":color}));
-                        }
+                let edit = match target {
+                    RenameTarget::Lane(n) => {
+                        Some(json!({"op":"lane","row":n,"name":text,"color":color}))
                     }
+                    _ if text.is_empty() => None,
+                    RenameTarget::Clip(id) => {
+                        Some(json!({"op":"clip","clip":id,"name":text,"color":color}))
+                    }
+                    RenameTarget::Track(id) => {
+                        Some(json!({"op":"track","track":id,"name":text,"color":color}))
+                    }
+                };
+                if let Some(edit) = edit {
+                    self.edit(edit);
                 }
             }
             if !open {
@@ -657,6 +666,34 @@ impl Studio {
         self.editor.hint = Some(text.into());
     }
 
+    /// What a light does for a channel or lane that can be soloed.
+    fn solo_hint(&mut self, action: &str) {
+        let modifier = if cfg!(target_os = "macos") {
+            "Cmd"
+        } else {
+            "Ctrl"
+        };
+        self.hint(format!(
+            "{action}   Right-click solo   {modifier}+right-click add/remove"
+        ));
+    }
+
+    fn plus_button(&mut self, ui: &Ui, r: Rect, id: impl std::hash::Hash, action: &str) -> bool {
+        let button = target(ui, r, id).on_hover_text(action);
+        button.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), action));
+        let (fill, edge, ink) = if button.hovered() {
+            self.hint(action);
+            (rgb(0x34363e), DEFAULT_CLIP_COLOR, WHITE)
+        } else {
+            (rgb(0x212227), LINE, QUIET)
+        };
+        let p = ui.painter();
+        p.block(r, 2, fill);
+        p.outline(r, 2, edge);
+        p.label(r.center(), Align2::CENTER_CENTER, ph::PLUS, 22., ink);
+        button.clicked()
+    }
+
     pub(crate) fn focus(&mut self, focus: Focus) {
         self.editor.routing.follow_focus();
         self.editor.focus = focus;
@@ -760,7 +797,7 @@ impl Studio {
             Focus::Audio(id) => !view.audio.iter().any(|a| a.id == *id),
         };
         let rename_gone = match &self.editor.rename.target {
-            None => false,
+            None | Some(RenameTarget::Lane(_)) => false,
             Some(RenameTarget::Track(id)) => !exists(id),
             Some(RenameTarget::Clip(id)) => view.midi_clip(id).is_none(),
         };

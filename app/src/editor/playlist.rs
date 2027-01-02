@@ -11,10 +11,11 @@ use automation_clips as ac;
 use philoop_music::automation::ClipEdit;
 mod chooser;
 mod curve_editor;
+mod heads;
 mod lanes;
 mod rack;
 mod rows;
-use rows::{RowLayout, Rows};
+use rows::{card_step, move_card, move_instrument, rack_step, RowLayout, Rows};
 
 const HEADS: f32 = 82.;
 const LANES: usize = philoop_music::playlist::TRACKS;
@@ -915,7 +916,7 @@ impl Studio {
             self.playlist_cancel();
         }
         let items = self.playlist_items(d);
-        self.playlist_heads(ui, &v);
+        self.playlist_heads(ui, d, &v);
         self.playlist_grid(ui, s, d, &v, &items);
         self.rack_drag(ui, s, d, &v);
         self.playlist_ruler(ui, s, d, &v);
@@ -970,7 +971,7 @@ impl Studio {
         {
             if d.view.playlist_order.contains(&id) {
                 self.arm_channel(&id);
-                self.editor.playlist.rack.reveal_source = Some(id);
+                self.editor.playlist.rack.reveal = Some(format!("audio:{id}"));
             }
         }
         let st = &mut self.editor.playlist;
@@ -1486,6 +1487,7 @@ impl Studio {
                 .source(d, &item.pick)
                 .is_some_and(|t| t.strip.mute || !t.heard)
                 || clip_muted
+                || !d.lanes.heard(item.track)
             {
                 alpha *= 0.4;
             }
@@ -4311,33 +4313,6 @@ impl Studio {
         }
     }
 
-    fn playlist_heads(&mut self, ui: &Ui, v: &View) {
-        let corner = Rect::from_min_max(v.body.min, v.heads.right_top());
-        let p = ui.painter().with_clip_rect(v.heads);
-        ui.painter().block(corner, 0, HEADER);
-        p.block(v.heads, 0, PANEL);
-        p.rule(v.heads.right_top(), v.heads.right_bottom(), LINE);
-        ui.painter().label(
-            corner.left_center() + vec2(12., 0.),
-            Align2::LEFT_CENTER,
-            "Lanes",
-            12.,
-            QUIET,
-        );
-        for n in v.tracks() {
-            let r = v.header(n);
-            p.block(r, 2, HEADER);
-            p.label(
-                r.left_center() + vec2(10., 0.),
-                Align2::LEFT_CENTER,
-                &format!("Lane {n}"),
-                12.,
-                QUIET,
-            );
-            self.pages.probe(&format!("playlist-lane-{n}"), r.center());
-        }
-    }
-
     pub(super) fn playlist_instrument_menu(&mut self, ui: &mut Ui, track: Option<&str>) {
         let sampler = ui.button("Sampler");
         self.pages
@@ -4403,7 +4378,6 @@ impl Studio {
             self.edit(Edit::DeleteTrack(id));
             ui.close_menu();
         }
-        self.playlist_row_menu(ui, d, id);
     }
 
     fn playlist_ruler(&mut self, ui: &mut Ui, s: &Song, d: &Pages, v: &View) {
@@ -4887,9 +4861,15 @@ impl Studio {
             self.editor.playlist.tool = tool;
         }
         if pressed(Key::ArrowUp, alt_only) || pressed(Key::ArrowDown, alt_only) {
-            if let Some(id) = channel(self) {
-                self.playlist_move_track(d, &id, pressed(Key::ArrowDown, alt_only));
-            }
+            let down = pressed(Key::ArrowDown, alt_only);
+            let card = self.editor.playlist.rack.armed_card();
+            let edit = match &self.editor.focus {
+                Focus::Track(id) if d.score["tracks"][id]["kind"] == "instrument" => {
+                    rack_step(d, id, down)
+                }
+                _ => card.and_then(|card| card_step(d, &card, down)),
+            };
+            self.playlist_step(d, edit);
             return;
         }
         if self.editor.playlist.automation.focused {

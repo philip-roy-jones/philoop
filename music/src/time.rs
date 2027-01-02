@@ -88,22 +88,26 @@ pub(crate) fn initial_bpm(score: &Value) -> Result<f64> {
 }
 
 /// Lower a beat-domain tempo envelope to the same map used for grid drawing,
-/// MIDI, rendering and plugin transport. Keep the authored map for bypass.
+/// MIDI, rendering and plugin transport. The authored map applies when no clip plays.
 pub fn automated_tempo(score: &Value) -> Result<Option<Value>> {
     use crate::automation::{Lane, Mode};
-    use crate::playlist::PPQ;
+    use crate::playlist::{lanes_switched, Playlist, PPQ};
     let key = crate::parameter::Performance::Tempo.key();
-    let lane: Lane = if let Some(raw) = score["playlist"]["automation"]["backing"].get(key) {
+    let direct = score["playlist"]["automation"]["backing"].get(key);
+    let linked = || {
+        score["playlist"]["curves"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .any(|(_, curve)| curve["targets"].get("backing/tempo").is_some())
+    };
+    let lane: Lane = if let Some(raw) = direct.filter(|_| !lanes_switched(score)) {
         serde_json::from_value(raw.clone())?
-    } else if score["playlist"]["curves"]
-        .as_object()
-        .into_iter()
-        .flatten()
-        .any(|(_, curve)| curve["targets"].get("backing/tempo").is_some())
-    {
-        let list = crate::playlist::Playlist::read(score)?;
+    } else if direct.is_some() || linked() {
+        let mut list = Playlist::playing(score)?;
+        list.resolve_curves(score)?;
         let Some(lane) = list
-            .linked_lanes(score)?
+            .automation
             .get_mut("backing")
             .and_then(|m| m.remove(key))
         else {

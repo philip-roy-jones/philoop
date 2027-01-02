@@ -1,5 +1,5 @@
 use super::*;
-use music::playlist::{EqBand, Kind, PanLaw, Pattern, Playlist};
+use music::playlist::{EqBand, Kind, PanLaw, Pattern, Picker, Playlist};
 use philoop_engine::Wave;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -563,6 +563,9 @@ pub struct AudioClip {
 pub struct PlaylistView {
     /// Source IDs, direct owner/parameter lanes and /id curves in Playlist order.
     pub playlist_order: Vec<String>,
+    /// Each picker tab's cards from top to bottom.
+    #[serde(default)]
+    pub picker: Picker,
     /// Project tracks in tree order. The Mixer displays buses in this order after Master.
     pub tracks: Vec<TrackView>,
     /// Master's strip, always there.
@@ -714,6 +717,7 @@ impl PlaylistView {
         };
         let mut view = Self {
             playlist_order: list.playlist_order(&tree),
+            picker: list.picker(score, clock)?,
             pan_law: list.pan_law,
             swing: list.swing,
             master: strip("backing"),

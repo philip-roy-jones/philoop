@@ -1331,7 +1331,7 @@ fn play_probe(d: &mut Desktop) -> Value {
 }
 
 #[test]
-fn automation_follows_live_edits_bypass_and_undo_without_restarting() {
+fn automation_follows_live_edits_muting_and_undo_without_restarting() {
     let (mut d, x) = signal(false);
     let epoch = play_probe(&mut d);
     compare(&d.pull(512), &x[..512]);
@@ -1351,8 +1351,8 @@ fn automation_follows_live_edits_bypass_and_undo_without_restarting() {
     let t = token(&d);
     assert!(d
         .app
-        .edit(json!({"op":"automation","track":"probe","parameter":"gain",
-        "lane":{"points":[[0,0.0],[128,1.0]],"bypass":true}})));
+        .edit(json!({"op":"automation_clip","track":"probe/gain",
+        "edit":{"action":"mute","id":"1","mute":true}})));
     settle(&mut d, &t);
     compare(&d.pull(512), &x[1536..2048]);
     undo(&mut d);
@@ -1467,7 +1467,7 @@ fn automation_menu_shows_several_controls_on_one_track_and_on_master_without_wri
         right_click(&mut d, "mixer-pan-probe");
         click(&mut d, "automate");
         rack_envelopes(&mut d, &["probe/gain", "probe/pan"]);
-        assert!(at(&d, "rack-preview-probe/gain").y < at(&d, "rack-preview-probe/pan").y);
+        assert!(at(&d, "rack-preview-probe/pan").y < at(&d, "rack-preview-probe/gain").y);
     }
     let pan = at(&d, "mixer-pan-probe");
     d.motion(pan);
@@ -1582,7 +1582,7 @@ fn ordinary_mixer_adjustments_leave_automation_lanes_alone() {
 }
 
 #[test]
-fn edit_automation_reopens_live_and_bypassed_mixer_curves_without_changing_them() {
+fn edit_automation_reopens_live_and_muted_mixer_curves_without_changing_them() {
     let (mut d, _) = signal(false);
     d.app.editor.bottom.height = Some(320.);
     d.frame(vec![]);
@@ -1590,7 +1590,8 @@ fn edit_automation_reopens_live_and_bypassed_mixer_curves_without_changing_them(
         let old = token(&d);
         assert!(d.app.edit(
             json!({"op":"automation","track":"probe","parameter":parameter,
-            "lane":{"points":[[0,start],[960,end]],"bends":{"0":0.5},"bypass":parameter == "pan"}})
+            "lane":{"clips":[{"id":"1","tick":0,"length":960,"mute":parameter == "pan",
+                "source":{"points":[[0,start],[960,end]],"bends":{"0":0.5}}}]}})
         ));
         settle(&mut d, &old);
     }
@@ -1606,6 +1607,44 @@ fn edit_automation_reopens_live_and_bypassed_mixer_curves_without_changing_them(
     assert!(!d.app.automation_armed());
     assert_eq!(data(&d).playlist.automation, original);
     assert_eq!(token(&d), old);
+}
+
+#[test]
+fn a_fader_held_by_automation_moves_again_once_its_clips_are_muted() {
+    let (mut d, _) = signal(false);
+    edit(
+        &mut d,
+        json!({"op":"automation","track":"probe","parameter":"gain","lane":{"points":[[0,0.5]]}}),
+    );
+    let held = token(&d);
+    drag(&mut d, "mixer-fader-probe", vec2(0., 24.));
+    pause(&mut d);
+    assert_eq!(
+        d.app.status,
+        "Mute its automation clips or use Options > Record automation"
+    );
+    assert_eq!(token(&d), held);
+    let mut agent = philoop::Desk::default();
+    let song = agent
+        .request(&json!({"op":"open","path":d.workspace()}), false)
+        .unwrap();
+    agent
+        .request(
+            &json!({"op":"automation_clip","token":song["token"],"track":"probe/gain",
+                "edit":{"action":"mute","id":"1","mute":true}}),
+            false,
+        )
+        .unwrap();
+    settle(&mut d, &held);
+    let history = d.app.agent.history();
+    assert!(
+        history[0].ends_with("gain automation · 1 point · muted"),
+        "{history:?}"
+    );
+    let free = token(&d);
+    drag(&mut d, "mixer-fader-probe", vec2(0., 24.));
+    settle(&mut d, &free);
+    assert!(score(&d)["tracks"]["probe"]["gain"].as_f64().unwrap() < 1.);
 }
 
 #[test]

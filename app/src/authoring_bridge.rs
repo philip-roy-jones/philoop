@@ -1,7 +1,10 @@
 use crate::windows::Win;
 use eframe::egui::Context;
 pub use philoop::harness::{effort_label, valid_model_id};
-use philoop_music::{automation::Lane, playlist::Playlist};
+use philoop_music::{
+    automation::Lane,
+    playlist::{Lanes, Playlist},
+};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -101,7 +104,10 @@ fn grid<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Grid, D::Error> {
 #[serde(try_from = "PageProjection")]
 pub struct Pages {
     pub playlist: Playlist,
+    pub lanes: Lanes,
     linked_lanes: BTreeMap<String, BTreeMap<String, Lane>>,
+    /// The automation left to play while a Playlist lane is silent.
+    heard: Option<BTreeMap<String, BTreeMap<String, Lane>>>,
     pub clock: philoop_music::Clock,
     pub score: Value,
     pub view: philoop::PlaylistView,
@@ -129,9 +135,19 @@ impl Pages {
         view: philoop::PlaylistView,
     ) -> anyhow::Result<Self> {
         let playlist = Playlist::read(&score)?;
+        let lanes = playlist.lanes(&score)?;
+        let heard = if lanes.any_silent() {
+            let mut heard = playlist.clone().heard(&lanes);
+            heard.resolve_curves(&score)?;
+            Some(heard.automation)
+        } else {
+            None
+        };
         Ok(Self {
             linked_lanes: playlist.linked_lanes(&score)?,
             playlist,
+            lanes,
+            heard,
             score,
             clock,
             view,
@@ -142,6 +158,7 @@ impl Pages {
         self.playlist.automation.contains_key(track) || self.linked_lanes.contains_key(track)
     }
 
+    /// A control's saved automation, whether or not any of it plays.
     pub(crate) fn lane(&self, track: &str, key: &str) -> Option<&Lane> {
         let key = self.playlist.stored_parameter(track, key);
         self.playlist
@@ -149,6 +166,18 @@ impl Pages {
             .get(track)
             .and_then(|m| m.get(key))
             .or_else(|| self.linked_lanes.get(track)?.get(key))
+    }
+
+    /// The automation that holds a control now. Muted clips and silent
+    /// Playlist lanes let go of it.
+    pub(crate) fn playing(&self, track: &str, key: &str) -> Option<&Lane> {
+        match &self.heard {
+            Some(heard) => heard
+                .get(track)?
+                .get(self.playlist.stored_parameter(track, key)),
+            None => self.lane(track, key),
+        }
+        .filter(|lane| lane.active())
     }
 }
 

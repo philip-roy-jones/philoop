@@ -354,10 +354,7 @@ fn deleting_or_cloning_an_instrument_keeps_other_parts_playing_once() -> Result<
             &next.patterns["one"].events,
             list.patterns["one"].part("keys", other).unwrap()
         );
-        assert_eq!(
-            applied(&removed, &crate::difference(&removed, &score))?,
-            score
-        );
+        assert_eq!(undone(&removed, &score)?, score);
     }
     let mut mixed = score;
     mixed["playlist"]["placements"]["two"]["track"] = json!("kick");

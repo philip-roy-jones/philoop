@@ -103,7 +103,7 @@ fn automation_drafts_appear_in_the_picker_without_moving_instruments_or_clips() 
     assert!(!d.app.pages.probes.contains_key("automation-grid"));
     channel_action(&mut d, "kick", "pan", "remove");
     visible_automation(&mut d, &["kick/gain", "snare/pan"]);
-    assert!(at(&d, "rack-name-snare/pan").y > at(&d, "rack-name-kick/gain").y);
+    assert!(at(&d, "rack-name-snare/pan").y < at(&d, "rack-name-kick/gain").y);
     channel_action(&mut d, "kick", "gain", "remove");
     visible_automation(&mut d, &["snare/pan"]);
     d.key(Key::A, Modifiers::NONE);
@@ -371,8 +371,8 @@ fn automation_toggles_all_saved_lanes_and_reveals_one_without_hiding_the_rest() 
     let instruments = rack_positions(&mut d);
     assert!(instruments.windows(2).all(|pair| pair[0].y < pair[1].y));
     let channel_y = |id: &str| at(&d, &format!("rack-name-{id}")).y;
-    assert!(channel_y("kick/gain") < channel_y("kick/pan"));
-    assert!(channel_y("kick/pan") < channel_y("keys/gain"));
+    assert!(channel_y("keys/gain") < channel_y("kick/pan"));
+    assert!(channel_y("kick/pan") < channel_y("kick/gain"));
     d.frame(vec![Input::PointerGone]);
     pages::motion::Film("automation-tracks", 0).snap(&mut d, "");
     d.key(Key::A, Modifiers::NONE);
@@ -458,9 +458,9 @@ fn automation_lists_mixer_bus_and_source_lanes_even_when_nested_and_folded() {
         .editor
         .picker_rect
         .contains(at(&d, "rack-name-kick/gain")));
-    assert!(at(&d, "rack-name-kick/gain").y < at(&d, "rack-name-kick/pan").y);
+    assert!(at(&d, "rack-name-kick/pan").y < at(&d, "rack-name-kick/gain").y);
     assert_eq!(pan.y - gain.y, height);
-    assert!(at(&d, "rack-name-kit/gain").y > at(&d, "rack-name-kick/pan").y);
+    assert!(at(&d, "rack-name-kit/gain").y > at(&d, "rack-name-kick/gain").y);
     assert_eq!(
         at(&d, "rack-owner-kit/gain").x,
         at(&d, "rack-owner-kick/gain").x
@@ -478,13 +478,6 @@ fn automation_lists_mixer_bus_and_source_lanes_even_when_nested_and_folded() {
     assert_eq!(at(&d, "automation-grid-kit-gain"), bus);
     click(&mut d, "rack-owner-kick/pan");
     assert_eq!(d.app.editor.track, "kick");
-    let before = token(&d);
-    click(&mut d, "rack-bypass-kit/gain");
-    settle(&mut d, &before);
-    assert!(data(&d).playlist.automation["kit"]["gain"].bypass);
-    assert!(!data(&d).playlist.automation["kick"]["gain"].bypass);
-    undo(&mut d);
-    assert!(!data(&d).playlist.automation["kit"]["gain"].bypass);
 }
 
 #[test]
@@ -567,11 +560,7 @@ fn automation_selects_master_and_pan_copies_independent_lanes_and_disarms_on_clo
     let old = token(&d);
     channel_action(&mut d, "kick", "pan", "mode");
     settle(&mut d, &old);
-    let old = token(&d);
-    click(&mut d, "rack-bypass-kick/pan");
-    settle(&mut d, &old);
     let source = data(&d).playlist.automation["kick"]["pan"].clone();
-    assert!(source.bypass);
     assert_eq!(source.mode, philoop_music::automation::Mode::Step);
     channel_action(&mut d, "kick", "pan", "copy");
     visible_automation(&mut d, &["kick/pan"]);
@@ -722,15 +711,6 @@ fn automation_moves_with_the_arrangement_in_one_undo_step() {
 
 #[test]
 fn automation_reopens_the_selected_tracks_existing_curve() {
-    fn hover_bypass(d: &mut Desktop) -> Vec<String> {
-        d.motion(at(d, "rack-preview-kick/gain"));
-        d.pause();
-        d.motion(at(d, "rack-bypass-kick/gain"));
-        for _ in 0..40 {
-            d.frame(vec![]);
-        }
-        texts(d)
-    }
     let mut d = open();
     let t = token(&d);
     let points = json!([
@@ -757,32 +737,7 @@ fn automation_reopens_the_selected_tracks_existing_curve() {
     pages::motion::Film("fl-automation", 0).snap(&mut d, "");
     d.key(Key::A, Modifiers::NONE);
     d.key(Key::A, Modifiers::NONE);
-    let labels = hover_bypass(&mut d);
-    assert!(labels.iter().any(|s| s == "Bypass automation"));
-    assert_eq!(
-        light_and_solo_ring(&mut d, "rack-bypass-kick/gain"),
-        (true, false)
-    );
-    assert!(!labels.iter().any(|s| s == "On" || s == "Off"));
-    let t = token(&d);
-    click(&mut d, "rack-bypass-kick/gain");
-    settle(&mut d, &t);
-    let stored = &data(&d).score["playlist"]["automation"]["kick"]["gain"];
-    assert_eq!(stored["bypass"], true);
-    assert_eq!(stored["points"], points);
-    d.frame(vec![Input::PointerGone]);
-    pages::motion::Film("bypassed-automation", 0).snap(&mut d, "");
-    assert!(hover_bypass(&mut d)
-        .iter()
-        .any(|s| s == "Enable automation"));
-    assert_eq!(
-        light_and_solo_ring(&mut d, "rack-bypass-kick/gain"),
-        (false, false)
-    );
-    let t = token(&d);
-    click(&mut d, "rack-bypass-kick/gain");
-    settle(&mut d, &t);
+    automation_grid(&mut d, "kick", "gain");
     let lane = &data(&d).playlist.automation["kick"]["gain"];
-    assert!(!lane.bypass);
     assert_eq!(json!(lane.points), points);
 }

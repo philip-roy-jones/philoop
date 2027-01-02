@@ -345,7 +345,7 @@ fn parameters(root: &Path, view: &Value, cmd: &Value) -> Result<Value> {
         let lane = lanes
             .and_then(|lanes| lanes.get(&spec.key))
             .or_else(|| links?.get(&spec.key))
-            .map(|lane| json!({"mode":lane.mode,"bypass":lane.bypass}));
+            .map(|lane| json!({"mode":lane.mode}));
         entries[&spec.key] = json!({
             "name":control.name, "source":control.source, "group":spec.group,
             "base":control.base, "min":spec.min, "max":spec.max, "default":spec.default,

@@ -1,6 +1,8 @@
 use super::*;
 use crate::score::Score;
+mod lanes;
 mod parts;
+mod picker;
 mod routing;
 mod sources;
 
@@ -56,6 +58,14 @@ fn applied(score: &Value, edits: &[Value]) -> Result<Value> {
     Ok(next)
 }
 
+/// Undo replays what an edit changed, and never numbers a card that comes back.
+fn undone(after: &Value, before: &Value) -> Result<Value> {
+    let mut score = after.clone();
+    crate::workspace::apply(&mut score, &crate::difference(after, before))?;
+    load(&score)?;
+    Ok(score)
+}
+
 #[test]
 fn automation_keeps_future_pact_steps_live_across_mixer_edits() -> Result<()> {
     let mut song = studio();
@@ -73,7 +83,9 @@ fn automation_keeps_future_pact_steps_live_across_mixer_edits() -> Result<()> {
         before.event_changes(&after),
         Some([("automation".into(), "keys".into())].into())
     );
-    song["playlist"]["automation"]["keys"]["instrument/gain"]["bypass"] = json!(true);
+    song["playlist"]["automation"]["keys"]["instrument/gain"] = json!({"mode":"step","clips":[
+        {"id":"1","tick":0,"length":9600,"mute":true,"source":{"points":[[0,0.5],[9600,1.0]]}}
+    ]});
     assert!(after.event_changes(&load(&song)?).is_none());
     Ok(())
 }
@@ -82,7 +94,7 @@ fn automation_keeps_future_pact_steps_live_across_mixer_edits() -> Result<()> {
 fn automation_time_edits_hold_insertions_and_join_cuts_across_all_lanes() -> Result<()> {
     let mut score = studio();
     score["playlist"]["automation"] = json!({
-        "keys":{"gain":{"points":[[2,0.0],[6,1.0],[14,0.0]],"bends":{"2":1.0,"6":-0.4},"bypass":true}},
+        "keys":{"gain":{"points":[[2,0.0],[6,1.0],[14,0.0]],"bends":{"2":1.0,"6":-0.4}}},
         "backing":{"pan":{"points":[[2,-1.0],[6,1.0],[14,0.0]],"mode":"step"}}
     });
     let list = Playlist::read(&score)?;
@@ -98,7 +110,6 @@ fn automation_time_edits_hold_insertions_and_join_cuts_across_all_lanes() -> Res
                 let lane = &list.automation[track][parameter];
                 let after = &updated.automation[track][parameter];
                 assert_eq!(after.mode, lane.mode);
-                assert_eq!(after.bypass, lane.bypass);
                 for tick in 0..32 {
                     let old_tick = if tick < start {
                         tick
@@ -220,7 +231,9 @@ fn sampler_automation_follows_each_hit_of_linked_clips_and_keeps_the_manual_sett
     assert_eq!(second["sampler_swap"], true);
     assert_eq!(second["gain"], -2.);
     assert_eq!(live.authored(), score);
-    score["playlist"]["automation"]["kick"]["sampler/reverse"]["bypass"] = json!(true);
+    score["playlist"]["automation"]["kick"]["sampler/reverse"] = json!({"mode":"step","clips":[
+        {"id":"1","tick":0,"length":3840,"mute":true,"source":{"points":[[0,0],[3840,1]]}}
+    ]});
     let next = load(&score)?;
     let second = &next.raw["clips"]["@pattern/repeat/k"];
     assert_eq!(second["speed"], 2.);
@@ -977,7 +990,7 @@ fn moving_a_legacy_connection_keeps_its_automation_row_and_its_level() -> Result
             .map(|r| r.replace("send:verb", "output:drums"))
             .collect::<Vec<_>>()
     );
-    assert_eq!(applied(&moved, &crate::difference(&moved, &song))?, song);
+    assert_eq!(undone(&moved, &song)?, song);
     let mut conflict = song;
     conflict["playlist"]["automation"]["keys"]["output:verb"] = json!({"points":[[0,0.1]]});
     assert!(load(&conflict).is_err());
@@ -1641,14 +1654,14 @@ fn rack_moves_pin_only_affected_implicit_clip_rows_and_undo_together() -> Result
     song["clips"]["bed"] = json!({"take":"Kick","span":[0,12000],"track":"loop"});
     song["clips"]["echo"] = json!({"take":"Kick","span":[0,12000],"track":"loop","row":89});
     let mut live = load(&song)?;
-    let edits = Playlist::read(&song)?.move_playlist_track_edits(&song, "loop", 1)?;
+    let edits = Playlist::read(&song)?.move_playlist_track_edits(&song, "sub", 3)?;
     assert_eq!(edits.len(), 3);
     assert!(edits.iter().all(crate::score::visual));
     let mut keys = Default::default();
     let inverse = live.replay(&edits, &mut keys)?;
     assert!(keys.is_empty());
     let moved = live.authored();
-    assert_eq!(clip_rows(&moved)?, ["keys", "loop", "sub", "kick"]);
+    assert_eq!(clip_rows(&moved)?, ["keys", "kick", "loop", "sub"]);
     let list = Playlist::read(&moved)?;
     assert_eq!(list.placements["one"].row, None);
     assert_eq!(list.placements["two"].row, None);
@@ -1656,7 +1669,7 @@ fn rack_moves_pin_only_affected_implicit_clip_rows_and_undo_together() -> Result
     assert_eq!(list.placements["hit"].row, Some(415));
     assert_eq!(moved["clips"]["bed"]["row"], 4);
     assert_eq!(moved["clips"]["echo"]["row"], 89);
-    assert_eq!(list.move_playlist_track_edits(&moved, "loop", 3)?.len(), 1);
+    assert_eq!(list.move_playlist_track_edits(&moved, "sub", 1)?.len(), 1);
     live.replay(&inverse, &mut keys)?;
     assert_eq!(live.authored(), song);
     Ok(())
@@ -1693,7 +1706,7 @@ fn inserting_or_removing_a_channel_keeps_surviving_clips_in_place() -> Result<()
 }
 
 #[test]
-fn playlist_moves_include_automation_and_ignore_mixer_folds() -> Result<()> {
+fn rack_moves_take_only_instruments_and_ignore_mixer_folds() -> Result<()> {
     let mut score = nested();
     score["tracks"]["drums"]["folded"] = json!(true);
     score["tracks"]["vox"] = json!({"kind":"audio","name":"Vox","position":4});
@@ -1703,19 +1716,27 @@ fn playlist_moves_include_automation_and_ignore_mixer_folds() -> Result<()> {
         clip_rows(&score)?,
         ["keys", "kick", "snare", "pad", "vox", "drums/gain"]
     );
-    for id in ["drums", "verb", "backing", "master", "missing"] {
+    for id in [
+        "drums",
+        "verb",
+        "backing",
+        "master",
+        "missing",
+        "vox",
+        "drums/gain",
+    ] {
         assert!(list.move_playlist_track_edits(&score, id, 0).is_err());
     }
     assert!(list
         .move_playlist_track_edits(&score, "kick", 1)?
         .is_empty());
-    let edits = list.move_playlist_track_edits(&score, "vox", 2)?;
+    let edits = list.move_playlist_track_edits(&score, "pad", 4)?;
     assert_eq!(edits.len(), 1);
     assert!(crate::score::visual(&edits[0]));
     let next = applied(&score, &edits)?;
     assert_eq!(
         clip_rows(&next)?,
-        ["keys", "kick", "vox", "snare", "pad", "drums/gain"]
+        ["keys", "kick", "snare", "vox", "pad", "drums/gain"]
     );
     assert_eq!(next["tracks"], score["tracks"]);
     assert_eq!(
@@ -1723,7 +1744,7 @@ fn playlist_moves_include_automation_and_ignore_mixer_folds() -> Result<()> {
         score["playlist"]["automation"]
     );
     let list = Playlist::read(&next)?;
-    let edits = list.move_playlist_track_edits(&next, "vox", 4)?;
+    let edits = list.move_playlist_track_edits(&next, "pad", 3)?;
     assert_eq!(applied(&next, &edits)?, score);
     Ok(())
 }
@@ -1760,19 +1781,19 @@ fn legacy_source_order_and_draft_curves_resolve_to_one_row_each() -> Result<()> 
     score["playlist"]["automation"]["keys"]["gain"] = json!({"points":[[0,0.5]]});
     assert_eq!(rows, clip_rows(&score)?);
     let list = Playlist::read(&score)?;
-    let edits = list.move_playlist_track_edits(&score, "backing/gain", 1)?;
+    let edits = list.move_playlist_track_edits(&score, "keys", 7)?;
     let moved = applied(&score, &edits)?;
     assert_eq!(
         clip_rows(&moved)?,
         [
             "loop",
-            "backing/gain",
-            "keys",
             "keys/gain",
             "keys/pan",
             "kick",
             "sub",
-            "drums/pan"
+            "drums/pan",
+            "backing/gain",
+            "keys"
         ]
     );
     assert_eq!(moved["tracks"], score["tracks"]);
@@ -1816,13 +1837,10 @@ fn legacy_group_metadata_keeps_all_rows_visible_and_independently_movable() -> R
         ["drums/gain", "loop", "keys", "kick", "sub"]
     );
     let list = Playlist::read(&moved)?;
-    let moved = applied(
-        &moved,
-        &list.move_playlist_track_edits(&moved, "drums/gain", 1)?,
-    )?;
+    let moved = applied(&moved, &list.move_playlist_track_edits(&moved, "sub", 0)?)?;
     assert_eq!(
         clip_rows(&moved)?,
-        ["loop", "drums/gain", "keys", "kick", "sub"]
+        ["sub", "drums/gain", "loop", "keys", "kick"]
     );
     assert_eq!(moved["tracks"], score["tracks"]);
     let pinned = Playlist::read(&moved)?;
@@ -1838,7 +1856,7 @@ fn legacy_group_metadata_keeps_all_rows_visible_and_independently_movable() -> R
         &moved,
         &list.automation_edits(&moved, "drums", "gain", None)?,
     )?;
-    assert_eq!(clip_rows(&removed)?, ["loop", "keys", "kick", "sub"]);
+    assert_eq!(clip_rows(&removed)?, ["sub", "loop", "keys", "kick"]);
     score["playlist"]["unrecognized"] = json!(true);
     assert!(Playlist::read(&score).is_err());
     Ok(())
@@ -2115,8 +2133,11 @@ fn free_curve_can_be_drawn_before_linking_and_controls_multiple_ranges() -> Resu
     )?;
     assert_eq!(Playlist::read(&unlinked)?.curves["1"].lane, lane);
     assert!(!load(&unlinked)?.automation.contains_key("backing"));
-    let moved = applied(&linked, &list.move_playlist_track_edits(&linked, "/1", 0)?)?;
-    assert_eq!(clip_rows(&moved)?[0], "/1");
+    let moved = applied(
+        &linked,
+        &list.move_playlist_track_edits(&linked, "keys", 4)?,
+    )?;
+    assert_eq!(clip_rows(&moved)?, ["sub", "kick", "loop", "/1", "keys"]);
     let after = Playlist::read(&moved)?;
     assert_eq!(after.curves["1"].lane.flatten(), lane);
     assert_eq!(after.curves["1"].lane.clips[0].row, Some(5));
@@ -2126,6 +2147,7 @@ fn free_curve_can_be_drawn_before_linking_and_controls_multiple_ranges() -> Resu
     for (id, row) in [("one", 1), ("two", 1), ("low", 2), ("hit", 3)] {
         pinned["playlist"]["placements"][id]["row"] = json!(row);
     }
+    pinned["playlist"]["order"] = json!(["sub", "kick", "loop", "keys"]);
     assert_eq!(removed, pinned);
     assert_eq!(
         applied(&removed, &crate::difference(&removed, &moved))?,

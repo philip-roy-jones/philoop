@@ -326,7 +326,7 @@ pub(super) fn request(path: &Path, r: &Value, registry: Registry) -> Result<Valu
     if matches!(op, "prepare_mix" | "mix_route" | "mix_sync")
         && v["score"].get("playlist").is_some()
     {
-        let mut playlist = crate::playlist::Playlist::read(&v["score"])?;
+        let mut playlist = crate::playlist::Playlist::playing(&v["score"])?;
         playlist.resolve_curves(&v["score"])?;
         for (id, lanes) in &playlist.automation {
             ensure!(

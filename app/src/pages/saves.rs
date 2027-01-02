@@ -93,8 +93,10 @@ impl Saves {
         let current = plan(&data.score, &next.command)?;
         if philoop_music::project_edits(&data.score, &current.edits)? != merged {
             anyhow::ensure!(
-                matches!(next.command["op"].as_str(), Some("notes" | "arrange"))
-                    && !edits.is_empty(),
+                matches!(
+                    next.command["op"].as_str(),
+                    Some("notes" | "arrange" | "move_card")
+                ) && !edits.is_empty(),
                 "Review the changed selection before continuing this edit."
             );
             next.delivery = Some(json!({"op":"arrange","edits":edits}));

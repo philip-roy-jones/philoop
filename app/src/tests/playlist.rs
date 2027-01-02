@@ -4,6 +4,8 @@ mod channels;
 mod chooser;
 mod curve_editor;
 mod envelopes;
+mod heads;
+mod picker;
 mod rack;
 mod rack_curves;
 mod rows;
@@ -80,6 +82,22 @@ fn front(d: &mut Desktop) {
     for _ in 0..3 {
         d.frame(vec![]);
     }
+}
+
+fn reopen(mut d: Desktop) -> Desktop {
+    d.save_song();
+    let Desktop { app, dir } = d;
+    drop(app);
+    let app = Studio::start(
+        &Context::default(),
+        json!({"op":"open","path":dir.path().join("test.phlp"),"work_root":dir.path().join("Working")}),
+        Output::Manual,
+    )
+    .unwrap();
+    let mut d = Desktop { app, dir };
+    d.wait(|s| !s.opening() && s.song.is_some());
+    front(&mut d);
+    d
 }
 
 fn spot(d: &Desktop, track: u16, tick: f64) -> Pos2 {
@@ -1459,10 +1477,11 @@ fn reordering_audio_in_a_draft_keeps_both_waveforms_on_their_strips() {
     assert_eq!(original.len(), 2);
     assert_ne!(original[0].2, original[1].2);
     let old = token(&d);
-    d.app
-        .edit(json!({"op":"move_playlist_track","track":original[1].0,"to":0}));
+    let mut cards = data(&d).view.picker.audio.clone();
+    d.app.edit(json!({"op":"move_card","card":cards[1]}));
     d.app.show_release();
-    assert_eq!(data(&d).view.audio[0].track, original[1].0);
+    cards.reverse();
+    assert_eq!(data(&d).view.picker.audio, cards);
     assert_eq!(waves(&d), original);
     settle(&mut d, &old);
     assert_eq!(waves(&d), original);

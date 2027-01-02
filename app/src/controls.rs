@@ -671,6 +671,7 @@ impl<'a> Knob<'a> {
 
 pub struct Light<'a> {
     on: bool,
+    soloed: bool,
     enabled: bool,
     probe: Option<&'a str>,
 }
@@ -686,9 +687,15 @@ impl<'a> Light<'a> {
     pub fn new(on: bool) -> Self {
         Self {
             on,
+            soloed: false,
             enabled: true,
             probe: None,
         }
+    }
+    /// An amber ring marks each soloed channel or lane.
+    pub fn soloed(mut self, soloed: bool) -> Self {
+        self.soloed = soloed;
+        self
     }
     pub fn enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
@@ -738,6 +745,9 @@ impl<'a> Light<'a> {
         ));
         if enabled && response.hovered() {
             p.circle_stroke(c, radius + 0.5, Stroke::new(1_f32, rgb(0x70747c)));
+        }
+        if self.soloed {
+            p.circle_stroke(c, radius + 1.5, Stroke::new(2_f32, ORANGE));
         }
         Lit {
             response,

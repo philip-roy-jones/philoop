@@ -172,14 +172,9 @@ pub(super) fn automation(
     } else {
         stored
     };
-    let ink = if !stored.bypass && (stored.active() || row.starts_with('/')) {
-        color
-    } else {
-        color.gamma_multiply(0.5)
-    };
     let line = curve_line(r, lane, control);
     p.with_clip_rect(r.expand(1.))
-        .add(Shape::line(line, Stroke::new(1.6_f32, ink)));
+        .add(Shape::line(line, Stroke::new(1.6_f32, color)));
     true
 }
 

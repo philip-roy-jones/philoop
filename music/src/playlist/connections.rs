@@ -365,6 +365,8 @@ impl Playlist {
                     }
                 }
                 edits.extend(self.order_edit(order, None));
+                edits
+                    .push(self.rename_card(&format!("{key}/{parameter}"), &rename(key, parameter)));
             }
         }
         Ok(edits)

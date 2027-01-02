@@ -153,15 +153,19 @@ fn draw_and_drop_use_playlist_rows_even_with_a_folded_mixer_and_moved_audio_trac
         .edit(json!({"op":"add_track","kind":"audio","id":"empty"}));
     settle(&mut d, &old);
     click(&mut d, "picker-Audio");
+    let mut cards = data(&d).view.picker.audio.clone();
+    assert_eq!(cards[0], "audio:empty");
     let header = at(&d, &format!("rack-name-{id}"));
     d.sweep(
         header,
-        at(&d, "picker-empty-empty") + vec2(0., 10.),
+        at(&d, "picker-empty-empty") - vec2(0., 10.),
         Modifiers::NONE,
     );
     pages::saved(&mut d);
+    cards.reverse();
+    assert_eq!(data(&d).view.picker.audio, cards);
     check_rack(&mut d, &["kick", "snare", "hat"]);
-    assert_eq!(&data(&d).view.playlist_order[7..], ["empty", &id]);
+    assert_eq!(&data(&d).view.playlist_order[7..], [&id, "empty"]);
     assert_eq!(data(&d).view.tracks[9].id, id);
     assert_eq!(data(&d).view.tracks[9].outputs[0].bus, "backing");
     assert_eq!(hear(&mut d), original);
@@ -375,18 +379,18 @@ fn rack_selection_skips_audio_tracks_shown_in_the_picker() {
     let mut d = open();
     for op in [
         json!({"op":"add_track","id":"vox","kind":"audio"}),
-        json!({"op":"move_playlist_track","track":"vox","to":1}),
+        json!({"op":"move_playlist_track","track":"kick","to":7}),
     ] {
         let old = token(&d);
         d.app.edit(op);
         settle(&mut d, &old);
     }
-    assert_eq!(&data(&d).view.playlist_order[..3], ["kick", "vox", "snare"]);
+    assert_eq!(&data(&d).view.playlist_order[5..], ["pluck", "vox", "kick"]);
     pages::show_rack(&mut d);
     assert!(!d.app.pages.probes.contains_key("rack-name-vox"));
-    d.tap(at(&d, "rack-name-kick"));
-    d.tap_with(at(&d, "rack-name-snare"), Modifiers::SHIFT);
-    assert_eq!(d.app.editor.tracks, ["kick".into(), "snare".into()].into());
+    d.tap(at(&d, "rack-name-pluck"));
+    d.tap_with(at(&d, "rack-name-kick"), Modifiers::SHIFT);
+    assert_eq!(d.app.editor.tracks, ["kick".into(), "pluck".into()].into());
     close_rack(&mut d);
     click(&mut d, "picker-Audio");
     assert!(d.app.editor.picker_rect.contains(at(&d, "rack-name-vox")));

@@ -97,8 +97,7 @@ impl<'a> Target<'a> {
         {
             for (key, value) in &mut params {
                 if let Some(current) = d
-                    .lane(track, &format!("{prefix}{key}"))
-                    .filter(|lane| lane.active())
+                    .playing(track, &format!("{prefix}{key}"))
                     .and_then(|lane| lane.value(tick))
                 {
                     *value = current;
@@ -766,7 +765,7 @@ impl Studio {
         let mut writes = Vec::new();
         for (key, &value) in bridge.changes.iter().chain(&bridge.preview) {
             let name = format!("{prefix}{key}");
-            let active = d.lane(track, &name).is_some_and(|lane| lane.active());
+            let active = d.playing(track, &name).is_some();
             if !active && !recording {
                 continue;
             }

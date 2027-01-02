@@ -20,7 +20,7 @@ fn picker_and_top_add_menu_create_independent_automation_channels() {
     settle(&mut d, &old);
     add_automation(&mut d);
     rack_envelopes(&mut d, &["/1", "/2"]);
-    assert!(at(&d, "rack-name-/2").y > at(&d, "rack-name-/1").y);
+    assert!(at(&d, "rack-name-/2").y < at(&d, "rack-name-/1").y);
     assert!(data(&d).playlist.automation.is_empty());
     assert!(data(&d)
         .playlist
@@ -95,32 +95,20 @@ fn blank_curve_reorders_reopens_and_survives_erasing_its_last_point() {
     d.key(Key::A, Modifiers::NONE);
     add_automation(&mut d);
     rack_envelopes(&mut d, &["backing/gain", "/1"]);
+    let rows = ["backing/gain", "/1"];
+    let reordered = ["automation:backing/gain", "automation:/1"];
     let old = token(&d);
     d.sweep(
-        at(&d, "rack-name-/1"),
-        at(&d, "rack-name-backing/gain") - vec2(0., 4.),
+        at(&d, "rack-name-backing/gain"),
+        at(&d, "rack-name-/1") - vec2(0., 4.),
         Modifiers::NONE,
     );
     settle(&mut d, &old);
-    assert_eq!(
-        &data(&d).view.playlist_order[master..],
-        ["/1", "backing/gain"]
-    );
-    d.save_song();
-    let Desktop { app, dir } = d;
-    drop(app);
-    let app = Studio::start(
-        &Context::default(),
-        json!({"op":"open","path":dir.path().join("test.phlp"),"work_root":dir.path().join("Working")}),
-        Output::Manual,
-    ).unwrap();
-    let mut d = Desktop { app, dir };
-    d.wait(|s| !s.opening() && s.song.is_some());
-    front(&mut d);
-    assert_eq!(
-        &data(&d).view.playlist_order[master..],
-        ["/1", "backing/gain"]
-    );
+    assert_eq!(data(&d).view.picker.automation, reordered);
+    assert_eq!(&data(&d).view.playlist_order[master..], rows);
+    let mut d = reopen(d);
+    assert_eq!(data(&d).view.picker.automation, reordered);
+    assert_eq!(&data(&d).view.playlist_order[master..], rows);
     rack_envelopes(&mut d, &["/1", "backing/gain"]);
     curve_editor::editor(&mut d);
     curve_editor::tap(&mut d, 0.5, 0.5);
@@ -144,8 +132,6 @@ fn blank_curve_reorders_reopens_and_survives_erasing_its_last_point() {
     assert!(data(&d).playlist.curves.is_empty());
     assert!(!data(&d).view.playlist_order.iter().any(|id| id == "/1"));
     undo(&mut d);
-    assert_eq!(
-        &data(&d).view.playlist_order[master..],
-        ["/1", "backing/gain"]
-    );
+    assert_eq!(data(&d).view.picker.automation, reordered);
+    assert_eq!(&data(&d).view.playlist_order[master..], rows);
 }

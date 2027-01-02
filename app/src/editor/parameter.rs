@@ -9,7 +9,7 @@ use philoop_music::parameter::{
 use std::collections::BTreeMap;
 
 pub(super) const AUTOMATED_CONTROL_HINT: &str =
-    "Bypass automation or use Options > Record automation";
+    "Mute its automation clips or use Options > Record automation";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Parameter {
@@ -178,18 +178,25 @@ impl Parameter {
         (track, binding.key())
     }
 
-    fn lane<'a>(&self, studio: &'a Studio) -> Option<&'a Lane> {
+    fn find<'a>(
+        &self,
+        studio: &'a Studio,
+        lane: fn(&'a Pages, &str, &str) -> Option<&'a Lane>,
+    ) -> Option<&'a Lane> {
         let d = studio.song.as_ref()?.pages.as_ref()?;
         let (track, binding) = self.binding();
         if !d.has_automation(track) {
             return None;
         }
-        d.lane(track, &binding.key())
+        lane(d, track, &binding.key())
+    }
+
+    fn held<'a>(&self, studio: &'a Studio) -> Option<&'a Lane> {
+        self.find(studio, Pages::playing)
     }
 
     pub(super) fn reading(&self, studio: &Studio, base: f64) -> f64 {
-        self.lane(studio)
-            .filter(|lane| lane.active())
+        self.held(studio)
             .and_then(|lane| lane.value(studio.automation_tick()?))
             .unwrap_or(base)
     }
@@ -311,7 +318,7 @@ impl Parameter {
                 }
                 return studio.edit(command);
             }
-            if self.lane(studio).is_some_and(|lane| lane.active()) {
+            if self.held(studio).is_some() {
                 studio.cancel_preview();
                 studio.status = AUTOMATED_CONTROL_HINT.into();
                 return false;
@@ -332,9 +339,8 @@ impl Parameter {
     }
 
     pub(super) fn show(&self, studio: &mut Studio, ui: &mut Ui, label: &str, live: Live) {
-        let saved = self.lane(studio);
-        let automated = saved.is_some();
-        if saved.is_some_and(|lane| lane.active()) || studio.automation_armed() {
+        let automated = self.find(studio, Pages::lane).is_some();
+        if self.held(studio).is_some() || studio.automation_armed() {
             let color = if studio.automation_armed() {
                 ORANGE
             } else {
@@ -437,11 +443,7 @@ fn record_command(
 impl Studio {
     pub(crate) fn automation_value(&self, track: &str, key: &str) -> Option<f64> {
         let d = self.song.as_ref()?.pages.as_ref()?;
-        let lane = d.lane(track, key)?;
-        if !lane.active() {
-            return None;
-        }
-        lane.value(self.position_tick(d))
+        d.playing(track, key)?.value(self.position_tick(d))
     }
 
     pub(super) fn automate_mute_menu(&mut self, ui: &mut Ui, d: &Pages, track: &str) {
@@ -481,7 +483,7 @@ impl Studio {
             return false;
         };
         let saved = d.lane(track, key);
-        let active = saved.is_some_and(|lane| lane.active());
+        let active = d.playing(track, key).is_some();
         if active || self.automation_armed() {
             let color = if self.automation_armed() {
                 ORANGE
@@ -684,7 +686,7 @@ impl Studio {
             let choose = ui.menu_button(label, |ui| {
                 ui.set_min_width(144.);
                 ScrollArea::vertical().max_height(260.).show(ui, |ui| {
-                    for id in d.view.playlist_order.iter().filter_map(|row| row.strip_prefix('/')) {
+                    for id in d.view.picker.automation.iter().filter_map(|card| card.strip_prefix("automation:/")) {
                         let item = ui.add_enabled(enabled, Button::new(format!("Automation {id}")));
                         self.pages.probe(&format!("link-automation-{track}-{parameter}-{id}"), item.rect.center());
                         if item.clicked() {
