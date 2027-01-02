@@ -13,9 +13,10 @@ pub(crate) fn schema(db: &Connection, name: &str) -> Result<()> {
     let mut q = db.prepare(&format!(
         "SELECT sql FROM {name}.sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'"
     ))?;
-    let tables = q
+    let mut tables = q
         .query_map([], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+    tables.remove(cursor::TABLE);
     ensure!(
         tables.iter().map(String::as_str).collect::<BTreeSet<_>>()
             == TABLES.split_terminator(';').map(str::trim).collect(),
@@ -28,18 +29,56 @@ pub(crate) fn schema(db: &Connection, name: &str) -> Result<()> {
 pub(crate) struct Verified {
     pub identity: String,
     pub last: u64,
-    pub origin: Value,
+    pub origin: Arc<Value>,
     pub pins: Value,
     pub score: Value,
     pub position: i64,
     pub end: i64,
 }
 
-fn touched(score: &Value, edits: &[Value]) -> Result<Value> {
+/// Note edits cannot create an instrument, pattern or part. Preserve every
+/// parent and the complete touched events, including absence on insert/delete.
+pub fn note_rows(score: &Value, edits: &[Value]) -> Option<Value> {
+    if edits.is_empty() || !edits.iter().all(crate::is_note_edit) {
+        return None;
+    }
+    let mut rows = json!({});
+    for edit in edits {
+        let path = edit["path"].as_array()?;
+        let event = if path[3] == "parts" { 5 } else { 4 };
+        let mut source = score;
+        let mut dest = &mut rows;
+        for key in &path[..event] {
+            let key = key.as_str()?;
+            source = source.get(key)?;
+            source.as_object()?;
+            dest = dest
+                .as_object_mut()?
+                .entry(key)
+                .or_insert_with(|| json!({}));
+        }
+        let key = path[event].as_str()?;
+        if let Some(note) = source.get(key) {
+            dest[key] = note.clone();
+        }
+    }
+    Some(rows)
+}
+
+pub(crate) fn touched(score: &Value, edits: &[Value]) -> Result<Value> {
+    if let Some(rows) = note_rows(score, edits) {
+        return Ok(rows);
+    }
+    let timing = crate::playlist::timing_edits(score, edits);
     let mut rows = json!({});
     for edit in edits {
         let path = &edit["path"];
         let kind = path[0].as_str().context("missing receipt path")?;
+        if timing && kind == "playlist" {
+            let id = path[2].as_str().context("Expected a placement")?;
+            rows["playlist"]["placements"][id] = score["playlist"]["placements"][id].clone();
+            continue;
+        }
         let Some(collection) = score.get(kind) else {
             continue;
         };
@@ -80,6 +119,7 @@ pub(super) fn verify_at(tx: &Transaction, shift: i64, expected: Option<&str>) ->
             [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )?;
+    let cursor = cursor::position(tx, cursor)?;
     ensure!(
         cursor >= 0 && cursor <= end && end.checked_add(1) == Some(count),
         "invalid history cursor"
@@ -88,7 +128,7 @@ pub(super) fn verify_at(tx: &Transaction, shift: i64, expected: Option<&str>) ->
         .checked_add(shift)
         .filter(|p| (0..=end).contains(p))
         .context("nothing to undo or redo")?;
-    let origin = revision::base_view(&base_json, &base_files_json)?;
+    let origin = revision::base_view(base_json, base_files_json)?;
     let pins = evidence::pins(tx)?;
     for (name, hash) in object(&origin["files"])? {
         ensure!(&pins[name] == hash, "workspace base pin changed: {name}");
@@ -97,6 +137,8 @@ pub(super) fn verify_at(tx: &Transaction, shift: i64, expected: Option<&str>) ->
     let mut next = 0;
     let mut selected = None;
     let mut current = None;
+    let mut current_is_last = false;
+    let mut select_last = revision == Some(last);
     let mut query = tx.prepare(
         "SELECT c.seq,c.edits,h.position,h.score,i.inverse FROM
     (SELECT 0 AS seq,'[]' AS edits UNION ALL SELECT sequence,edits FROM changes) c
@@ -135,28 +177,35 @@ pub(super) fn verify_at(tx: &Transaction, shift: i64, expected: Option<&str>) ->
                 "invalid history position"
             );
             next += 1;
-            let saved: Value = serde_json::from_str(&row.get::<_, String>(3)?)?;
-            ensure!(
-                if saved.is_array() {
-                    seq > 0 && saved.as_array() == Some(&edits)
-                } else {
-                    saved == score
-                },
-                "checkpoint differs from revision {seq}"
-            );
+            let encoded = row.get_ref(3)?.as_str()?;
+            if seq != 0 || encoded != serde_json::to_string(&score)? {
+                let saved: Value = serde_json::from_str(encoded)?;
+                ensure!(
+                    if saved.is_array() {
+                        seq > 0 && saved.as_array() == Some(&edits)
+                    } else {
+                        saved == score
+                    },
+                    "checkpoint differs from revision {seq}"
+                );
+            }
             if pos == cursor {
-                current = Some(score.clone());
+                current_is_last = seq == last;
+                current = (!current_is_last).then(|| score.clone());
             }
             if revision.is_none() && pos == position {
-                selected = Some(score.clone());
+                select_last = seq == last;
+                selected = (!select_last).then(|| score.clone());
             }
         }
-        if revision == Some(seq) {
+        if revision == Some(seq) && seq != last {
             selected = Some(score.clone());
         }
     }
     ensure!(
-        rows.next()?.is_none() && next == count && current.as_ref() == Some(&score),
+        rows.next()?.is_none()
+            && next == count
+            && (current_is_last || current.as_ref() == Some(&score)),
         "history differs from current revision"
     );
     Ok(Verified {
@@ -164,20 +213,35 @@ pub(super) fn verify_at(tx: &Transaction, shift: i64, expected: Option<&str>) ->
         last,
         origin,
         pins,
-        score: selected.context("missing revision")?,
+        score: if select_last {
+            score
+        } else {
+            selected.context("missing revision")?
+        },
         position,
         end,
     })
 }
 
 fn probe(path: &Path, access: Access) -> Result<Connection> {
-    store::check_header(path)?;
-    let db = open_database(path, access)?;
+    let live = store::check_header(path)?;
+    let mode = if access == Access::Write && !live {
+        Access::Read
+    } else {
+        access
+    };
+    let db = open_database(path, mode)?;
+    if live {
+        db.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
+        )?;
+    }
     store::check_schema(&db, "main")?;
     Ok(db)
 }
 
-fn journal(path: &Path) -> PathBuf {
+pub(super) fn journal(path: &Path) -> PathBuf {
     let mut file = path.as_os_str().to_os_string();
     file.push("-journal");
     file.into()
@@ -188,11 +252,7 @@ fn journal(path: &Path) -> PathBuf {
 //   Leave the original rollback to SQLite under its own locking protocol.
 pub(crate) fn open(path: &Path, access: Access) -> Result<Connection> {
     graph::editable(path)?;
-    let read_access = match access {
-        Access::Write => Access::Read,
-        other => other,
-    };
-    let read = match store::retry_journal(|| probe(path, read_access)) {
+    let read = match store::retry_journal(|| probe(path, access)) {
         Ok(db) => db,
         Err(e) if store::needs_rollback(&e) => {
             use std::io::Read;
@@ -210,11 +270,11 @@ pub(crate) fn open(path: &Path, access: Access) -> Result<Connection> {
             verify(&candidate.transaction()?, 0)?;
             store::check_header(path)?;
             store::check_schema(&open_database(path, Access::Write)?, "main")?;
-            probe(path, read_access)?
+            probe(path, access)?
         }
         Err(e) => return Err(e),
     };
-    if access != Access::Write {
+    if access != Access::Write || !read.is_readonly("main")? {
         return Ok(read);
     }
     drop(read);

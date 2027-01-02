@@ -64,7 +64,18 @@ fn unavailable_workspace_reports_once_until_verified_reopen_or_switch() {
         }
         let ws = d.workspace();
         let token = d.status()["token"].clone();
-        std::fs::rename(&ws, &moved).unwrap();
+        // EXTERNAL: A Windows SQLite read handle briefly denies renaming
+        //   during a poll. Wait for the gap between reads to simulate removal.
+        let started = Instant::now();
+        while let Err(error) = std::fs::rename(&ws, &moved) {
+            assert!(
+                cfg!(windows)
+                    && error.raw_os_error() == Some(32)
+                    && started.elapsed() < Duration::from_secs(2),
+                "Could not move the workspace: {error}"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
         let failure = d.wait_for_error();
         assert!(!failure.is_empty());
         assert_eq!(d.status()["blocked"], true);

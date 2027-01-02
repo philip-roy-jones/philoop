@@ -64,32 +64,26 @@ pub(crate) fn validate(graph: &Value) -> Result<()> {
     })?;
     Ok(())
 }
-pub fn arrange(graph: &Value, raw: &Value) -> Result<Value> {
-    validate(graph)?;
-    let (_, backing_frames) = crate::length::backing(graph)?;
-    let floor = crate::length::floor(graph)?;
-    let mut graph = graph.clone();
-    let rate = graph["rate"].as_u64().context("rate")?.try_into()?;
-    graph["frames"] = json!(crate::length::end(raw, rate, floor)?);
-    if graph.get("metadata").is_none() {
-        graph["metadata"] = json!({});
-    }
-    let meta = graph["metadata"]
-        .as_object()
-        .context("expected object metadata")?;
-    ensure!(
-        !meta.contains_key("philoop"),
-        "open the sealed revision first"
-    );
-    let prior = meta.get("arrangement");
-    let old = Value::Object(
-        object(&graph["nodes"])?
-            .iter()
-            .filter(|(k, _)| k.starts_with("score/"))
+fn select(map: &Map<String, Value>, keep: impl Fn(&str) -> bool) -> Value {
+    Value::Object(
+        map.iter()
+            .filter(|(k, _)| keep(k))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect(),
-    );
-    let backing = if let Some(prev) = prior {
+    )
+}
+
+fn mix(inputs: Value) -> Value {
+    let mut node = json!({"op":"mix"});
+    node["inputs"] = inputs;
+    node
+}
+
+pub fn arrange(graph: &Value, raw: &Value) -> Result<Value> {
+    validate(graph)?;
+    let backing = crate::length::backing(graph)?;
+    if let Some(prev) = graph["metadata"].get("arrangement") {
+        let old = select(object(&graph["nodes"])?, |k| k.starts_with("score/"));
         ensure!(
             object(prev)?.len() == 4
                 && prev.get("score").is_some()
@@ -97,15 +91,50 @@ pub fn arrange(graph: &Value, raw: &Value) -> Result<Value> {
                 && prev["digest"] == digest(&old)?,
             "score/ nodes were edited or arrangement metadata conflicts"
         );
-        prev["backing"].as_str().context("backing")?.to_owned()
-    } else {
-        ensure!(object(&old)?.is_empty(), "reserved score/ namespace");
-        let id = graph["output"].as_str().unwrap().to_owned();
+    }
+    Ok(compile(graph, raw, backing)?.0)
+}
+
+/// Reuse the immutable graph admitted by workspace::revision. Every replacement
+/// score and its complete generated graph still go through compilation and validation.
+pub(crate) fn recompile(base: &Value, raw: &Value) -> Result<(Value, Score)> {
+    let graph = &base["project"];
+    compile(graph, raw, crate::length::backing(graph)?)
+}
+
+fn compile(
+    base: &Value,
+    raw: &Value,
+    (backing, backing_frames): (&str, u64),
+) -> Result<(Value, Score)> {
+    let floor = crate::length::floor(base)?;
+    let rate = base["rate"].as_u64().context("rate")?.try_into()?;
+    let frames = crate::length::end(raw, rate, floor)?;
+    let mut graph = json!({});
+    for (key, value) in base.as_object().context("expected project")? {
+        graph[key] = match key.as_str() {
+            "nodes" => select(object(value)?, |id| !id.starts_with("score/")),
+            "metadata" => {
+                let meta = value.as_object().context("expected object metadata")?;
+                ensure!(
+                    !meta.contains_key("philoop"),
+                    "open the sealed revision first"
+                );
+                select(meta, |k| k != "arrangement")
+            }
+            _ => value.clone(),
+        };
+    }
+    graph["frames"] = json!(frames);
+    if base["metadata"].get("arrangement").is_none() {
+        ensure!(
+            object(&base["nodes"])?.len() == object(&graph["nodes"])?.len(),
+            "reserved score/ namespace"
+        );
         graph["output"] = json!("score/mix");
-        id
-    };
+    }
     ensure!(
-        !backing.starts_with("score/") && graph["nodes"].get(&backing).is_some(),
+        !backing.starts_with("score/") && graph["nodes"].get(backing).is_some(),
         "invalid backing"
     );
     let tracks = raw.get("tracks").is_some();
@@ -122,10 +151,10 @@ pub fn arrange(graph: &Value, raw: &Value) -> Result<Value> {
             "unknown score field {key}"
         );
     }
-    crate::Meter::read(raw)?;
-    let score = Score::load(
-        json!({"rate":graph["rate"],"frames":graph["frames"],"score":raw,"output":graph["output"],"layout":{"tracks":{}}}),
-    )?;
+    let mut data =
+        json!({"rate":rate,"frames":frames,"output":graph["output"],"layout":{"tracks":{}}});
+    data["score"] = raw.clone();
+    let score = Score::load(data)?;
     let authored = raw;
     let raw = &score.raw;
     for (_, v) in rows(raw, "regions")? {
@@ -138,35 +167,38 @@ pub fn arrange(graph: &Value, raw: &Value) -> Result<Value> {
     }
     let mut sources = BTreeMap::from([("backing", json!({"backing":backing}))]);
     for id in score.track_ids() {
-        sources.entry(id).or_insert(json!({}));
+        sources.entry(id).or_insert_with(|| json!({}));
     }
     let mut voices: BTreeMap<&str, Value> = BTreeMap::new();
     for (id, v) in rows(raw, "clips")? {
-        score.validate("clips", id)?;
-        let clip = score.clip(v)?;
+        let clip = score.validated_clip(id, v)?;
         let [a, b] = clip.span;
         let [left, right] = clip.fades;
         let gain = clip.gain;
+        let point = |frame: u64, level| Value::Array(vec![Value::from(frame), level]);
         let mut points = if left > 0 {
-            vec![json!([a, 0]), json!([a + left - 1, gain])]
+            vec![point(a, 0.into()), point(a + left - 1, gain.clone())]
         } else {
-            vec![json!([a, gain])]
+            vec![point(a, gain.clone())]
         };
         if right > 0 {
             if b - right > points.last().unwrap()[0].as_u64().unwrap() {
-                points.push(json!([b - right, gain]))
+                points.push(point(b - right, gain))
             }
-            points.push(json!([b - 1, 0]));
+            points.push(point(b - 1, 0.into()));
         } else if b < score.frames {
             if left > 0 && b > a + left {
-                points.push(json!([b - 1, gain]))
+                points.push(point(b - 1, gain))
             }
-            points.push(json!([b, 0]));
+            points.push(point(b, 0.into()));
         }
         let key = format!("score/clip/{id}");
-        nodes[&key] = json!({"op":"sample","files":{"audio":clip.file},
-        "params":{"start":a,"offset":clip.offset,"speed":v.get("speed").unwrap_or(&json!(1))},
-        "automation":{"gain":{"mode":if left+right>0 {"linear"}else{"step"},"points":points}}});
+        let mut sample = json!({"op":"sample","files":{"audio":clip.file},
+            "params":{"start":a,"offset":clip.offset},
+            "automation":{"gain":{"mode":if left+right>0 {"linear"}else{"step"}}}});
+        sample["params"]["speed"] = v.get("speed").cloned().unwrap_or_else(|| 1.into());
+        sample["automation"]["gain"]["points"] = Value::Array(points);
+        nodes[&key] = sample;
         let swap = v["sampler_swap"] == true;
         if swap || clip.balance != [1.; 2] {
             let sample = format!("score/sample/{id}");
@@ -188,7 +220,7 @@ pub fn arrange(graph: &Value, raw: &Value) -> Result<Value> {
             continue;
         }
         let inputs = if v["sampler"] == true {
-            voices.entry(clip.track).or_insert(json!({}))
+            voices.entry(clip.track).or_insert_with(|| json!({}))
         } else {
             sources.get_mut(clip.track).context("unknown clip track")?
         };
@@ -198,15 +230,17 @@ pub fn arrange(graph: &Value, raw: &Value) -> Result<Value> {
     if tracks {
         compile_tracks(&score, sources, voices, &gain, &mut nodes)?
     } else {
-        nodes["score/mix"] = json!({"op":"mix","inputs":sources["backing"],"params":gain});
+        let mut master = mix(sources.remove("backing").unwrap());
+        master["params"] = gain;
+        nodes["score/mix"] = master;
     }
-    graph["metadata"]["arrangement"] = json!({"score":authored,"backing":backing,
+    graph["metadata"]["arrangement"] = json!({"backing":backing,
         "backing_frames":backing_frames,"digest":digest(&nodes)?});
+    graph["metadata"]["arrangement"]["score"] = authored.clone();
     let all = graph["nodes"].as_object_mut().unwrap();
-    all.retain(|k, _| !k.starts_with("score/"));
     all.append(nodes.as_object_mut().unwrap());
     validate(&graph)?;
-    Ok(graph)
+    Ok((graph, score))
 }
 
 pub(crate) fn gain_graph(levels: [Value; 2]) -> Value {
@@ -295,7 +329,7 @@ fn wet_blend(dry: &str, wet: &str, mix: f32, controls: Option<Value>) -> Value {
 fn voice_stage(score: &Score, id: &str, mut inputs: Value, nodes: &mut Value) -> String {
     inputs["silence"] = json!("score/silence");
     let voices = format!("score/voices/{id}");
-    nodes[&voices] = json!({"op":"mix","inputs":inputs});
+    nodes[&voices] = mix(inputs);
     let mut source = voices;
     let sampler = &score.raw["playlist"]["samplers"][id];
     if sampler["swap_stereo"] == true {
@@ -378,7 +412,7 @@ fn compile_tracks(
             ports["silence"] = json!(zero);
         }
         let mut signal = format!("score/source/{id}");
-        nodes[&signal] = json!({"op":"mix","inputs":ports});
+        nodes[&signal] = mix(ports);
         if id == "backing" {
             nodes[&signal]["params"] = gain.clone();
         }
@@ -535,9 +569,8 @@ fn compile_tracks(
     type Midi<'a> = (u64, u8, &'a str, u64, u64, u64);
     let mut midi: BTreeMap<&str, Vec<Midi<'_>>> = BTreeMap::new();
     for (id, n) in rows(raw, "notes")? {
-        score.validate("notes", id)?;
+        let [a, b] = score.validate_note(n)?;
         let inst = n["instrument"].as_str().unwrap();
-        let [a, b] = score.span(&n["span"])?;
         let chan = n["channel"].as_u64().unwrap_or(0);
         let pitch = n["pitch"].as_u64().unwrap();
         let m = midi.entry(inst).or_default();
@@ -641,11 +674,12 @@ fn compile_tracks(
                     "invalid instrument"
                 );
                 if let Some(mut events) = midi.remove(id.as_str()) {
-                    events.sort();
+                    events.sort_unstable();
                     if spec.get("events").is_none() {
                         spec["events"] = json!([]);
                     }
                     let list = spec["events"].as_array_mut().context("instrument events")?;
+                    let has_authored_events = !list.is_empty();
                     list.extend(events.into_iter().map(|(f, status, key, c, p, v)| {
                         let mut event =
                             json!({"frame":f,"midi":[status as u64+c,p,v],"note_id":key});
@@ -656,11 +690,78 @@ fn compile_tracks(
                         }
                         event
                     }));
-                    list.sort_by_key(|e| e["frame"].as_u64());
+                    if has_authored_events {
+                        list.sort_by_key(|e| e["frame"].as_u64());
+                    }
                 }
             }
             nodes[format!("{prefix}{id}")] = spec;
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bed() -> Value {
+        json!({"format":"philoop.graph/1","rate":8000,"frames":8000,
+            "metadata":{"title":"Study"},"output":"bed","nodes":{"bed":silence()}})
+    }
+
+    #[test]
+    fn recompile_preserves_downstream_routing_and_replaces_generated_nodes() -> Result<()> {
+        let old = json!({"takes":{"one":"dry.wav"},"clips":{"hit":{"span":[0,120],"take":"one"}}});
+        let mut graph = arrange(&bed(), &old)?;
+        graph["nodes"]["bus"] = json!({"op":"mix","inputs":{"input":"score/mix"}});
+        graph["output"] = json!("bus");
+        let raw = json!({
+            "tracks":{"lead":{"instruments":["keys"]}},
+            "instruments":{"keys":{"op":"native","source":"keys.rs"}},
+            "notes":{
+                "z":{"instrument":"keys","pitch":60,"velocity":100,"span":[0,40]},
+                "a":{"instrument":"keys","pitch":60,"velocity":90,"span":[40,80]}
+            }
+        });
+        let base = json!({"project":graph});
+        let (next, score) = recompile(&base, &raw)?;
+        assert_eq!(next, arrange(&graph, &raw)?);
+        assert_eq!(next["metadata"]["title"], "Study");
+        assert_eq!(next["output"], "bus");
+        assert_eq!(next["nodes"]["bus"], graph["nodes"]["bus"]);
+        assert!(next["nodes"].get("score/clip/hit").is_none());
+        assert!(next["nodes"].get("score/take/one").is_none());
+        assert_eq!(score.raw, raw);
+        assert_eq!(next["frames"], score.frames);
+        let events = &next["nodes"]["score/instrument/keys"]["events"];
+        assert_eq!(
+            events[1],
+            json!({"frame":40,"midi":[128,60,0],"note_id":"z"})
+        );
+        assert_eq!(
+            events[2],
+            json!({"frame":40,"midi":[144,60,90],"note_id":"a"})
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn recompile_checks_namespace_score_and_all_output_connections() -> Result<()> {
+        let mut bare = bed();
+        bare["nodes"]["score/reserved"] = silence();
+        assert!(recompile(&json!({"project":bare}), &json!({})).is_err());
+        let original =
+            json!({"takes":{"one":"dry.wav"},"clips":{"hit":{"span":[0,120],"take":"one"}}});
+        let mut graph = arrange(&bed(), &original)?;
+        graph["nodes"]["bus"] = json!({"op":"mix","inputs":{"input":"score/clip/hit"}});
+        graph["output"] = json!("bus");
+        let base = json!({"project":graph});
+        assert!(recompile(&base, &original).is_ok());
+        assert!(recompile(&base, &json!({})).is_err());
+        let mut invalid = original;
+        invalid["clips"]["hit"]["fade_in"] = json!(121);
+        assert!(recompile(&base, &invalid).is_err());
+        Ok(())
+    }
 }

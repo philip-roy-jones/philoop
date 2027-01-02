@@ -203,7 +203,7 @@ impl Device {
             .play(self.writer.stop.epoch(), vec![[50000, 200000]], false)
     }
     fn head(&self) -> Arc<media::Head> {
-        let media::Sound::Stream(head) = &self.writer.events[&7].sound else {
+        let media::Sound::Stream(head) = &self.writer.events[&7].event.sound else {
             unreachable!()
         };
         head.clone()
@@ -232,6 +232,51 @@ fn speed_clip(start: u64, offset: u64, speed: f64) -> Edit {
             Source::Varispeed { media: 1, speed }
         },
     })
+}
+
+#[cfg(feature = "device-bench")]
+#[test]
+fn preroll_count_and_first_pcm_include_the_full_lead() -> Result<()> {
+    let mut d = Device::open(128)?;
+    d.callback(256, 128, |_| 0.)?;
+    let start = d.written();
+    let delay = serde_json::from_slice(include_bytes!("../../../tests/fixtures/pact/delay.pact"))?;
+    let fx = crate::pact::PactEffect::open(&delay, 48000, None, None, Default::default(), false)?;
+    assert_eq!(fx.latency_samples(), 137);
+    d.writer.submit(
+        0,
+        1,
+        vec![
+            Edit::Bus {
+                id: 1,
+                parent: None,
+                level: [1.; 2],
+            },
+            Edit::Insert {
+                id: 1,
+                effect: Box::new(fx),
+            },
+            clip(0),
+        ],
+    )?;
+    d.writer.play(0, vec![[0, 200000]], false)?;
+    wait(|| d.written() >= start + 512);
+    d.callback(256, 128, |x| {
+        if x < start {
+            0.
+        } else {
+            (x - start + 1) as f32
+        }
+    })?;
+    let stop = d.writer.stop_handle();
+    let (_, samples) = stop.device_timings().unwrap();
+    let (steps, total, peak, first) = stop.device_preroll().unwrap();
+    assert_eq!(steps, 2);
+    assert_eq!(samples.len() as u64, (d.written() - start) / 128 + steps);
+    assert_eq!(total, samples[0] + samples[1]);
+    assert_eq!(peak, samples[0].max(samples[1]));
+    assert!(first >= total + samples[2]);
+    Ok(())
 }
 
 #[test]
@@ -814,18 +859,27 @@ fn meters_follow_the_frames_the_device_has_played() -> Result<()> {
 
 #[test]
 fn status_reports_real_time_scheduling_of_both_audio_threads() -> Result<()> {
-    let available = thread::spawn(|| {
-        promote(128, 48000)
-            .is_some_and(|h| audio_thread_priority::demote_current_thread_from_real_time(h).is_ok())
-    })
-    .join()
-    .unwrap();
+    let available = thread::spawn(|| promote(128, 48000).is_some())
+        .join()
+        .unwrap();
     let d = Device::open(128)?;
     wait(|| d.writer.status().realtime == available);
     Receiver::attach(d.lease().name.clone())?.realtime_denied();
     wait(|| !d.writer.status().realtime);
     let s = d.writer.status();
     assert!(!s.failed && s.fault.is_none(), "{s:?}");
+    Ok(())
+}
+
+#[test]
+fn wall_clock_playback_reports_the_render_thread_scheduling_result() -> Result<()> {
+    let available = thread::spawn(|| promote(128, 48000).is_some())
+        .join()
+        .unwrap();
+    let paced = Session::new(48000, 128, Output::Paced)?;
+    wait(|| paced.status().clock > 0);
+    assert_eq!(paced.status().realtime, available);
+    assert!(!Session::new(48000, 128, Output::Manual)?.status().realtime);
     Ok(())
 }
 

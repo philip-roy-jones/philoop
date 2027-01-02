@@ -22,11 +22,13 @@ pub use meter::Meter;
 pub use time::{automated_tempo, Clock};
 pub use workspace::{
     advance_history, apply_edits, copy_workspace, difference, edit_base, edit_history,
-    inspect_history, mix_graph, project, project_edits, project_with_registry, rebase_edits,
-    rebase_score, render, reserve_import, retained_inputs, save_as, track_channels,
-    vacant_workspace, write_stem, ConcurrentEdit, Playback, SavedSong,
+    inspect_history, mix_graph, note_rows, project, project_edits, project_picker,
+    project_with_registry, rebase_edits, rebase_score, render, reserve_import, retained_inputs,
+    save_as, track_channels, vacant_workspace, write_stem, ConcurrentEdit, Playback, ProjectEditor,
+    SavedSong, WorkingJournal,
 };
 mod audio;
+mod draft;
 mod evidence;
 mod meter;
 mod rides;
@@ -40,6 +42,7 @@ use audio::Audio;
 pub use audio::{Levels, PluginFeedback, Processor, Registry};
 use philoop_engine::session::Fault;
 pub use philoop_engine::session::{Delay, Effect, Output, Stop, Superseded, Timing, Voice};
+pub use score::is_note_edit;
 use score::{Keys, Score};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -72,6 +75,7 @@ pub struct Session {
     eligible: (bool, bool),
     pending: VecDeque<Pending>,
     preview: Option<Preview>,
+    drafts: draft::Drafts,
     version: u64,
     saved: u64,
     audio: Option<Audio>,
@@ -91,10 +95,22 @@ impl Drop for Session {
 impl Session {
     /// Verify inputs, including sandboxed PACT descriptors, without initializing DSP.
     pub fn open_native(path: &Path, actor: &str, stop: Stop) -> Result<Self> {
+        Self::open_notified(path, actor, stop, || {})
+    }
+
+    /// Open as in `open_native`, waking the owner after each workspace event
+    /// is queued for `poll`. The callback runs on the workspace thread and
+    /// should only signal the owner, without waiting on it.
+    pub fn open_notified(
+        path: &Path,
+        actor: &str,
+        stop: Stop,
+        notify: impl Fn() + Send + 'static,
+    ) -> Result<Self> {
         let path = std::path::absolute(path)?;
-        let (store, data, history) = Store::open(&path, actor)?;
+        let (store, data, history) = Store::open(&path, actor, notify)?;
         Ok(Self {
-            score: Score::load(data)?,
+            score: Score::load_for_playback(data)?,
             root: path
                 .canonicalize()?
                 .parent()
@@ -106,6 +122,7 @@ impl Session {
             history,
             pending: VecDeque::new(),
             preview: None,
+            drafts: draft::Drafts::default(),
             version: 1,
             saved: 1,
             audio: None,
@@ -228,9 +245,18 @@ impl Session {
         self.store.receipt(id)
     }
     pub fn object(&self, kind: &str, id: &str) -> Value {
+        if kind == "clips" && self.score.gated_clip(id) {
+            return Value::Null;
+        }
         let Some(v) = self.score.raw[kind].get(id) else {
             return Value::Null;
         };
+        let row = if kind == "clips" {
+            self.score.live_clip(id, v)
+        } else {
+            std::borrow::Cow::Borrowed(v)
+        };
+        let v = row.as_ref();
         let span = match kind {
             "regions" => self.span(v).ok(),
             "clips" | "notes" => self.span(&v["span"]).ok(),
@@ -357,6 +383,7 @@ impl Session {
             .get("jump")
             .map_or(Ok(false), |v| v.as_bool().context("jump flag"))?;
         let end = self.score.frames;
+        let clock = self.score.clock.clone();
         let a = self.audio()?;
         let repeat = cmd
             .get("repeat")
@@ -377,6 +404,7 @@ impl Session {
                 .play_from(epoch, visits.clone(), repeat, visit, frame)?;
         }
         a.visits = visits;
+        a.play_clock = Some(clock);
         a.repeat = repeat;
         a.song = song;
         Ok(())
@@ -418,6 +446,10 @@ impl Session {
         if op == "cancel" && self.preview.is_none() {
             return Ok(self.reply(&[], None));
         }
+        ensure!(
+            !self.drafts.active(),
+            "Waiting for the current Playlist edit"
+        );
         let mut target = None;
         let mut id = String::new();
         let mut gesture_id = String::new();
@@ -659,6 +691,7 @@ impl Session {
         Ok(())
     }
     fn failed(&mut self, error: String) -> Value {
+        self.discard_edits();
         self.eligible = (false, false);
         self.blocked = true;
         self.stop.stop();
@@ -701,10 +734,45 @@ impl Session {
         Some(event)
     }
 
+    fn replace_audio(&mut self, score: &mut Score, incremental: bool) -> Result<()> {
+        score.rides = self.score.rides.clone();
+        let Some(audio) = &mut self.audio else {
+            return Ok(());
+        };
+        if !audio.prepared() {
+            if audio.rate() != score.rate {
+                self.release();
+            }
+            return Ok(());
+        }
+        let next = self.version + 1;
+        if incremental {
+            self.score.materialize_spans();
+            score.materialize_spans();
+            if let Some(keys) = self
+                .score
+                .event_changes(score)
+                .filter(|keys| audio.fits(score, keys))
+            {
+                return audio
+                    .update(
+                        score,
+                        &keys,
+                        self.score.silenced != score.silenced,
+                        next,
+                        Some(&self.score),
+                    )
+                    .or_else(|_| audio.rebuild(score, next));
+            }
+        }
+        audio.rebuild(score, next)
+    }
+
     pub fn poll(&mut self) -> Vec<Value> {
         let failure = self.take_audio_failure();
         let mut out = vec![];
         while let Ok(e) = self.store.rx.try_recv() {
+            self.store.stamp = None;
             match e {
                 Event::Saved(id, seq) => {
                     let Some(p) = self.pending.pop_front() else {
@@ -717,12 +785,26 @@ impl Session {
                     }
                     self.store.seq = seq;
                     self.saved = p.version;
+                    self.drafts.observe(&[]);
                     let mut v = self.reply(&[], Some(&id));
                     v["kind"] = json!("saved");
                     v["saved"] = json!(self.saved);
                     out.push(v)
                 }
-                Event::External(edits, seq, h) => {
+                Event::Delta(edits, seq, operation, stamp) => {
+                    self.store.generation += 1;
+                    match self.apply_delta(&edits, seq, operation) {
+                        Ok(event) => {
+                            self.store.stamp = Some(stamp);
+                            out.push(event);
+                        }
+                        Err(_) => {
+                            self.discard_edits();
+                            self.store.reload(seq);
+                        }
+                    }
+                }
+                Event::External(edits, seq, h, operations) => {
                     self.store.generation += 1;
                     if self.blocked {
                         continue;
@@ -731,7 +813,7 @@ impl Session {
                         out.push(self.failed("conflict: external edit won".into()));
                         self.blocked = false;
                     }
-                    match self.external(edits, seq, h, &mut out) {
+                    match self.apply_committed_edits(edits, &operations, seq, h, &mut out) {
                         Ok(()) => (),
                         Err(e) => {
                             out.push(self.failed(format!("reloading workspace: {e:#}")));
@@ -739,72 +821,27 @@ impl Session {
                         }
                     }
                 }
-                Event::Reset(data, h) => {
+                Event::Reset(score, seq, h, operations) => {
                     self.store.generation += 1;
                     if !self.blocked && !self.pending.is_empty() {
                         out.push(self.failed("conflict: external edit won".into()))
                     }
 
-                    let seq = data["token"]
-                        .as_str()
-                        .unwrap()
-                        .rsplit_once('.')
-                        .unwrap()
-                        .1
-                        .parse()
-                        .unwrap();
-                    match Score::load(data) {
-                        Ok(mut score) => {
-                            let calm = self.audio.is_some()
-                                && !self.blocked
-                                && self.pending.is_empty()
-                                && self.preview.is_none();
-                            let compatible = if calm {
-                                self.score.event_changes(&score).filter(|keys| {
-                                    self.audio
-                                        .as_ref()
-                                        .is_some_and(|audio| audio.fits(&score, keys))
-                                })
-                            } else {
-                                None
-                            };
-                            if let Some(audio) =
-                                self.audio.as_mut().filter(|audio| audio.prepared())
-                            {
-                                score.rides = self.score.rides.clone();
-                                let next = self.version + 1;
-                                let played = match &compatible {
-                                    Some(keys) => audio
-                                        .update(
-                                            &score,
-                                            keys,
-                                            self.score.silenced != score.silenced,
-                                            next,
-                                            Some(&self.score),
-                                        )
-                                        .or_else(|_| audio.rebuild(&score, next)),
-                                    None => audio.rebuild(&score, next),
-                                };
-                                if let Err(err) = played {
-                                    self.stop.stop();
-                                    self.rest();
-                                    out.push(json!({"kind":"error","error":format!("Playback stopped: {err:#}")}));
-                                }
-                            } else if self.audio.as_ref().is_some_and(|a| a.rate() != score.rate) {
-                                self.release();
+                    match score {
+                        Ok(score) => {
+                            let calm =
+                                !self.blocked && self.pending.is_empty() && self.preview.is_none();
+                            self.drafts.observe(&operations);
+                            if let Err(err) = self.install_confirmed(score, calm) {
+                                out.push(json!({"kind":"error","error":format!("Playback stopped: {err:#}")}));
                             }
 
                             self.store.seq = seq;
-                            let frames = self.score.frames;
-                            self.score = score;
-                            self.follow_end(frames);
                             self.history = h;
                             self.eligible = self.history.availability();
                             self.preview = None;
                             self.pending.clear();
                             self.blocked = false;
-                            self.version += 1;
-                            self.saved = self.version;
                             let mut v = self.reply(&[], None);
                             v["kind"] = json!("reset");
                             out.push(v)

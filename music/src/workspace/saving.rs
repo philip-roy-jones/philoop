@@ -74,6 +74,86 @@ fn check_song(src: &Path, dest: &Path) -> Result<()> {
 }
 
 #[test]
+fn opening_a_recovered_song_stamps_the_rolled_back_file() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("source.phlp");
+    let view = project(&source, json!({"op":"create"}))?;
+    let db = Connection::open(&source)?;
+    db.execute_batch("INSERT INTO evidence VALUES('synthetic',0,zeroblob(360000))")?;
+    let before = fs::read(&source)?;
+    db.execute_batch("BEGIN IMMEDIATE; UPDATE workspace SET cursor=888; UPDATE evidence SET data=randomblob(length(data))")?;
+    db.cache_flush()?;
+    let interrupted = dir.path().join("interrupted.phlp");
+    fs::copy(&source, &interrupted)?;
+    fs::copy(
+        admission::journal(&source),
+        admission::journal(&interrupted),
+    )?;
+    db.execute_batch("ROLLBACK")?;
+    assert_ne!(fs::read(&interrupted)?, before);
+    let working = dir.path().join("working.phlp");
+    let (mut opened, current, _) =
+        SavedSong::open_with_history(&interrupted, &working, Some("musician"))?;
+    assert_eq!(current["token"], view["token"]);
+    assert_eq!(fs::read(&interrupted)?, before);
+    opened.save_revision(Some(&current))?;
+    Ok(())
+}
+
+#[test]
+fn an_open_that_races_a_replacement_leaves_no_working_files() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let original = song(&dir.path().join("source"))?;
+    let workspace = dir.path().join("working.phlp");
+    let replaced = original.clone();
+    AFTER_ASSETS.set(Some(Box::new(move || {
+        fs::write(replaced, b"another writer")?;
+        Ok(())
+    })));
+    let err = SavedSong::open(&original, &workspace).unwrap_err();
+    assert!(err.to_string().contains("changed while opening"), "{err:#}");
+    assert_eq!(fs::read(original)?, b"another writer");
+    assert!(!workspace.exists());
+    assert!(!dir.path().join(SAMPLE).exists());
+    assert!(!dir.path().join(PLUGIN).exists());
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn a_song_cannot_stage_media_through_a_link_to_another_folder() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let src = song(&dir.path().join("source"))?;
+    let other = tempfile::tempdir()?;
+    std::os::unix::fs::symlink(other.path(), dir.path().join("Samples"))?;
+    let dest = dir.path().join("Copy.phlp");
+    assert!(save_as(&src, &dest).is_err());
+    assert!(!dest.exists());
+    assert_eq!(fs::read_dir(other.path())?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn a_reused_or_archived_sample_cannot_hide_a_missing_desktop_input() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let original = song(&dir.path().join("source"))?;
+    let workspace = dir.path().join("working.phlp");
+    let (mut opened, view, _) =
+        SavedSong::open_with_history(&original, &workspace, Some("musician"))?;
+    let before = fs::read(&original)?;
+    fs::remove_file(dir.path().join(SAMPLE))?;
+    assert!(opened.save_revision(Some(&view)).is_err());
+    assert_eq!(fs::read(&original)?, before);
+    let other = tempfile::tempdir()?;
+    let next = other.path().join("next.phlp");
+    assert!(SavedSong::open_with_history(&workspace, &next, Some("musician")).is_err());
+    assert!(!next.exists());
+    assert!(!other.path().join(SAMPLE).exists());
+    copy_workspace(&workspace, &next)?;
+    check_song(&original, &next)
+}
+
+#[test]
 fn only_the_verified_song_can_be_saved_again() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let original = song(&dir.path().join("song"))?;

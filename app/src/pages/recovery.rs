@@ -92,18 +92,25 @@ impl Studio {
         };
         let saves = &self.pages.saves;
         let workspace = json!(song.workspace);
+        let entry = |edit: &PendingEdit| {
+            json!({
+                "operation_id":edit.id, "workspace":workspace,
+                "base":saves.lineage.back(), "edit":edit.command
+            })
+        };
+        let mut tail = saves.commands.iter().rev();
+        if let (Some(next), Some(previous)) = (tail.next(), tail.next()) {
+            if self.bridge.extend_backup(work, &previous.id, entry(next)) {
+                return;
+            }
+        }
         let mut drafts: Vec<_> = self
             .unconfirmed
             .iter()
             .filter(|entry| entry["workspace"] == workspace)
             .cloned()
             .collect();
-        drafts.extend(saves.commands.iter().map(|edit| {
-            json!({
-                "operation_id":edit.id, "workspace":song.workspace,
-                "base":saves.lineage.back(), "edit":edit.command
-            })
-        }));
+        drafts.extend(saves.commands.iter().map(entry));
         if let Err(e) = self.bridge.remember(work.pending_backup(drafts)) {
             self.pages.failed = format!("Could not keep pending edits for recovery. {e}");
         }

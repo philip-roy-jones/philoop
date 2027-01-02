@@ -12,9 +12,6 @@ enum Playback {
     Paused {
         origin: u64,
     },
-    ChangingTempo {
-        origin: u64,
-    },
     Song {
         origin: u64,
         start: u64,
@@ -46,32 +43,65 @@ impl Default for Transport {
 }
 
 impl Transport {
+    fn follow_grid(
+        &mut self,
+        old: &authoring_bridge::Grid,
+        song: &Song,
+        position: &mut u64,
+        range: &mut Option<[u64; 2]>,
+    ) {
+        if old.tempo() == song.grid.tempo() {
+            return;
+        }
+        let at = |frame: u64| old.follow(frame, &song.grid).min(song.horizon - 1);
+        *position = at(*position);
+        self.follow(at);
+        *range = range.map(|[a, b]| [at(a), at(b)]).filter(|[a, b]| a < b);
+    }
+
     fn follow(&mut self, at: impl Fn(u64) -> u64) {
         match &mut self.playback {
-            Playback::Song { origin, start, .. } => {
+            Playback::Song {
+                origin,
+                start,
+                pending,
+            } => {
                 *origin = at(*origin);
                 *start = at(*start);
+                if let Some(cmd) = pending {
+                    if let Some(frame) = cmd["frame"].as_u64() {
+                        cmd["frame"] = json!(at(frame));
+                    }
+                    if let Some(visits) = cmd.get_mut("visits").and_then(Value::as_array_mut) {
+                        for span in visits {
+                            if let (Some(start), Some(end)) = (span[0].as_u64(), span[1].as_u64()) {
+                                *span = json!([at(start), at(end)]);
+                            }
+                        }
+                    }
+                }
             }
-            Playback::Paused { origin } | Playback::ChangingTempo { origin } => {
-                *origin = at(*origin)
-            }
+            Playback::Paused { origin } => *origin = at(*origin),
             _ => {}
         }
     }
 }
 
 impl Studio {
+    pub(super) fn follow_preview_tempo(&mut self) {
+        let Some(song) = self.song.as_mut().and_then(Arc::get_mut) else {
+            return;
+        };
+        if let Ok(previous) = song.project_timing() {
+            self.transport
+                .follow_grid(&previous, song, &mut self.position, &mut self.range);
+        }
+    }
+
     pub(super) fn follow_tempo(&mut self, song: &Song) {
         let Some(old) = &self.song else { return };
-        if old.grid.tempo() != song.grid.tempo() {
-            let at = |frame: u64| old.grid.follow(frame, &song.grid).min(song.horizon - 1);
-            self.position = at(self.position);
-            self.transport.follow(at);
-            self.range = self
-                .range
-                .map(|[a, b]| [at(a), at(b)])
-                .filter(|[a, b]| a < b);
-        }
+        self.transport
+            .follow_grid(&old.grid, song, &mut self.position, &mut self.range);
     }
 
     pub(super) fn playing(&self) -> bool {
@@ -212,18 +242,6 @@ impl Studio {
         self.transport.playback = paused;
     }
 
-    pub(super) fn suspend_for_tempo(&mut self) {
-        if let Playback::Song { start, .. } = self.transport.playback {
-            self.pause_song(Playback::ChangingTempo { origin: start });
-        }
-    }
-
-    pub(super) fn resume_after_tempo(&mut self) {
-        if matches!(self.transport.playback, Playback::ChangingTempo { .. }) {
-            self.play();
-        }
-    }
-
     pub(super) fn play(&mut self) {
         if self.playing() {
             self.stop();
@@ -233,7 +251,7 @@ impl Studio {
             return;
         }
         let origin = match self.transport.playback {
-            Playback::Paused { origin } | Playback::ChangingTempo { origin } => origin,
+            Playback::Paused { origin } => origin,
             _ => self.position,
         };
         self.transport.playback = Playback::Song {
@@ -275,11 +293,15 @@ impl Studio {
         )
     }
 
-    fn play_or_defer(&mut self, cmd: Value) {
+    fn play_or_defer(&mut self, mut cmd: Value) {
         if let Playback::Song { pending, .. } = &mut self.transport.playback {
-            if self.pages.saves.active() && !self.pages.saves.mixer_only() {
+            if self.pages.saves.active() && !self.pages.saves.live() {
                 *pending = Some(cmd);
             } else {
+                if let Some(id) = self.pages.saves.audible() {
+                    cmd["draft"] = json!(id);
+                    self.pages.saves.started_play |= cmd["op"] == "play" && cmd["jump"] != true;
+                }
                 self.submit(cmd);
             }
         }
@@ -288,6 +310,17 @@ impl Studio {
     pub(super) fn resume_pending_play(&mut self) {
         if let Playback::Song { pending, .. } = &mut self.transport.playback {
             if let Some(cmd) = pending.take() {
+                self.play_or_defer(cmd);
+            }
+        }
+    }
+
+    pub(super) fn await_committed_play(&mut self, mut cmd: Value) {
+        if let Playback::Song { pending, .. } = &mut self.transport.playback {
+            cmd.as_object_mut().unwrap().remove("draft");
+            if self.pages.saves.active() {
+                *pending = Some(cmd);
+            } else {
                 self.submit(cmd);
             }
         }
@@ -450,15 +483,6 @@ impl Studio {
         self.jump(self.cue(s), false);
     }
 
-    pub(super) fn standby(&mut self) {
-        if self.playing() || self.opening() || self.reloading || self.pages.needs_refresh {
-            return;
-        }
-        if let Some(control) = &mut self.control {
-            control.standby();
-        }
-    }
-
     pub(super) fn update_playback(&mut self, state: &Value, moved: bool) {
         if self.playing() && !self.play_pending() {
             let missed = state["missed"].as_u64().unwrap_or_default();
@@ -477,7 +501,7 @@ impl Studio {
                     self.position = state["frame"].as_u64().unwrap_or(self.position);
                     self.visit = state["visit"].as_u64().unwrap_or_default() as usize;
                 }
-            } else {
+            } else if moved {
                 self.stop()
             }
         }

@@ -96,7 +96,9 @@ pub(super) fn items<'a>(d: &'a Pages, rows: &'a Rows) -> impl Iterator<Item = It
             Some(
                 lane.clips(bar)
                     .iter()
-                    .map(|clip| Item {
+                    .enumerate()
+                    .map(|(index, clip)| Item {
+                        index,
                         pick: Pick::Automation(row.clone(), clip.id.clone()),
                         track: rows.position(row, clip.row).unwrap_or(1),
                         span: [clip.tick as f64, (clip.tick + clip.length) as f64],

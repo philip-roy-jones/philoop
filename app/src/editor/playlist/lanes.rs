@@ -25,16 +25,10 @@ pub(super) fn position(pick: &Pick, row: u16) -> Value {
 }
 
 impl Rows {
-    pub(super) fn source<'a>(&self, d: &'a Pages, pick: &Pick) -> Option<&'a philoop::TrackView> {
-        let id = match pick {
-            Pick::Midi(id) => d
-                .view
-                .clips
-                .iter()
-                .find(|c| c.id == *id)?
-                .instruments
-                .first()?,
-            Pick::Audio(id) => &d.view.audio.iter().find(|a| a.id == *id)?.track,
+    pub(super) fn source<'a>(&self, d: &'a Pages, item: &Item) -> Option<&'a philoop::TrackView> {
+        let id = match item.pick {
+            Pick::Midi(_) => d.view.clips[item.index].instruments.first()?,
+            Pick::Audio(_) => &d.view.audio[item.index].track,
             Pick::Automation(..) => return None,
         };
         d.view.tracks.get(*self.strips.get(id)?)

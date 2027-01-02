@@ -321,6 +321,7 @@ impl Effect for Fader {
 pub struct Audio {
     pub engine: Engine,
     pub visits: Vec<[u64; 2]>,
+    pub(super) play_clock: Option<crate::Clock>,
     pub repeat: bool,
     /// Playing the whole song and the silence after it.
     pub song: bool,
@@ -348,8 +349,11 @@ pub struct Audio {
     told: BTreeMap<String, TrackInfo>,
     offline: bool,
     racks: BTreeMap<String, Rack>,
-    hits: BTreeMap<(String, String), u64>,
+    hits: BTreeMap<String, BTreeMap<String, u64>>,
     active: BTreeSet<u64>,
+    /// The current engine graph retains disabled Playlist hits. A full
+    /// install omits them, even if their preview rows remain cached.
+    gated: bool,
     media: BTreeMap<String, u64>,
     swapped_media: BTreeMap<String, u64>,
     root: PathBuf,
@@ -359,6 +363,37 @@ pub struct Audio {
 struct Rack {
     slots: Vec<u64>,
     patches: Vec<String>,
+}
+
+/// Generated clip IDs arrive in ordered runs, one per sampler. Seek on
+/// the first hit of each run and walk the index until a gap or reorder.
+fn clip_ids(clips: &BTreeMap<String, u64>) -> impl FnMut(&str) -> Option<u64> + '_ {
+    use std::ops::Bound::{Included, Unbounded};
+    let mut run = clips.range::<String, _>(..).peekable();
+    move |key| {
+        if run.peek().is_none_or(|(name, _)| name.as_str() != key) {
+            run = clips.range::<str, _>((Included(key), Unbounded)).peekable();
+        }
+        run.next()
+            .filter(|(name, _)| name.as_str() == key)
+            .map(|(_, id)| *id)
+    }
+}
+
+#[test]
+fn clip_lookup_handles_ordered_runs_with_gaps_and_missing_hits() {
+    let clips = BTreeMap::from([
+        ("audio".to_owned(), 1),
+        ("key.1".to_owned(), 2),
+        ("key.2".to_owned(), 3),
+        ("key.4".to_owned(), 4),
+    ]);
+    let mut find = clip_ids(&clips);
+    for key in [
+        "key.1", "key.2", "key.3", "key.4", "audio", "key.2", "key.2", "z",
+    ] {
+        assert_eq!(find(key), clips.get(key).copied());
+    }
 }
 
 fn names(v: &Value) -> impl Iterator<Item = &str> {
@@ -767,6 +802,7 @@ impl Audio {
         Ok(Self {
             engine: Engine::with_stop(rate, block, output, stop)?,
             visits: vec![],
+            play_clock: None,
             repeat: false,
             song: false,
             revision: 0,
@@ -795,6 +831,7 @@ impl Audio {
             racks: BTreeMap::new(),
             hits: BTreeMap::new(),
             active: BTreeSet::new(),
+            gated: false,
             media: BTreeMap::new(),
             swapped_media: BTreeMap::new(),
             root: root.to_owned(),
@@ -865,8 +902,28 @@ impl Audio {
         let mut a = Self::reference(score.rate, root, block, output, stop)?;
         a.registry = registry;
         a.offline = offline;
-        let edits = a.build(score, stem)?;
-        a.engine.submit(0, version, edits)?;
+        let cache = !offline
+            && stem.is_none()
+            && (!score.gated.is_empty()
+                || score
+                    .muted_clips
+                    .iter()
+                    .any(|id| score.raw["clips"][id]["mute"] != true)
+                    && crate::playlist::preview::can_fast_lane(&score.raw));
+        if cache {
+            let mut disabled = Vec::new();
+            let admission = a
+                .build(score, stem, Some(&mut disabled))
+                .and_then(|edits| a.engine.submit_gated(0, version, edits, disabled));
+            if admission.is_ok() {
+                a.gated = true;
+            } else {
+                a.install(score, a.registry.clone(), version)?;
+            }
+        } else {
+            let edits = a.build(score, stem, None)?;
+            a.engine.submit(0, version, edits)?;
+        }
         a.revision = version;
         a.graph = true;
         Ok(a)
@@ -890,7 +947,7 @@ impl Audio {
             "The sample rate changed. Press Space to hear the song again."
         );
         let kept = std::mem::replace(&mut self.registry, registry);
-        let installed = self.swap(|a| a.build(score, None), version);
+        let installed = self.swap(|a| a.build(score, None, None), version, Some(score));
         match installed {
             Ok(()) => self.graph = true,
             Err(_) => self.registry = kept,
@@ -899,7 +956,8 @@ impl Audio {
     }
     /// Let go of the graph and keep the output open and silent.
     pub fn clear(&mut self, version: u64) -> Result<()> {
-        self.swap(|_| Ok(vec![]), version)?;
+        self.swap(|_| Ok(vec![]), version, None)?;
+        self.play_clock = None;
         self.graph = false;
         Ok(())
     }
@@ -909,6 +967,7 @@ impl Audio {
         &mut self,
         build: impl FnOnce(&mut Self) -> Result<Vec<Edit>>,
         version: u64,
+        score: Option<&Score>,
     ) -> Result<()> {
         let running = (
             std::mem::take(&mut self.tracks),
@@ -930,8 +989,7 @@ impl Audio {
             std::mem::take(&mut self.told),
         );
         self.routed = false;
-        let built =
-            build(self).and_then(|edits| self.engine.replace(self.revision, version, edits));
+        let built = build(self).and_then(|edits| self.publish(score, version, edits, true));
         if let Err(error) = built {
             (
                 self.tracks,
@@ -954,10 +1012,68 @@ impl Audio {
             ) = running;
             return Err(error);
         }
+        self.gated = false;
         self.revision = version;
         Ok(())
     }
-    fn build(&mut self, score: &Score, stem: Option<(&str, bool)>) -> Result<Vec<Edit>> {
+    /// A tempo revision changes the source schedule, route and playhead at
+    /// the same output boundary. The writer converts exact beats at the
+    /// render head, including any blocks already queued for the device.
+    fn publish(
+        &mut self,
+        score: Option<&Score>,
+        version: u64,
+        edits: Vec<Edit>,
+        replace: bool,
+    ) -> Result<()> {
+        let base = self.revision;
+        self.schedule(score, |engine, tempo| {
+            engine.revise(base, version, edits, replace, tempo)
+        })
+    }
+
+    fn schedule(
+        &mut self,
+        score: Option<&Score>,
+        send: impl FnOnce(&mut Engine, Option<philoop_engine::session::Tempo<'_>>) -> Result<()>,
+    ) -> Result<()> {
+        let Some((clock, score)) = self
+            .play_clock
+            .as_ref()
+            .zip(score)
+            .filter(|(clock, score)| !clock.same_tempo(&score.clock))
+        else {
+            return send(&mut self.engine, None);
+        };
+        let horizon = score.horizon();
+        let at = |frame| Ok(clock.follow(frame, &score.clock)?.min(horizon - 1));
+        let visits = if self.song {
+            vec![[0, horizon]]
+        } else {
+            self.visits
+                .iter()
+                .map(|&[a, b]| {
+                    let a = at(a)?;
+                    Ok([a, at(b)?.max(a + 1)])
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
+        let tempo = philoop_engine::session::Tempo {
+            visits: visits.clone().into(),
+            wrap: self.song.then_some(score.frames),
+            frame: &at,
+        };
+        send(&mut self.engine, Some(tempo))?;
+        self.play_clock = Some(score.clock.clone());
+        self.visits = visits;
+        Ok(())
+    }
+    fn build(
+        &mut self,
+        score: &Score,
+        stem: Option<(&str, bool)>,
+        mut disabled: Option<&mut Vec<u64>>,
+    ) -> Result<Vec<Edit>> {
         let raw = &score.raw;
         ensure!(
             score.output == "score/mix",
@@ -1085,8 +1201,10 @@ impl Audio {
         }
         for kind in ["clips", "notes"] {
             for id in raw[kind].as_object().into_iter().flat_map(|m| m.keys()) {
+                let muted =
+                    kind == "clips" && (score.muted_clips.contains(id) || score.gated_clip(id));
                 if kind == "clips"
-                    && (score.muted_clips.contains(id)
+                    && (muted && (disabled.is_none() || raw[kind][id]["mute"] == true)
                         || !a
                             .tracks
                             .contains_key(raw[kind][id]["track"].as_str().unwrap_or("backing")))
@@ -1097,6 +1215,9 @@ impl Audio {
                     continue;
                 }
                 let hit = a.hit(score, kind, id)?;
+                if let Some(ids) = disabled.as_mut().filter(|_| muted) {
+                    ids.push(hit.id);
+                }
                 a.active.insert(hit.id);
                 edits.push(Edit::Put(hit));
             }
@@ -1443,25 +1564,115 @@ impl Audio {
         self.build_hit(score, kind, key)
             .with_context(|| format!("{kind} {key}"))
     }
+    pub(super) fn clip_stop(frames: u64, horizon: u64, end: u64, sampler_stop: u64) -> u64 {
+        if end >= frames {
+            sampler_stop.min(horizon).max(end)
+        } else {
+            end
+        }
+    }
+
+    pub(super) fn clip_lookup(&self) -> impl FnMut(&str) -> Option<u64> + '_ {
+        let mut lookup = self.hits.get("clips").map(clip_ids);
+        move |key| lookup.as_mut().and_then(|find| find(key))
+    }
+
+    pub(super) fn active_clip(&self, key: &str) -> bool {
+        self.hits
+            .get("clips")
+            .and_then(|ids| ids.get(key))
+            .is_some_and(|id| self.active.contains(id))
+    }
+
+    pub(super) fn retains_gates(&self) -> bool {
+        self.gated
+    }
+
+    /// Change Playlist audibility without rebuilding or copying any media.
+    /// A false result requests ordinary expansion for a previously omitted hit.
+    pub(super) fn gates(
+        &mut self,
+        score: &Score,
+        version: u64,
+        gated: &BTreeSet<String>,
+        muted: &BTreeSet<String>,
+    ) -> Result<bool> {
+        if !score.gated.is_empty() && !self.gated
+            || score
+                .muted_clips
+                .difference(muted)
+                .any(|id| !self.active_clip(id))
+        {
+            return Ok(false);
+        }
+        let mut disabled = Vec::new();
+        {
+            let mut lookup = self.clip_lookup();
+            for placement in gated {
+                let prefix = crate::playlist::occurrence_id(placement, "");
+                for notes in score.sampler_notes.values() {
+                    for (id, _) in notes
+                        .range(prefix.clone()..)
+                        .take_while(|(id, _)| id.starts_with(&prefix))
+                    {
+                        let Some(hit) = lookup(id) else {
+                            return Ok(false);
+                        };
+                        disabled.push(hit);
+                    }
+                }
+            }
+            for id in muted {
+                if let Some(hit) = lookup(id).filter(|hit| self.active.contains(hit)) {
+                    disabled.push(hit);
+                }
+            }
+        }
+        let retained = !disabled.is_empty() || !gated.is_empty();
+        self.engine.gates(self.revision, version, disabled)?;
+        self.gated = retained;
+        self.revision = version;
+        Ok(true)
+    }
+
+    /// Move scheduled hits without cloning their media or rebuilding routing.
+    pub(super) fn retime(
+        &mut self,
+        score: &Score,
+        version: u64,
+        edits: Vec<crate::playlist::timing::Span>,
+    ) -> Result<()> {
+        let base = self.revision;
+        self.schedule(Some(score), |engine, tempo| {
+            engine.retime(base, version, edits, tempo)
+        })?;
+        self.revision = version;
+        Ok(())
+    }
+
     fn build_hit(&mut self, score: &Score, kind: &str, key: &str) -> Result<Hit> {
         let v = &score.raw[kind][key];
         let id = *self
             .hits
-            .entry((kind.into(), key.into()))
+            .entry(kind.into())
+            .or_default()
+            .entry(key.into())
             .or_insert_with(|| {
                 self.next += 1;
                 self.next
             });
         if kind == "clips" {
+            let live = score.live_clip(key, v);
+            let v = live.as_ref();
             let clip = score.clip(v)?;
             let (bus, stop) = if v["sampler"] == true {
                 let bus = self.samplers.get(clip.track).context("unknown Sampler")?.0;
-                let stop = v["sampler_stop"]
-                    .as_u64()
-                    .filter(|_| clip.span[1] >= score.frames)
-                    .unwrap_or(clip.span[1])
-                    .min(score.horizon())
-                    .max(clip.span[1]);
+                let stop = Self::clip_stop(
+                    score.frames,
+                    score.horizon(),
+                    clip.span[1],
+                    v["sampler_stop"].as_u64().unwrap_or(clip.span[1]),
+                );
                 (bus, stop)
             } else {
                 (
@@ -1620,6 +1831,9 @@ impl Audio {
         let lanes = score.automation.get(id);
         let status = self.engine.status();
         for (key, note) in notes {
+            if !self.gated && score.gated_clip(key) {
+                continue;
+            }
             let past = !controls.is_empty() && status.playing && note.frame < status.position;
             if past && !status.repeat {
                 continue;
@@ -1661,6 +1875,14 @@ impl Audio {
         if !self.prepared() {
             return Ok(());
         }
+        ensure!(
+            !self.gated
+                || (previous.is_none()
+                    && !keys.iter().any(|(kind, key)| {
+                        kind == "clips" && !crate::playlist::generated(key)
+                    })),
+            "Reconcile Playlist gates with the new graph"
+        );
         score.validate_layout()?;
         ensure!(
             self.fits(score, keys),
@@ -1950,21 +2172,23 @@ impl Audio {
                 continue;
             } else if score.raw[kind].get(key).is_some()
                 && (kind != "notes" || self.direct_voice(score, key)?)
-                && (kind != "clips" || !score.muted_clips.contains(key))
+                && (kind != "clips"
+                    || !score.muted_clips.contains(key) && (self.gated || !score.gated_clip(key)))
             {
                 let hit = self.hit(score, kind, key)?;
                 active.push((hit.id, true));
                 edits.push(Edit::Put(hit));
             } else if let Some(id) = self
                 .hits
-                .get(&(kind.clone(), key.clone()))
+                .get(kind)
+                .and_then(|ids| ids.get(key))
                 .filter(|id| self.active.contains(id))
             {
                 edits.push(Edit::Remove(*id));
                 active.push((*id, false));
             }
         }
-        self.engine.submit(self.revision, version, edits)?;
+        self.publish(Some(score), version, edits, false)?;
         if let Some(ports) = ports {
             self.plugin_ports = ports;
         }
@@ -2034,6 +2258,7 @@ impl Audio {
                 source,
             },
         )?;
+        self.play_clock = None;
         Ok(())
     }
     /// Sum every path to Master once, including converging branches. The

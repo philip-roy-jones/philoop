@@ -773,6 +773,9 @@ fn waveform_edits_keep_independent_beat_and_frame_endpoints() -> Result<()> {
 
 #[test]
 fn streaming_limits_are_checked_in_both_edit_orders() -> Result<()> {
+    let limits = &Desk::default().request(&json!({"op":"describe"}), false)?["playback_limits"];
+    assert_eq!(limits["streamed_intervals"], 1024);
+    assert_eq!(limits["simultaneous_streamed_intervals"], 128);
     let dir = tempfile::tempdir()?;
     let (mut desk, start) = song(dir.path())?;
     let wav = dir.path().join("long.wav");
@@ -785,12 +788,15 @@ fn streaming_limits_are_checked_in_both_edit_orders() -> Result<()> {
             .map(|i| {
                 (
                     format!("hat{i}"),
-                    json!({"pitch":60,"tick":192*i,"duration":120,"velocity":90}),
+                    json!({"pitch":60,"tick":i,"duration":120,"velocity":90}),
                 )
             })
             .collect::<serde_json::Map<_, _>>();
         let edits: Vec<Value> = (1..=8)
-            .map(|n| json!({"path":["playlist","patterns",format!("hat.{n}"),"events"],"value":events}))
+            .map(|n| {
+                json!({"path":["playlist","patterns",format!("hat.{n}"),"events"],
+                "value":if n == 1 { json!(events) } else { json!({}) }})
+            })
             .collect();
         json!({"op":"arrange","token":token,"edits":edits})
     };
@@ -807,12 +813,12 @@ fn streaming_limits_are_checked_in_both_edit_orders() -> Result<()> {
         );
         Ok(())
     };
-    let many = desk.request(&hits(&start["token"], 17), false)?;
+    let many = desk.request(&hits(&start["token"], 129), false)?;
     refuse(&mut desk, load(&many["token"]))?;
-    let fewer = desk.request(&hits(&many["token"], 16), false)?;
+    let fewer = desk.request(&hits(&many["token"], 128), false)?;
     let full = desk.request(&load(&fewer["token"]), false)?;
     let before = hear(&desk, &full)?;
-    refuse(&mut desk, hits(&full["token"], 17))?;
+    refuse(&mut desk, hits(&full["token"], 129))?;
     assert_eq!(before, hear(&desk, &full)?);
     Ok(())
 }

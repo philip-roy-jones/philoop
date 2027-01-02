@@ -35,7 +35,7 @@ mod store;
 mod tests;
 pub mod worker;
 
-pub use identity::{digest, sha};
+pub use identity::{digest, project_digests, sha};
 pub use plugin::serve_clap;
 pub(crate) use replay::monitor_width;
 

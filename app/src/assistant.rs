@@ -18,6 +18,20 @@ pub use recorder::{AudioNote, Input};
 pub use thread::Finished;
 use thread::Turn;
 
+pub(crate) fn curve_summary(
+    id: &str,
+    curve: &philoop_music::playlist::Curve,
+    bar: u64,
+    added: bool,
+) -> String {
+    let points = curve.source_lane(bar).points.len();
+    let targets = curve.targets.len();
+    let action = if added { "Added" } else { "Edited" };
+    let point = if points == 1 { "point" } else { "points" };
+    let target = if targets == 1 { "target" } else { "targets" };
+    format!("{action} Automation {id}   {points} {point} · {targets} {target}")
+}
+
 fn time(frame: u64, rate: u64) -> String {
     let t = frame.saturating_mul(1000) / rate.max(1);
     format!("{:02}:{:02}.{:03}", t / 60000, (t / 1000) % 60, t % 1000)
@@ -405,7 +419,13 @@ impl Agent {
         Some(cmd)
     }
 
-    pub fn record(&mut self, before: &Song, after: &Song, status: Option<&str>) {
+    pub fn record(
+        &mut self,
+        before: &Song,
+        after: &Song,
+        status: Option<&str>,
+        local_change: Option<String>,
+    ) {
         let mut changes = vec![];
         for t in &after.tracks {
             let Some(old) = before.tracks.iter().find(|o| o.id == t.id) else {
@@ -518,14 +538,7 @@ impl Agent {
                 if old == Some(curve) {
                     continue;
                 }
-                let points = curve.source_lane(after.meter.bar()).points.len();
-                let targets = curve.targets.len();
-                let action = if old.is_none() { "Added" } else { "Edited" };
-                let point = if points == 1 { "point" } else { "points" };
-                let target = if targets == 1 { "target" } else { "targets" };
-                changes.push(format!(
-                    "{action} Automation {id}   {points} {point} · {targets} {target}"
-                ));
+                changes.push(curve_summary(id, curve, after.meter.bar(), old.is_none()));
             }
             for id in previous.playlist.curves.keys() {
                 if !curves.contains_key(id) {
@@ -570,7 +583,7 @@ impl Agent {
             }
         }
         if changes.is_empty() {
-            changes.push("Song updated".into());
+            changes.push(local_change.unwrap_or_else(|| "Song updated".into()));
         }
         let who = if status == Some("Shared edit received") {
             "External edit"

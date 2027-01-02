@@ -292,6 +292,14 @@ fn a_new_meter_keeps_playback_running() {
     d.space();
 }
 
+fn wheel_tempo(d: &mut Desktop, steps: f32) {
+    d.frame(vec![Input::MouseWheel {
+        unit: MouseWheelUnit::Line,
+        delta: vec2(0., steps),
+        modifiers: Modifiers::NONE,
+    }]);
+}
+
 #[test]
 fn the_tempo_drags_scrolls_and_types_like_fl_studio() {
     let mut d = open();
@@ -348,12 +356,10 @@ fn the_tempo_drags_scrolls_and_types_like_fl_studio() {
     (0..40).for_each(|_| d.frame(vec![]));
     assert_eq!((token(&d), bpm(&d)), (t.clone(), "130".into()));
     d.motion(tempo);
-    for _ in 0..2 {
-        d.frame(vec![Input::MouseWheel {
-            unit: MouseWheelUnit::Line,
-            delta: vec2(0., 1.),
-            modifiers: Modifiers::NONE,
-        }]);
+    for expected in ["131", "132"] {
+        wheel_tempo(&mut d, 1.);
+        assert_eq!(bpm(&d), expected);
+        assert!(d.app.pending() && !d.app.bridge.unsettled());
     }
     assert_eq!(token(&d), t);
     pause(&mut d);
@@ -379,6 +385,160 @@ fn the_tempo_drags_scrolls_and_types_like_fl_studio() {
 }
 
 #[test]
+fn the_tempo_wheel_plays_each_change_before_saving_the_burst() {
+    let mut d = Desktop::open("0", Output::Manual);
+    let db = rusqlite::Connection::open(d.workspace()).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let old = token(&d);
+    d.app.set_range(Some([24_000, 36_000]));
+    d.space();
+    d.motion(at(&d, "tempo"));
+    for (steps, frame) in [(-20., 28_800), (-10., 32_000)] {
+        wheel_tempo(&mut d, steps);
+        assert_eq!(data(&d).view.miniatures["keys.1"][0].0, frame);
+        assert_eq!(d.app.position, frame);
+        assert!(d.app.playing() && !d.app.play_pending());
+        assert!(d.app.pending() && !d.app.bridge.unsettled());
+    }
+    let heard = d.pull(128);
+    assert_eq!(token(&d), old);
+    d.frame(vec![Input::PointerGone]);
+    assert!(d.app.bridge.unsettled());
+    db.execute_batch("ROLLBACK").unwrap();
+    settle(&mut d, &old);
+    assert_eq!(data(&d).score["tempo"], json!([[0, 90]]));
+    assert!(d.app.unconfirmed.is_empty());
+    compare(&heard, &d.render(32_128)[32_000..]);
+}
+
+#[test]
+fn playing_loop_follows_tempo_and_cancel_without_restarting() {
+    let mut d = Desktop::open("0", Output::Manual);
+    let original = d.render(36_000);
+    let db = rusqlite::Connection::open(d.workspace()).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let old = token(&d);
+    d.app.set_range(Some([24_000, 36_000]));
+    d.space();
+    d.pull(11_904);
+    let start = d.status();
+    assert_eq!(start["frame"], 35_904);
+    d.motion(at(&d, "tempo"));
+    wheel_tempo(&mut d, -30.);
+    assert_eq!(d.app.range, Some([32_000, 48_000]));
+    d.pull(256);
+    let turn = d.status();
+    assert_eq!(turn["frame"], 32_128);
+    assert_eq!(turn["iteration"], 1);
+    d.key(Key::Z, Modifiers::COMMAND);
+    assert_eq!(d.app.range, Some([24_000, 36_000]));
+    compare(&d.pull(128), &original[24_096..24_224]);
+    let back = d.status();
+    assert_eq!(back["frame"], 24_224);
+    for status in [turn, back] {
+        assert_eq!(status["playing"], true);
+        assert_eq!(status["epoch"], start["epoch"]);
+        assert_eq!(status["started_at"], start["started_at"]);
+        assert_eq!(status["gaps"], 0);
+    }
+    assert_eq!(token(&d), old);
+    db.execute_batch("ROLLBACK").unwrap();
+    settle(&mut d, &old);
+}
+
+#[test]
+fn undo_during_a_wheel_burst_restores_the_starting_tempo_immediately() {
+    let mut d = Desktop::open("0", Output::Manual);
+    let db = rusqlite::Connection::open(d.workspace()).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let old = token(&d);
+    d.motion(at(&d, "tempo"));
+    wheel_tempo(&mut d, 1.);
+    wheel_tempo(&mut d, 1.);
+    assert_eq!(d.app.song.as_ref().unwrap().bpm, "122");
+    d.key(Key::Z, Modifiers::COMMAND);
+    assert_eq!(d.app.song.as_ref().unwrap().bpm, "120");
+    assert_eq!(token(&d), old);
+    db.execute_batch("ROLLBACK").unwrap();
+    settle(&mut d, &old);
+    assert_eq!(d.app.song.as_ref().unwrap().bpm, "120");
+    assert!(d.app.unconfirmed.is_empty());
+}
+
+#[test]
+fn scrolling_back_to_the_starting_tempo_keeps_the_original_audio_and_history() {
+    let mut d = Desktop::open("0", Output::Manual);
+    let old = token(&d);
+    let original = d.render(24_128);
+    d.motion(at(&d, "tempo"));
+    wheel_tempo(&mut d, 1.);
+    wheel_tempo(&mut d, -1.);
+    assert_eq!(d.app.song.as_ref().unwrap().bpm, "120");
+    d.app.set_range(Some([24_000, 36_000]));
+    d.space();
+    compare(&d.pull(128), &original[24_000..]);
+    d.frame(vec![Input::PointerGone]);
+    d.saved();
+    assert_eq!(token(&d), old);
+    assert!(d.app.unconfirmed.is_empty());
+    assert!(!d.app.dirty());
+}
+
+#[test]
+fn a_rejected_tempo_burst_restores_the_grid_and_keeps_only_the_final_choice() {
+    let mut d = Desktop::open("0", Output::Manual);
+    let old = token(&d);
+    rusqlite::Connection::open(d.workspace()).unwrap()
+        .execute_batch("CREATE TRIGGER refuse BEFORE INSERT ON changes BEGIN SELECT RAISE(ABORT,'rejected'); END;")
+        .unwrap();
+    d.motion(at(&d, "tempo"));
+    wheel_tempo(&mut d, 1.);
+    wheel_tempo(&mut d, 1.);
+    assert_eq!(d.app.song.as_ref().unwrap().bpm, "122");
+    d.frame(vec![Input::PointerGone]);
+    d.saved();
+    assert_eq!(token(&d), old);
+    assert_eq!(d.app.song.as_ref().unwrap().bpm, "120");
+    assert_eq!(data(&d).view.miniatures["keys.1"][0].0, 24_000);
+    assert_eq!(d.app.unconfirmed.len(), 1);
+    assert_eq!(
+        d.app.unconfirmed[0]["edit"],
+        json!({"op":"tempo","bpm":122})
+    );
+}
+
+#[test]
+fn saving_during_a_tempo_burst_retimes_an_unsaved_audio_move_only_once() {
+    let mut d = Desktop::open("0", Output::Manual);
+    let db = rusqlite::Connection::open(d.workspace()).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let old = token(&d);
+    assert!(d.app.edit(json!({"op":"arrange","edits":[
+        {"path":["clips","moving","span"],"frames":[24004,48004]}
+    ]})));
+    d.app.show_release();
+    d.motion(at(&d, "tempo"));
+    wheel_tempo(&mut d, 1.);
+    wheel_tempo(&mut d, 1.);
+    let span = json!([23610, 47610]);
+    assert_eq!(data(&d).score["clips"]["moving"]["span"], span);
+    d.key(Key::S, Modifiers::COMMAND);
+    assert!(d.app.save_request.is_some());
+    db.execute_batch("ROLLBACK").unwrap();
+    d.wait(|a| !a.pending() && !a.bridge.unsettled() && !a.saving && a.save_request.is_none());
+    assert!(d.app.unconfirmed.is_empty());
+    assert!(!d.app.dirty());
+    let (id, seq) = old.rsplit_once('.').unwrap();
+    assert_eq!(
+        token(&d),
+        format!("{id}.{}", seq.parse::<u64>().unwrap() + 2)
+    );
+    let saved = philoop::snapshot(&d.dir.path().join("test.phlp"), None).unwrap();
+    assert_eq!(saved["score"]["tempo"], json!([[0, 122]]));
+    assert_eq!(saved["score"]["clips"]["moving"]["span"], span);
+}
+
+#[test]
 fn a_new_tempo_plays_on_from_the_same_beat() {
     let mut d = open();
     d.space();
@@ -386,6 +546,8 @@ fn a_new_tempo_plays_on_from_the_same_beat() {
     d.pull(48000);
     d.wait(|s| s.position >= 48000);
     let at = d.app.position;
+    let db = rusqlite::Connection::open(d.workspace()).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
     let t = token(&d);
     let tempo = d.app.pages.probes["tempo"];
     d.motion(tempo);
@@ -393,6 +555,12 @@ fn a_new_tempo_plays_on_from_the_same_beat() {
     d.motion(tempo - vec2(0., 20.));
     d.motion(tempo - vec2(0., 40.));
     d.button(tempo - vec2(0., 40.), false);
+    assert_eq!(d.app.song.as_ref().unwrap().bpm, "130");
+    assert!(d.app.playing() && !d.app.play_pending());
+    assert!(d.app.pending());
+    assert_eq!(token(&d), t);
+    assert!(d.app.position.abs_diff(at * 120 / 130) <= 1);
+    db.execute_batch("ROLLBACK").unwrap();
     settle(&mut d, &t);
     assert_eq!(d.app.song.as_ref().unwrap().bpm, "130");
     d.wait(|s| s.playing() && !s.pending());

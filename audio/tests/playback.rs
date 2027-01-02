@@ -287,6 +287,281 @@ fn wav_offset_zero_extension_and_tail_preserve_other_source_and_clock() -> Resul
 }
 
 #[test]
+fn many_sequential_streams_can_be_edited_without_overcommitting_the_same_frame() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("long.wav");
+    wav(&path, 300000)?;
+    let mut s = manual()?;
+    s.wav(1, &path)?;
+    let mut edits = vec![bus(1)];
+    edits.extend((0..256).map(|id| Edit::Put(hit(id, 1, id * 4, id * 4 + 4, Source::Media(1)))));
+    s.submit(0, 1, edits)?;
+    s.play(0, vec![[0, 1024]], false)?;
+    assert_eq!(
+        s.pull(512)?,
+        [[1.; 2], [2.; 2], [3.; 2], [4.; 2]].repeat(128)
+    );
+    let overlap = (0..129)
+        .map(|id| Edit::Retime {
+            id,
+            start: 512,
+            stop: 516,
+            release: 0,
+        })
+        .collect();
+    assert!(s
+        .submit(1, 2, overlap)
+        .unwrap_err()
+        .to_string()
+        .contains("too many streamed intervals"));
+    assert_eq!(
+        s.pull(512)?,
+        [[1.; 2], [2.; 2], [3.; 2], [4.; 2]].repeat(128)
+    );
+    Ok(())
+}
+
+#[test]
+fn changing_tempo_moves_the_playing_stream_and_loop_without_a_new_start() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("long.wav");
+    wav(&path, 300000)?;
+    let mut s = manual()?;
+    s.wav(1, &path)?;
+    s.submit(
+        0,
+        1,
+        vec![bus(1), Edit::Put(hit(1, 1, 0, 300000, Source::Media(1)))],
+    )?;
+    s.play(0, vec![[10000, 10100]], true)?;
+    s.pull(190)?;
+    let before = s.status();
+    let clock = |x| Ok(x * 2);
+    let tempo = || Tempo {
+        visits: Arc::from([[20000, 20200]]),
+        wrap: None,
+        frame: &clock,
+    };
+    assert!(s
+        .revise(1, 2, vec![Edit::Remove(8)], false, Some(tempo()))
+        .is_err());
+    s.revise(1, 2, vec![], false, Some(tempo()))?;
+    let pcm = s.pull(40)?;
+    let after = s.status();
+    assert_eq!(after.epoch, before.epoch);
+    assert_eq!(after.started_at, before.started_at);
+    assert_eq!(after.iteration, before.iteration + 1);
+    assert_eq!((after.clock, after.position, after.gaps), (230, 20020, 0));
+    assert!(after.playing && after.repeat);
+    for (i, frame) in pcm.iter().enumerate() {
+        assert_eq!(*frame, [(20001 + (180 + i) % 200) as f32; 2]);
+    }
+    Ok(())
+}
+
+#[test]
+fn dense_retiming_keeps_sparse_neighbors_and_rejects_bad_ids_atomically() -> Result<()> {
+    let mut session = manual()?;
+    let mut edits = vec![bus(1)];
+    edits.extend((0..192).map(|id| voice(id, 1, 2 * id, 2 * id + 1)));
+    session.submit(0, 1, edits)?;
+    let moved = |id| Edit::Retime {
+        id,
+        start: 2 * id + 1,
+        stop: 2 * id + 2,
+        release: 0,
+    };
+    let batch = || (0..96).rev().map(|n| moved(n * 2)).collect::<Vec<_>>();
+    let mut invalid = batch();
+    invalid.push(moved(300));
+    assert!(session.submit(1, 2, invalid).is_err());
+    session.submit(1, 2, batch())?;
+    session.play(0, vec![[0, 384]], false)?;
+    let samples = session.pull(384)?;
+    for (frame, pcm) in samples.iter().enumerate() {
+        assert_eq!(pcm[0], u8::from(matches!(frame % 4, 1 | 2)) as f32);
+    }
+    let mut duplicate = batch();
+    duplicate.push(Edit::Retime {
+        id: 0,
+        start: 0,
+        stop: 1,
+        release: 0,
+    });
+    session.submit(2, 3, duplicate)?;
+    session.play(0, vec![[0, 384]], false)?;
+    assert_eq!(session.pull(2)?[0][0], 1.);
+    Ok(())
+}
+
+#[test]
+fn packed_retiming_checks_polyphony_and_survives_sparse_edits() -> Result<()> {
+    let mut session = manual()?;
+    let mut edits = vec![bus(1)];
+    edits.extend((0..600).map(|id| voice(id, 1, id, id + 1)));
+    session.submit(0, 1, edits)?;
+    let crowd = (0..513).map(|id| (id, 0, 2, 0)).collect();
+    assert!(session.retime(1, 2, crowd, None).is_err());
+    let moved = (0..600)
+        .rev()
+        .map(|id| (id, id * 2, id * 2 + 1, 0))
+        .collect();
+    session.retime(1, 2, moved, None)?;
+    session.submit(
+        2,
+        3,
+        vec![
+            Edit::Remove(11),
+            voice(20, 1, 41, 42),
+            Edit::Retime {
+                id: 33,
+                start: 67,
+                stop: 68,
+                release: 0,
+            },
+        ],
+    )?;
+    session.play(0, vec![[0, 1200]], false)?;
+    for (frame, pcm) in session.pull(1200)?.iter().enumerate() {
+        let active = match frame {
+            22 | 40 | 66 => false,
+            41 | 67 => true,
+            _ => frame % 2 == 0,
+        };
+        let gain = u8::from(active) as f32;
+        assert_eq!(*pcm, [gain, gain / 1024.], "frame {frame}");
+    }
+    Ok(())
+}
+
+#[test]
+fn sparse_removal_and_replacement_release_retired_packed_sources() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Counted(Arc<AtomicUsize>);
+    impl Voice for Counted {
+        fn sample(&self, _: u64) -> [f32; 2] {
+            [2.; 2]
+        }
+    }
+    impl Drop for Counted {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let mut session = manual()?;
+    let retired = Arc::new(AtomicUsize::new(0));
+    let mut edits = vec![bus(1)];
+    edits.extend((0..300).map(|id| {
+        if matches!(id, 127 | 128) {
+            let source = Source::Voice(Arc::new(Counted(retired.clone())));
+            Edit::Put(hit(id, 1, id, id + 1, source))
+        } else {
+            voice(id, 1, id, id + 1)
+        }
+    }));
+    session.submit(0, 1, edits)?;
+    session.play(0, vec![[127, 300]], false)?;
+    assert_eq!(session.pull(1)?, [[2.; 2]]);
+    session.submit(1, 2, vec![Edit::Remove(127), voice(128, 1, 128, 129)])?;
+    assert_eq!(retired.load(Ordering::SeqCst), 0);
+    assert_eq!(session.pull(1)?, [[1., 1. / 1024.]]);
+    session.submit(2, 3, vec![voice(127, 1, 127, 128)])?;
+    assert_eq!(retired.load(Ordering::SeqCst), 2);
+    let moved = (0..300).map(|id| (id, id + 2, id + 3, 0)).collect();
+    session.retime(3, 4, moved, None)?;
+    assert_eq!(session.pull(2)?, [[1., 1. / 1024.]; 2]);
+    Ok(())
+}
+
+#[test]
+fn packed_tempo_move_stages_the_stream_at_the_new_offset() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("long.wav");
+    wav(&path, 300000)?;
+    let mut session = manual()?;
+    session.wav(1, &path)?;
+    let mut edits = vec![bus(1), Edit::Put(hit(0, 1, 0, 300000, Source::Media(1)))];
+    edits.extend((1..100).map(|id| voice(id, 1, 30000 + id, 30001 + id)));
+    session.submit(0, 1, edits)?;
+    session.play(0, vec![[10000, 10100]], true)?;
+    session.pull(190)?;
+    let clock = |x| Ok(x * 2);
+    let tempo = Tempo {
+        visits: Arc::from([[20000, 20200]]),
+        wrap: None,
+        frame: &clock,
+    };
+    let moves = (1..100)
+        .map(|id| (id, 60000 + id, 60001 + id, 0))
+        .chain([(0, 100, 300100, 0)])
+        .collect();
+    session.retime(1, 2, moves, Some(tempo))?;
+    for (i, pcm) in session.pull(40)?.iter().enumerate() {
+        assert_eq!(*pcm, [(19901 + (180 + i) % 200) as f32; 2]);
+    }
+    let after = session.status();
+    assert_eq!((after.clock, after.position, after.gaps), (230, 20020, 0));
+    Ok(())
+}
+
+#[test]
+fn retime_keeps_resampled_media_and_rejects_invalid_batches_atomically() -> Result<()> {
+    for len in [512, 300000] {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("source.wav");
+        wav(&path, len)?;
+        let mut s = manual()?;
+        s.wav(1, &path)?;
+        let mut clip = hit(
+            7,
+            1,
+            500,
+            620,
+            Source::Varispeed {
+                media: 1,
+                speed: 0.5,
+            },
+        );
+        clip.offset = 30;
+        clip.fade_in = 3;
+        clip.fade_out = 2;
+        clip.level = [1., 0.5];
+        s.submit(0, 1, vec![bus(1), Edit::Put(clip)])?;
+        s.forget_media(1);
+        s.play(0, vec![[0, 512]], false)?;
+        assert_eq!(s.pull(64)?, [[0.; 2]; 64]);
+        let moved = |start, stop| Edit::Retime {
+            id: 7,
+            start,
+            stop,
+            release: 0,
+        };
+        assert!(s.submit(1, 2, vec![moved(64, 80), moved(64, 68)]).is_err());
+        assert!(s
+            .submit(1, 2, vec![Edit::Remove(7), moved(64, 80)])
+            .is_err());
+        assert_eq!(s.pull(4)?, [[0.; 2]; 4]);
+        s.submit(1, 2, vec![moved(0, 128), moved(68, 74)])?;
+        assert_eq!(
+            s.pull(7)?,
+            [
+                [0.; 2],
+                [15.75, 7.875],
+                [32., 16.],
+                [32.5, 16.25],
+                [33., 16.5],
+                [0.; 2],
+                [0.; 2]
+            ]
+        );
+        assert_eq!(s.status().revision, 2);
+    }
+    Ok(())
+}
+
+#[test]
 fn streamed_seek_visit_prefetch_and_moved_interval() -> Result<()> {
     let root = tempfile::tempdir()?;
     let path = root.path().join("source.wav");
@@ -326,6 +601,33 @@ fn streamed_seek_visit_prefetch_and_moved_interval() -> Result<()> {
 }
 
 #[test]
+fn dense_rescheduling_keeps_unchanged_hits_between_insertions_and_removals() -> Result<()> {
+    let mut s = manual()?;
+    let mut edits = vec![bus(1)];
+    edits.extend((1..=5).map(|i| voice(i * 2, 1, i, i + 1)));
+    s.submit(0, 1, edits)?;
+    s.submit(
+        1,
+        2,
+        vec![
+            voice(1, 1, 0, 1),
+            Edit::Remove(4),
+            Edit::Retime {
+                id: 8,
+                start: 6,
+                stop: 7,
+                release: 0,
+            },
+            voice(9, 1, 7, 8),
+        ],
+    )?;
+    s.play(0, vec![[0, 8]], false)?;
+    let hit = [1., 1. / 1024.];
+    assert_eq!(s.pull(8)?, [hit, hit, [0.; 2], hit, [0.; 2], hit, hit, hit]);
+    Ok(())
+}
+
+#[test]
 fn peak_admission_and_random_moves_match_direct_evaluation() -> Result<()> {
     let mut s = manual()?;
     s.submit(0, 1, vec![bus(1)])?;
@@ -345,8 +647,16 @@ fn peak_admission_and_random_moves_match_direct_evaluation() -> Result<()> {
             }
             let a = (seed >> 12) % 256;
             let b = a + 1 + (seed >> 37) % 21;
-            spans.insert(id, (a, b));
-            ops.push(voice(id, 1, a, b));
+            if spans.insert(id, (a, b)).is_some() && seed & 8 != 0 {
+                ops.push(Edit::Retime {
+                    id,
+                    start: a,
+                    stop: b,
+                    release: 0,
+                });
+            } else {
+                ops.push(voice(id, 1, a, b));
+            }
         }
         s.submit(revision - 1, revision, ops)?;
         s.play(0, vec![[0, 256]], false)?;
@@ -631,6 +941,66 @@ fn contiguous_wrap_keeps_history_and_discontinuity_resets_it() -> Result<()> {
     s.play(0, vec![[2, 4], [0, 2]], true)?;
     assert_eq!(s.pull(5)?, [[1.; 2], [2.; 2], [1.; 2], [2.; 2], [2.; 2]]);
     assert_eq!(s.status().iteration, 1);
+    Ok(())
+}
+
+#[test]
+fn block_mixing_reports_the_first_bad_frame_across_overlapping_voices() -> Result<()> {
+    struct BreakAt(u64);
+    impl Voice for BreakAt {
+        fn sample(&self, age: u64) -> [f32; 2] {
+            [if age == self.0 { f32::NAN } else { 0.5 }; 2]
+        }
+    }
+    let broken = |id, start, age| {
+        Edit::Put(hit(
+            id,
+            1,
+            start,
+            128,
+            Source::Voice(Arc::new(BreakAt(age))),
+        ))
+    };
+    let mut s = manual()?;
+    s.submit(
+        0,
+        1,
+        vec![bus(1), broken(1, 0, 90), broken(2, 10, 5), broken(3, 16, 0)],
+    )?;
+    s.play(0, vec![[0, 128]], false)?;
+    assert!(s.pull(128).is_err());
+    let state = s.status();
+    assert_eq!(state.fault, Some(Fault::NonFinite));
+    assert_eq!((state.fault_at, state.position, state.gaps), (15, 15, 113));
+    Ok(())
+}
+
+#[test]
+fn gaps_between_events_preserve_insert_tails_and_finish_inaudible_ramps() -> Result<()> {
+    let mut s = manual()?;
+    s.pcm(1, vec![[1.; 2]])?;
+    s.submit(
+        0,
+        1,
+        vec![
+            bus(1),
+            bus(2),
+            Edit::Put(hit(1, 1, 0, 1, Source::Media(1))),
+            Edit::Insert {
+                id: 1,
+                effect: Box::new(Delay::new(vec![(32, [0.5; 2])], 128, 0)?),
+            },
+            voice(2, 2, 129, 130),
+        ],
+    )?;
+    s.play(0, vec![[0, 256]], false)?;
+    assert_eq!(s.pull(1)?, [[1.; 2]]);
+    s.submit(1, 2, vec![trim(2, [0.25, 0.], 64)])?;
+    let mut expected = [[0.; 2]; 64];
+    expected[31] = [0.5; 2];
+    assert_eq!(s.pull(64)?, expected);
+    assert_eq!(s.pull(64)?, [[0.; 2]; 64]);
+    assert_eq!(s.pull(1)?, [[0.25, 0.]]);
     Ok(())
 }
 

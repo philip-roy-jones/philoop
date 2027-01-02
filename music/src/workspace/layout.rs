@@ -53,22 +53,58 @@ pub fn track_channels(
         .max()
         .unwrap_or(2))
 }
-fn layout(v: &Value, root: &Path) -> Result<Value> {
-    let s = &v["score"];
-    let mut result = json!({"tracks":{},"takes":{}});
-    if s.get("tracks").is_none() {
-        return Ok(result);
-    }
-    let playlist = s.get("playlist").is_some();
+fn layout(v: &Value, root: &Path, backing: &Value) -> Result<Value> {
+    let playlist = v["score"].get("playlist").is_some();
     let mut headers = BTreeMap::new();
-    let mut channels = |name: &str| {
+    compile(&v["score"], backing, |name| {
         *headers.entry(name.to_string()).or_insert_with(|| {
             Wave::open(&root.join(name))
                 .ok()
                 .filter(|w| !playlist || w.frames > 0)
                 .map_or(0, |w| w.channels)
         })
-    };
+    })
+}
+
+/// Resolve structural Playlist edits using the headers already verified
+/// for this song. New files need the ordinary import before playback.
+pub(crate) fn draft_layout(
+    score: &Value,
+    backing: &Value,
+    prior: &Value,
+    rules: &Value,
+) -> Result<Value> {
+    let mut widths = BTreeMap::new();
+    for (id, path) in rows(prior, "takes")? {
+        if let (Some(path), Some(w)) = (path.as_str(), rules["takes"][id].as_u64()) {
+            widths.insert(path, w as usize);
+        }
+    }
+    for (id, spec) in rows(prior, "instruments")?
+        .map(|(id, v)| (id.as_str(), v))
+        .chain(std::iter::once(("backing", backing)))
+    {
+        if spec["op"] == "sample" {
+            let path = spec["files"]["audio"].as_str().context("sample")?;
+            let width = rules["tracks"][id]["fixed"]
+                .as_array()
+                .and_then(|w| w.last())
+                .and_then(Value::as_u64)
+                .context("source width")?;
+            widths.insert(path, width as usize);
+        }
+    }
+    compile(score, backing, |name| {
+        widths.get(name).copied().unwrap_or(0)
+    })
+}
+
+fn compile(s: &Value, backing: &Value, mut channels: impl FnMut(&str) -> usize) -> Result<Value> {
+    let mut result = json!({"tracks":{},"takes":{}});
+    if s.get("tracks").is_none() {
+        return Ok(result);
+    }
+    let playlist = s.get("playlist").is_some();
     let mut widths = BTreeSet::from([0, 1, 2]);
     for (id, name) in rows(s, "takes")? {
         let w = channels(name.as_str().context("take path")?);
@@ -101,10 +137,10 @@ fn layout(v: &Value, root: &Path) -> Result<Value> {
                     }
                 }
             } else {
-                fixed.push(source(&v["backing"]));
+                fixed.push(source(backing));
             }
         } else if id == "backing" {
-            fixed.push(source(&v["backing"]));
+            fixed.push(source(backing));
             if tracks.keys().any(|k| k != "backing") {
                 fixed.push(2);
             }
@@ -149,7 +185,7 @@ fn layout(v: &Value, root: &Path) -> Result<Value> {
     }
     Ok(result)
 }
-pub(super) fn import(v: &mut Value, root: &Path) -> Result<()> {
+fn metadata(v: &Value, root: &Path) -> Result<Value> {
     let p = &v["project"];
     let output = string(p, "output")?;
     let backing = p["metadata"]["arrangement"]["backing"]
@@ -165,18 +201,49 @@ pub(super) fn import(v: &mut Value, root: &Path) -> Result<()> {
             clips[k] = json!(true);
         }
     }
-    let node = p["nodes"][backing].clone();
-    v["output"] = json!(output);
-    v["backing"] = node;
-    v["clip_inputs"] = clips;
-    v["layout"] = layout(v, root)?;
+    let node = &p["nodes"][backing];
+    let mut data = json!({"output":output,"backing":node});
+    data["clip_inputs"] = clips;
+    data["layout"] = layout(v, root, node)?;
+    Ok(data)
+}
+
+pub(super) fn import(v: &mut Value, root: &Path) -> Result<()> {
+    let mut data = metadata(v, root)?;
+    v.as_object_mut()
+        .context("workspace")?
+        .append(data.as_object_mut().unwrap());
     Ok(())
 }
 
-pub(super) fn checked(v: &Value, root: &Path) -> Result<crate::score::Score> {
-    let mut data = v.clone();
-    import(&mut data, root)?;
-    let score = crate::score::Score::load(data)?;
+/// Playback needs the authored score and layout. The export graph stays
+/// on the editor's side of the handoff.
+pub(super) fn playback(v: &Value, root: &Path, base: &Value, score: Value) -> Result<Value> {
+    let mut data = metadata(v, root)?;
+    for key in ["rate", "frames", "files"] {
+        data[key] = v[key].clone();
+    }
+    data["score"] = score;
+    data["floor"] = json!(crate::length::floor(base)?);
+    Ok(data)
+}
+
+pub(super) fn checked(
+    v: &Value,
+    root: &Path,
+    compiled: Option<crate::score::Score>,
+) -> Result<crate::score::Score> {
+    let mut data = metadata(v, root)?;
+    data["files"] = v["files"].clone();
+    let score = if let Some(mut score) = compiled {
+        score.import_layout(data)?;
+        score
+    } else {
+        for key in ["rate", "frames", "floor", "score"] {
+            data[key] = v[key].clone();
+        }
+        crate::score::Score::load(data)?
+    };
     score.validate_layout()?;
     Ok(score)
 }

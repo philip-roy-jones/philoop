@@ -9,10 +9,14 @@ pub(crate) struct Saves {
     pub(super) lineage: VecDeque<String>,
     started: Option<Instant>,
     riding: bool,
+    draft: Option<String>,
+    pub(crate) started_play: bool,
     preview_from: Option<usize>,
     verifying: bool,
     original: Option<Value>,
     preview_origin: Option<String>,
+    wheel: Option<tempo::Wheel>,
+    rewind_wheel: Option<Vec<Value>>,
 }
 
 impl Saves {
@@ -40,6 +44,23 @@ impl Saves {
         !self.lineage.is_empty()
     }
 
+    pub(crate) fn audible(&self) -> Option<&str> {
+        self.draft
+            .as_deref()
+            .filter(|id| self.commands.back().is_none_or(|edit| edit.id == *id))
+    }
+
+    pub(crate) fn live(&self) -> bool {
+        self.audible().is_some() || self.mixer_only()
+    }
+
+    /// Once a file or other non-previewable operation is queued, every
+    /// later entry must also wait for confirmation. Checking the final
+    /// entry preserves this ordering without scanning a burst on release.
+    fn accepts(&self, edit: &PendingEdit) -> bool {
+        !edit.previewable() || self.commands.back().is_none_or(PendingEdit::previewable)
+    }
+
     pub fn slow(&self) -> bool {
         self.started
             .is_some_and(|t| t.elapsed() >= Duration::from_millis(750))
@@ -51,7 +72,13 @@ impl Saves {
 
     /// A receipt can include another editor's changes that were never in our
     /// optimistic preview. Check the next command against what we actually saw.
-    fn check_next(&mut self, last: &PendingEdit, receipt: &Value, song: &Song) -> Result<()> {
+    fn check_next(
+        &mut self,
+        last: &PendingEdit,
+        receipt: &Value,
+        song: &Song,
+        displayed: &Song,
+    ) -> Result<()> {
         let data = song
             .pages
             .as_ref()
@@ -72,15 +99,24 @@ impl Saves {
             );
         }
         if self.preview_origin.is_none() {
-            self.original = Some(data.score.clone());
             return Ok(());
         }
+        let before = if let Some(before) = before {
+            before
+        } else {
+            let mut score = displayed.pages.as_ref().unwrap().score.clone();
+            for edit in self.commands.iter().rev().chain(std::iter::once(last)) {
+                if let Some(inverse) = &edit.before {
+                    score = philoop_music::project_edits(&score, inverse)?;
+                }
+            }
+            score
+        };
         let next = self.commands.front_mut().unwrap();
         anyhow::ensure!(
             last.previewable() && next.previewable(),
             "Review the updated song before continuing this edit."
         );
-        let before = before.ok_or_else(|| anyhow::anyhow!("Missing earlier Playlist"))?;
         let plan = |score: &Value, command: &Value| {
             let clock = philoop_music::Clock::new(data.clock.rate(), u64::MAX, score)?;
             philoop::ArrangementEdit::plan(score, &clock, command)
@@ -106,11 +142,64 @@ impl Saves {
     }
 }
 
+fn change_summary(song: &Song, edits: &[Value]) -> String {
+    let pages = song.pages.as_ref().unwrap();
+    let mut changes = Vec::new();
+    for edit in edits.iter().take(5) {
+        let path = &edit["path"];
+        let action = if edit.get("value").is_some() {
+            "Changed"
+        } else {
+            "Removed"
+        };
+        let line = if path[0] == "playlist" && path[1] == "curves" && path[2].is_string() {
+            let id = path[2].as_str().unwrap();
+            match pages.playlist.curves.get(id) {
+                Some(curve) => crate::assistant::curve_summary(id, curve, song.meter.bar(), false),
+                None => format!("Removed Automation {id}"),
+            }
+        } else if path[0] == "playlist" && path[1] == "automation" && path[3].is_string() {
+            format!(
+                "{}   {action} {} automation",
+                editor::track_name(pages, path[2].as_str().unwrap_or_default()),
+                path[3].as_str().unwrap()
+            )
+        } else if path[0] == "playlist"
+            && path[1] == "patterns"
+            && philoop_music::is_note_edit(edit)
+        {
+            format!("{}   Edited notes", path[2].as_str().unwrap_or_default())
+        } else if path[0] == "tracks" {
+            format!(
+                "{}   {action} {}",
+                editor::track_name(pages, path[1].as_str().unwrap_or_default()),
+                path[2].as_str().unwrap_or("track")
+            )
+        } else {
+            let name = path
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" / ");
+            format!("{action} {name}")
+        };
+        if !changes.contains(&line) {
+            changes.push(line);
+        }
+    }
+    changes.join("\n")
+}
+
 fn check_midi_routes(pages: &authoring_bridge::Pages, edit: &PendingEdit) -> Result<()> {
     if edit.kind != EditKind::Planned {
         return Ok(());
     }
     let cmd = &edit.command;
+    if matches!(cmd["op"].as_str(), Some("lane" | "solo" | "move_card")) {
+        return Ok(());
+    }
     let changes_cables = match cmd["op"].as_str() {
         Some("connect") => cmd["track"]
             .as_str()
@@ -136,7 +225,12 @@ fn check_midi_routes(pages: &authoring_bridge::Pages, edit: &PendingEdit) -> Res
     {
         return Ok(());
     }
-    let plan = philoop::ArrangementEdit::plan(&pages.score, &pages.clock, cmd)?;
+    let plan = philoop::ArrangementEdit::plan_with_playlist(
+        &pages.score,
+        &pages.clock,
+        cmd,
+        Some(&pages.playlist),
+    )?;
     if !plan.edits.iter().any(|e| {
         let path = &e["path"];
         path[0] == "playlist" && (path[1] == "patterns" || path[1] == "placements")
@@ -148,6 +242,57 @@ fn check_midi_routes(pages: &authoring_bridge::Pages, edit: &PendingEdit) -> Res
 }
 
 impl Editor {
+    /// Replay pending stack operations before choosing the next preview.
+    /// The durable stacks only advance on an actual receipt.
+    fn reverse_preview(&self, undo: bool) -> Option<Value> {
+        let mut undoing = self
+            .undo
+            .iter()
+            .rev()
+            .take(self.saves.commands.len() + 1)
+            .map(|t| self.inverses.get(t))
+            .collect::<Vec<_>>();
+        let mut redoing = self
+            .redo
+            .iter()
+            .rev()
+            .take(self.saves.commands.len() + 1)
+            .map(|t| self.inverses.get(t))
+            .collect::<Vec<_>>();
+        undoing.reverse();
+        redoing.reverse();
+        for cmd in &self.saves.commands {
+            let inverse = cmd.before.as_ref();
+            match cmd.command["op"].as_str() {
+                Some("undo") => {
+                    undoing.pop()?;
+                    redoing.push(inverse);
+                }
+                Some("redo") => {
+                    redoing.pop()?;
+                    undoing.push(inverse);
+                }
+                _ => {
+                    if inverse.is_some_and(Vec::is_empty) {
+                        continue;
+                    }
+                    undoing.push(inverse);
+                    redoing.clear();
+                }
+            }
+        }
+        let edits = if undo { undoing.pop() } else { redoing.pop() }??;
+        if edits.iter().any(|e| {
+            let path = &e["path"];
+            path[0] == "takes"
+                || matches!(path[0].as_str(), Some("instruments" | "effects"))
+                    && (path[2] == "view" || e["value"]["op"] == "pact")
+        }) {
+            return None;
+        }
+        (!edits.is_empty()).then(|| json!({"op":"arrange","edits":edits}))
+    }
+
     pub fn can_reverse(&self, undo: bool) -> bool {
         let (mut u, mut r) = (self.undo.len(), self.redo.len());
         for cmd in &self.saves.commands {
@@ -210,9 +355,9 @@ impl Studio {
     pub(crate) fn edit<'a>(&mut self, edit: impl Into<Edit<'a>>) -> bool {
         let edit = edit.into();
         let Edit::Control(control) = edit else {
-            return self.enqueue(edit);
+            return self.enqueue(edit, None);
         };
-        if !self.enqueue(edit) {
+        if !self.enqueue(edit, None) {
             self.cancel_preview();
             return false;
         }
@@ -221,14 +366,45 @@ impl Studio {
         true
     }
 
-    fn enqueue(&mut self, edit: Edit<'_>) -> bool {
+    pub(crate) fn edit_tempo(&mut self, value: u64, wheel: Option<tempo::Wheel>) -> bool {
+        self.settle_wheel();
+        self.enqueue(Edit::Tempo(value), wheel)
+    }
+
+    /// A wheel burst occupies the last queue slot so Play, Undo and Save
+    /// see it immediately. Only the final setting goes to the writer.
+    fn finish_wheel(&mut self) {
+        if self.pages.saves.wheel.take().is_some() {
+            self.keep_recovery();
+            if self.pages.saves.commands.len() == 1 {
+                self.dispatch_page();
+            }
+        }
+    }
+
+    fn settle_wheel(&mut self) {
+        if let Some(wheel) = &self.pages.saves.wheel {
+            if wheel.finished(&self.ctx)
+                || self.editing_paused()
+                || self.save_request.is_some()
+                || self.pages.saves.preview_origin.is_some()
+            {
+                self.finish_wheel();
+            }
+        }
+    }
+
+    fn enqueue(&mut self, edit: Edit<'_>, wheel: Option<tempo::Wheel>) -> bool {
+        if wheel.is_none() {
+            self.finish_wheel();
+        }
         let Some(song) = &self.song else {
             return false;
         };
         let Some(pages) = &song.pages else {
             return false;
         };
-        let edit = match edit.prepare(pages) {
+        let mut edit = match edit.prepare(pages) {
             Ok(edit) => edit,
             Err(error) => {
                 self.status = error.to_string();
@@ -246,15 +422,21 @@ impl Studio {
                 self.abort();
                 return false;
             }
-            if !self.pages.can_reverse(edit.command["op"] == "undo") {
+            let undo = edit.command["op"] == "undo";
+            if !self.pages.can_reverse(undo) {
                 return false;
             }
+            edit.reverse = self.pages.reverse_preview(undo);
         }
         let stale = self
             .pages
             .pressed
             .is_some_and(|e| e != self.pages.gesture_epoch);
-        if stale && edit.previewable() && edit.command["op"] != "tempo" {
+        if stale
+            && edit.kind != EditKind::File
+            && edit.previewable()
+            && edit.command["op"] != "tempo"
+        {
             self.status = "Edit cancelled. Try again on the current version.".into();
             return false;
         }
@@ -265,7 +447,7 @@ impl Studio {
             || self.pages.needs_refresh
             || self.control.as_ref().is_none_or(|c| c.blocked || !c.ready)
             || (!saves.active() && self.control.as_ref().is_some_and(session::Control::busy))
-            || (edit.previewable() && !saves.commands.iter().all(PendingEdit::previewable))
+            || !saves.accepts(&edit)
         {
             if edit.kind == EditKind::File {
                 self.unconfirmed.push(
@@ -284,24 +466,33 @@ impl Studio {
         }
         let first = saves.commands.is_empty();
         if first {
-            saves.original = Some(pages.score.clone());
+            saves.original = None;
             saves.preview_origin = None;
         }
+        if saves.wheel.is_some() {
+            saves.rewind_wheel = saves.commands.pop_back().unwrap().before;
+        }
+        saves.wheel = wheel;
         self.pages.failed.clear();
         if edit.previewable() {
             saves.preview_from.get_or_insert(saves.commands.len());
         }
         saves.riding |= edit.kind == EditKind::Control;
         saves.commands.push_back(edit);
-        self.keep_recovery();
-        if first {
-            self.dispatch_page();
+        if saves.wheel.is_none() {
+            self.keep_recovery();
+            if first {
+                self.dispatch_page();
+            }
         }
         !self.pages.saves.commands.is_empty()
     }
 
     fn dispatch_page(&mut self) {
         let saves = &mut self.pages.saves;
+        if saves.wheel.is_some() && saves.commands.len() == 1 {
+            return;
+        }
         let edit = saves.commands.front().unwrap();
         let token = saves.lineage.back().unwrap();
         saves.started.get_or_insert_with(Instant::now);
@@ -316,32 +507,87 @@ impl Studio {
     }
 
     pub(crate) fn show_release(&mut self) {
+        self.settle_wheel();
         let Some(start) = self.pages.saves.preview_from.take() else {
             return;
         };
         self.ctx.request_repaint();
         let song = Arc::get_mut(self.song.as_mut().unwrap()).unwrap();
-        for edit in self
-            .pages
-            .saves
+        let mut retime = false;
+        let saves = &mut self.pages.saves;
+        let mut replacing = saves.rewind_wheel.is_some();
+        let mut connected = saves.preview_origin.is_none()
+            && (start == 0
+                || replacing
+                || saves.draft.as_deref() == saves.commands.get(start - 1).map(|c| c.id.as_str()));
+        if let Some(inverse) = saves.rewind_wheel.take() {
+            if !inverse.is_empty() {
+                let undo = json!({"op":"arrange","edits":inverse});
+                if let Err(error) = preview(song, &undo) {
+                    self.reject_pages(format!("Could not restore the tempo. {error:#}"));
+                    return;
+                }
+                retime = true;
+            }
+        }
+        for edit in saves
             .commands
-            .iter()
+            .iter_mut()
             .skip(start)
             .take_while(|c| c.previewable())
         {
-            if let Err(error) = preview(song, &edit.command) {
-                self.status = format!("Checking edit. {error:#}");
+            let replace = std::mem::take(&mut replacing);
+            let (edits, before, grid_changed) =
+                match preview(song, edit.reverse.as_ref().unwrap_or(&edit.command)) {
+                    Err(error) => {
+                        if replace {
+                            if let Some(control) = self.control.as_mut() {
+                                let _ =
+                                    control.send(json!({"op":"skip_edit","operation":saves.draft}));
+                            }
+                        }
+                        self.status = format!("Checking edit. {error:#}");
+                        connected = false;
+                        continue;
+                    }
+                    Ok(preview) => preview,
+                };
+            edit.before = Some(before);
+            retime |= grid_changed;
+            if connected && (replace || !edits.is_empty()) {
+                connected = self.control.as_mut().is_some_and(|control| {
+                    control
+                        .send(json!({"op":"preview_edit","base":saves.lineage.back(),
+                        "operation":edit.id,"after":saves.draft,"edits":edits,"replace":replace}))
+                        .is_ok()
+                });
+                if connected {
+                    saves.draft = Some(edit.id.clone());
+                }
             }
+            edit.projection = Some(edits);
+        }
+        if retime {
+            self.follow_preview_tempo();
+        }
+        if self.pages.saves.audible().is_some() {
+            self.resume_pending_play();
         }
     }
 
     fn reject_pages(&mut self, error: String) {
+        self.save_request = None;
         self.gesture = None;
         self.send_ride(editor::Ride::reject());
         let saves = std::mem::take(&mut self.pages.saves);
+        if saves.draft.is_some() {
+            if let Some(control) = self.control.as_mut() {
+                let _ = control.send(json!({"op":"discard_edits"}));
+            }
+        }
         self.pages.cancel_drag();
         self.pages.needs_refresh = true;
-        if self.play_pending() {
+        if self.play_pending() || saves.started_play && self.playing_song() {
             self.stop();
         }
         let song = self.song.as_ref().unwrap();
@@ -359,6 +605,9 @@ impl Studio {
     }
 
     pub(crate) fn page_reply(&mut self, ev: &mut Event) -> bool {
+        if self.pages.saves.preview_from.is_some() {
+            self.show_release();
+        }
         let song = self.song.as_ref().unwrap();
         let displayed = song.token.clone();
         let Some(receipt) = ev.receipt.take().filter(|r| {
@@ -387,10 +636,10 @@ impl Studio {
             );
             return false;
         };
-        self.pages.record(&receipt);
         let saves = &mut self.pages.saves;
         let last = saves.commands.pop_front().unwrap();
         saves.verifying = false;
+        self.pages.record(&receipt);
         if !last.previewable() {
             self.pages.cancel_drag();
         }
@@ -399,10 +648,61 @@ impl Studio {
             saves
                 .lineage
                 .push_back(receipt["token"].as_str().unwrap().into());
+        } else if saves.draft.is_some() {
+            if let Some(control) = self.control.as_mut() {
+                let _ = control.send(json!({"op":"skip_edit","operation":last.id}));
+            }
         }
         if let Some(error) = ev.error.take() {
             self.reject_pages(error);
             return false;
+        }
+        if let Some(proposal) = receipt["proposal"].as_array() {
+            let details = change_summary(song, proposal);
+            self.agent.change(format!("Local edit\n{details}"));
+            if last.kind == EditKind::History && last.projection.is_none() {
+                let command = json!({"op":"arrange","edits":proposal});
+                match preview(Arc::get_mut(self.song.as_mut().unwrap()).unwrap(), &command) {
+                    Ok((_, _, true)) => self.follow_preview_tempo(),
+                    Ok(_) => {}
+                    Err(error) => {
+                        self.reject_pages(format!(
+                            "Saved, but the new view needs to reload. {error:#}"
+                        ));
+                        return false;
+                    }
+                }
+            } else if last.projection.as_ref() != Some(proposal) || saves.preview_origin.is_some() {
+                self.reject_pages("Saved. Refreshing the changed arrangement.".into());
+                return false;
+            }
+            let saves = &mut self.pages.saves;
+            if !saves.commands.is_empty() {
+                self.dispatch_page();
+                return false;
+            }
+            saves.original = None;
+            let song = Arc::get_mut(self.song.as_mut().unwrap()).unwrap();
+            song.checkpoint = ev.checkpoint.take();
+            if let Some(frames) = receipt["frames"].as_u64() {
+                if song.frames != frames {
+                    let clock = &song.pages.as_ref().unwrap().clock;
+                    song.room = philoop::room(clock, frames, song.meter).unwrap_or(song.room);
+                }
+                song.frames = frames;
+            }
+            self.keep_recovery();
+            return true;
+        }
+        if let Some(edits) = last.projection.as_ref().filter(|edits| !edits.is_empty()) {
+            if receipt["token"] != receipt["base"] {
+                let details = change_summary(ev.song.as_ref().unwrap_or(song), edits);
+                if saves.commands.is_empty() {
+                    ev.local_change = Some(details);
+                } else {
+                    self.agent.change(format!("Local edit\n{details}"));
+                }
+            }
         }
         if !saves.commands.is_empty() {
             if self.control.as_ref().is_none_or(|c| c.blocked) {
@@ -413,7 +713,9 @@ impl Studio {
                 .song
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("Missing updated Playlist"))
-                .and_then(|song| saves.check_next(&last, &receipt, song));
+                .and_then(|song| {
+                    saves.check_next(&last, &receipt, song, self.song.as_ref().unwrap())
+                });
             if let Err(e) = prepared {
                 self.reject_pages(format!("{e:#}"));
                 return false;
@@ -464,14 +766,83 @@ impl Studio {
     }
 }
 
-fn preview(song: &mut Song, cmd: &Value) -> Result<()> {
+/// A strip gesture leaves clips, routing, automation and waveforms untouched.
+/// Project just the affected track through the shared editor and keep its
+/// exact inverse for an immediate Undo.
+fn preview_levels(
+    data: &mut authoring_bridge::Pages,
+    tracks: &mut [authoring_bridge::Track],
+    edits: &[Value],
+) -> Result<Option<Vec<Value>>> {
+    let Some(id) = edits.first().and_then(|e| e["path"][1].as_str()) else {
+        return Ok(None);
+    };
+    let row = &data.score["tracks"][id];
+    if !row.is_object()
+        || !edits.iter().all(|e| {
+            matches!(e["path"].as_array().map(Vec::as_slice),
+                Some([scope, key, field]) if scope == "tracks" && key == id
+                    && matches!(field.as_str(), Some("gain" | "pan" | "mute")))
+        })
+    {
+        return Ok(None);
+    }
+    let Some(track) = tracks.iter_mut().find(|t| t.id == id) else {
+        return Ok(None);
+    };
+    let strip = if id == "backing" {
+        &mut data.view.master
+    } else if let Some(row) = data.view.tracks.iter_mut().find(|t| t.id == id) {
+        &mut row.strip
+    } else {
+        return Ok(None);
+    };
+    let before = json!({"tracks":{(id):row}});
+    let mut after = philoop_music::project_edits(&before, edits)?;
+    let inverse = philoop_music::difference(&after, &before);
+    let next = after["tracks"][id].take();
+    strip.update_levels(&next);
+    track.gain = strip.gain as f32;
+    track.pan = strip.pan as f32;
+    track.mute = strip.mute;
+    data.score["tracks"][id] = next;
+    Ok(Some(inverse))
+}
+
+/// Return the shared proposal, its inverse, and whether the grid needs
+/// updating. Muting or soloing lanes can change which tempo automation plays.
+fn preview(song: &mut Song, cmd: &Value) -> Result<(Vec<Value>, Vec<Value>, bool)> {
     let data = song.pages.as_mut().unwrap();
-    let plan = philoop::ArrangementEdit::plan(&data.score, &data.clock, cmd)?;
-    let next = philoop_music::project_edits(&data.score, &plan.edits)?;
-    let meter = philoop_music::Meter::read(&next)?;
-    let clock = philoop_music::Clock::new(data.clock.rate(), u64::MAX, &next)?;
-    let view = philoop::PlaylistView::new(&clock, &next)?;
-    let mut pages = authoring_bridge::Pages::new(next, clock, view)?;
+    let plan = philoop::ArrangementEdit::plan_with_playlist(
+        &data.score,
+        &data.clock,
+        cmd,
+        Some(&data.playlist),
+    )?;
+    if plan.edits.is_empty() {
+        return Ok((plan.edits, vec![], false));
+    }
+    if cmd["op"] == "track" {
+        if let Some(inverse) = preview_levels(data, &mut song.tracks, &plan.edits)? {
+            return Ok((plan.edits, inverse, false));
+        }
+    }
+    if let Some(inverse) = data.preview_rows(&plan.edits)? {
+        return Ok((plan.edits, inverse, false));
+    }
+    if let Some(inverse) = data.preview_picker(&plan.edits)? {
+        return Ok((plan.edits, inverse, false));
+    }
+    if let Some(inverse) = data.preview_notes(&plan.edits)? {
+        return Ok((plan.edits, inverse, false));
+    }
+    let (mut pages, inverse) = data.project(&plan.edits)?;
+    let grid_changed = !pages.clock.same_tempo(&data.clock)
+        || plan
+            .edits
+            .iter()
+            .any(|e| e["path"][0] == "tempo" || e["path"][0] == "regions");
+    let meter = philoop_music::Meter::read(&pages.score)?;
     let view = &mut pages.view;
     for (id, source) in &pages.playlist.audio_sources {
         let from = if cmd["op"] == "clone_track" && plan.id.as_ref() == Some(id) {
@@ -584,13 +955,115 @@ fn preview(song: &mut Song, cmd: &Value) -> Result<()> {
         song.tracks.push(track);
     }
     song.meter = meter;
+    let before = inverse.unwrap_or_else(|| philoop_music::difference(&pages.score, &data.score));
     *data = pages;
-    Ok(())
+    Ok((plan.edits, before, grid_changed))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn preview_song(score: Value) -> Result<Song> {
+        let mut song: Song = serde_json::from_value(json!({
+            "title":"Test", "workspace":"song", "token":"test.0", "rate":48000,
+            "frames":96000, "room":96000, "horizon":u64::MAX, "bpm":"120",
+            "undo":false, "redo":false, "regions":[], "tracks":[],
+            "grid":[48000,u64::MAX,score["tempo"]]
+        }))?;
+        let clock = philoop_music::Clock::new(48000, u64::MAX, &score)?;
+        let view = philoop::PlaylistView::new(&clock, &score)?;
+        song.pages = Some(authoring_bridge::Pages::new(score, clock, view)?);
+        song.project_timing()?;
+        Ok(song)
+    }
+
+    #[test]
+    fn lane_previews_retime_the_grid_when_the_playing_tempo_changes() -> Result<()> {
+        let mut song = preview_song(json!({
+            "tempo":[[0,120]], "tracks":{"backing":{}},
+            "playlist":{"automation":{"backing":{"tempo":{"mode":"step","clips":[
+                {"id":"1","tick":0,"length":960,"row":8,"source":{"points":[[0,200]]}}
+            ]}}}}
+        }))?;
+        let playing = song.grid.frame(4);
+        for (cmd, retime) in [
+            (json!({"op":"lane","row":8,"name":"Tempo"}), false),
+            (json!({"op":"lane","row":7,"mute":true}), false),
+            (json!({"op":"lane","row":8,"mute":true}), true),
+            (json!({"op":"solo","rows":[8]}), true),
+        ] {
+            let (_, _, changed) = preview(&mut song, &cmd)?;
+            assert_eq!(changed, retime, "{cmd}");
+            if changed {
+                song.project_timing()?;
+            }
+            let expected = if cmd["row"] == 8 && cmd["mute"] == true {
+                24000
+            } else {
+                playing
+            };
+            assert_eq!(song.grid.frame(4), expected, "{cmd}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn previews_match_shared_proposals_and_undo_the_first_picker_number() -> Result<()> {
+        let score = json!({
+            "tempo":[[0,120]],
+            "tracks":{"backing":{},"vox":{"name":"Vox","kind":"audio","position":0}},
+            "playlist":{}
+        });
+        let mut song = preview_song(score.clone())?;
+        let mut history = vec![];
+        for cmd in [
+            json!({"op":"add_track","kind":"audio","id":"air","name":"Air"}),
+            json!({"op":"move_card","card":"audio:vox"}),
+        ] {
+            let data = song.pages.as_ref().unwrap();
+            let plan = philoop::ArrangementEdit::plan(&data.score, &data.clock, &cmd)?;
+            let expected = philoop_music::project_edits(&data.score, &plan.edits)?;
+            let (proposal, before, changed) = preview(&mut song, &cmd)?;
+            assert!(!changed);
+            assert_eq!(proposal, plan.edits);
+            let data = song.pages.as_ref().unwrap();
+            assert_eq!(data.score, expected);
+            assert_eq!(
+                data.view.picker,
+                data.playlist.picker(&expected, &data.clock)?
+            );
+            assert_eq!(
+                data.view.picker.audio[0],
+                cmd["card"].as_str().unwrap_or("audio:air")
+            );
+            history.push(before);
+        }
+        for edits in history.into_iter().rev() {
+            preview(&mut song, &json!({"op":"arrange","edits":edits}))?;
+        }
+        assert_eq!(song.pages.unwrap().score, score);
+        Ok(())
+    }
+
+    #[test]
+    fn a_burst_cannot_preview_past_any_unconfirmed_file_operation() {
+        let mut saves = Saves::default();
+        let edit = || PendingEdit::new(json!({"op":"move_clip","clip":"a","tick":960})).unwrap();
+        let file = || PendingEdit::new(json!({"op":"import","path":"take.wav"})).unwrap();
+        for next in [edit(), edit(), file(), file()] {
+            assert!(saves.accepts(&next));
+            saves.commands.push_back(next);
+        }
+        while !saves.commands.is_empty() {
+            assert!(
+                !saves.accepts(&edit()),
+                "a preview must wait for every queued file edit"
+            );
+            saves.commands.pop_front();
+        }
+        assert!(saves.accepts(&edit()));
+    }
 
     #[test]
     fn only_live_controls_can_play_through_a_pending_save() {
@@ -600,6 +1073,9 @@ mod tests {
             command: json!({"op":"track","track":"keys","gain":0.8}),
             id: uuid::Uuid::now_v7().to_string(),
             delivery: None,
+            projection: None,
+            before: None,
+            reverse: None,
         };
         saves.commands.push_back(control);
         assert!(!saves.mixer_only());

@@ -37,6 +37,16 @@ pub struct Lanes {
 }
 
 impl Lanes {
+    fn with_order(mut self, order: impl Iterator<Item = String>) -> Self {
+        if self.any_silent() {
+            self.defaults = order
+                .enumerate()
+                .map(|(i, id)| (id, Playlist::default_clip_row(i)))
+                .collect();
+        }
+        self
+    }
+
     /// Soloed lanes play alone, even muted ones. Mutes count again after the solo.
     pub fn heard(&self, lane: u16) -> bool {
         self.picked.contains(&lane) == self.solo
@@ -85,6 +95,19 @@ impl Playlist {
     }
 
     pub fn lanes(&self, score: &Value) -> Result<Lanes> {
+        let lanes = self.lane_lights();
+        if lanes.any_silent() {
+            return Ok(lanes.with_order(self.playlist_order(&track_tree(score)?).into_iter()));
+        }
+        Ok(lanes)
+    }
+
+    /// Resolve lane lights against the current source and automation order.
+    pub fn lanes_for_order(&self, order: &[String]) -> Lanes {
+        self.lane_lights().with_order(order.iter().cloned())
+    }
+
+    fn lane_lights(&self) -> Lanes {
         let solo = self.rows.values().any(|row| row.solo);
         let picked: BTreeSet<_> = self
             .rows
@@ -92,20 +115,11 @@ impl Playlist {
             .filter(|(_, row)| if solo { row.solo } else { row.mute })
             .map(|(lane, _)| *lane)
             .collect();
-        let defaults = if picked.is_empty() {
-            BTreeMap::new()
-        } else {
-            self.playlist_order(&track_tree(score)?)
-                .into_iter()
-                .enumerate()
-                .map(|(i, id)| (id, Self::default_clip_row(i)))
-                .collect()
-        };
-        Ok(Lanes {
+        Lanes {
             picked,
             solo,
-            defaults,
-        })
+            defaults: BTreeMap::new(),
+        }
     }
 
     /// Mute every clip on a silent lane. Only play the result, since saving it
@@ -197,7 +211,7 @@ impl Playlist {
             .collect()
     }
 
-    pub(super) fn validate_lanes(&self, score: &Value) -> Result<()> {
+    pub fn validate_lanes(&self, score: &Value) -> Result<()> {
         for key in score["playlist"]["rows"]
             .as_object()
             .into_iter()

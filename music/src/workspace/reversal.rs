@@ -1,4 +1,4 @@
-use super::{apply, connect, difference, store, string};
+use super::{admission, apply, connect, difference, store, string};
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Transaction};
 use serde_json::{json, Value};
@@ -51,6 +51,61 @@ pub(super) fn controls(edits: &[Value], score: &Value) -> bool {
             && p[2] == "params"
             && score[p[0].as_str().unwrap()][p[1].as_str().unwrap()]["op"] == "native"
     })
+}
+
+/// A leaf change can be replayed against its row when all parents exist.
+/// Creating Master or the marker collection needs the complete score.
+pub(crate) fn local_controls(score: &Value, edits: &[Value]) -> bool {
+    !edits.is_empty()
+        && score["playlist"].is_object()
+        && edits.iter().all(|edit| {
+            let Some([scope, id, field]) = edit["path"].as_array().map(Vec::as_slice) else {
+                return false;
+            };
+            let (Some(id), Some(field)) = (id.as_str(), field.as_str()) else {
+                return false;
+            };
+            match scope.as_str() {
+                Some("playlist") => id == "markers" && score["playlist"]["markers"].is_object(),
+                Some("tracks") => {
+                    score["tracks"][id].is_object()
+                        && matches!(field, "gain" | "pan" | "mute" | "solo")
+                        && (id != "backing" || field != "solo")
+                }
+                _ => false,
+            }
+        })
+}
+
+#[test]
+fn projecting_control_rows_preserves_reversal_receipts() -> Result<()> {
+    let score = json!({
+        "tracks":{"backing":{},"a":{"gain":0.5},"b":{"mute":true}},
+        "playlist":{"markers":{"intro":0},"patterns":{"unrelated":{}}}
+    });
+    let edits = [
+        json!({"path":["tracks","a","gain"],"value":0.25}),
+        json!({"path":["tracks","backing","pan"],"value":0.3}),
+        json!({"path":["playlist","markers","intro"]}),
+    ];
+    assert!(local_controls(&score, &edits));
+    let before = admission::touched(&score, &edits)?;
+    let mut after = before.clone();
+    apply(&mut after, &edits)?;
+    let mut complete = score.clone();
+    apply(&mut complete, &edits)?;
+    assert_eq!(difference(&before, &after), difference(&score, &complete));
+    assert_eq!(difference(&after, &before), difference(&complete, &score));
+    assert!(!local_controls(
+        &json!({"playlist":{},"tracks":{}}),
+        &edits[1..2]
+    ));
+    assert!(!local_controls(&json!({"playlist":{}}), &edits[2..]));
+    assert!(!local_controls(
+        &score,
+        &[json!({"path":["tracks","backing","solo"]})]
+    ));
+    Ok(())
 }
 
 fn key(e: &Value) -> Result<Vec<&str>> {
@@ -215,6 +270,16 @@ pub(crate) fn resolve(
         }
     }
     ensure!(pos == last, "incomplete workspace history");
+    let touched = if local_controls(current, &inverse)
+        || crate::playlist::timing_edits(current, &inverse)
+        || crate::playlist::picker_edits(&inverse)
+        || crate::playlist::preview::lane_edits(&inverse)
+    {
+        Some(admission::touched(current, &inverse)?)
+    } else {
+        admission::note_rows(current, &inverse)
+    };
+    let current = touched.as_ref().unwrap_or(current);
     let mut prior = current.clone();
     apply(&mut prior, &inverse)?;
     ensure!(
@@ -323,27 +388,30 @@ fn a_new_edit_after_undo_replaces_the_redo_branch() {
     );
 }
 
+pub(super) type Actions = [Option<(String, Vec<Value>)>; 2];
+
 pub(super) fn describe(
     tx: &Transaction,
     score: &Value,
     actor: Option<&str>,
     offset: i64,
-) -> Result<Option<[Option<String>; 2]>> {
+) -> Result<Option<Actions>> {
     if offset != 0 || score.get("playlist").is_none() {
         return Ok(None);
     }
     let (id, last) = store::head(tx)?;
     let actions = stacks(tx, &id, last, actor)?.map(|mut stack| {
-        stack
-            .pop()
-            .filter(|target| resolve(tx, &id, last, target, score).is_ok())
+        let target = stack.pop()?;
+        let inverse = resolve(tx, &id, last, &target, score).ok()?;
+        Some((target, inverse))
     });
     Ok(Some(actions))
 }
 
-pub(super) fn availability(view: &mut Value, actions: Option<[Option<String>; 2]>) {
+pub(super) fn availability(view: &mut Value, actions: &Option<Actions>) {
     if let Some(targets) = actions {
-        for (target, op) in targets.into_iter().zip(["undo", "redo"]) {
+        for (target, op) in targets.iter().zip(["undo", "redo"]) {
+            let target = target.as_ref().map(|(id, _)| id);
             view[format!("can_{op}")] = json!(target.is_some());
             view[format!("{op}_target")] = json!(target);
         }

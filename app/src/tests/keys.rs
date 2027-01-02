@@ -134,6 +134,41 @@ fn idle_output_reconnects_without_cancelling_a_mixer_gesture() {
 }
 
 #[test]
+fn a_delayed_edit_confirmation_keeps_the_next_space_press_a_stop() {
+    let mut d = Desktop::open("0", Output::Manual);
+    let (stand_in, own) = intercept(&mut d);
+    let token = pages::token(&d);
+    assert!(d
+        .app
+        .edit(json!({"op":"notes","clip":"keys.1","remove":["hit"]})));
+    d.app.show_release();
+    let confirmation = loop {
+        let update = own.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(update.error.is_none(), "{:?}", update.error);
+        if update.status["token"] != token {
+            break update;
+        }
+    };
+    assert!(confirmation.external);
+    assert_eq!(confirmation.playback_epoch, None);
+    d.app.set_range(Some([30_000, 34_096]));
+    d.space();
+    assert_eq!(d.pull(128)[0][1], 49. / 1024.);
+    let control = d.app.control.as_ref().unwrap();
+    let epoch = control.epoch();
+    assert!(confirmation.serial < control.play_serial);
+    stand_in.send(confirmation).unwrap();
+    d.app.receive();
+    assert!(d.app.playing());
+    assert_eq!(d.app.control.as_ref().unwrap().epoch(), epoch);
+    resume(&mut d, own);
+    d.saved();
+    d.space();
+    assert!(!d.app.playing());
+    assert_eq!(d.pull(128), [[0.; 2]; 128]);
+}
+
+#[test]
 fn a_delayed_plugin_error_does_not_stop_a_later_play_request() {
     let mut d = Desktop::open("basic", Output::Manual);
     let (stand_in, own) = intercept(&mut d);

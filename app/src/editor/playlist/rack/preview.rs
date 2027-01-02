@@ -4,8 +4,15 @@ use philoop_music::{
     parameter::Parameter as ControlTarget,
 };
 
-use eframe::egui::epaint::Mesh;
+use eframe::egui::{
+    cache::{ComputerMut, FrameCache},
+    epaint::Mesh,
+};
 use philoop_music::playlist::Note;
+use std::{
+    hash::{Hash, Hasher},
+    sync::Arc,
+};
 
 fn note_mesh<'a, I: Iterator<Item = &'a Note>>(
     r: Rect,
@@ -46,8 +53,80 @@ fn note_mesh<'a, I: Iterator<Item = &'a Note>>(
     Some(mesh)
 }
 
-pub(super) fn midi(p: &Painter, r: Rect, color: Color32, pattern: &Pattern, bar: u64) -> bool {
-    let Some(mesh) = note_mesh(r, color, 0, pattern.length(bar), || pattern.all_notes()) else {
+#[derive(Clone, Copy)]
+struct Preview<'a> {
+    pages: &'a Pages,
+    clip: &'a philoop::MidiClip,
+    part: Option<&'a str>,
+    rect: Rect,
+    color: Color32,
+    bar: u64,
+}
+
+impl Hash for Preview<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let r = self.rect;
+        (
+            self.pages.revision,
+            &self.clip.id,
+            self.part,
+            self.color,
+            self.bar,
+            [r.left(), r.right(), r.top(), r.bottom()].map(f32::to_bits),
+        )
+            .hash(state);
+    }
+}
+
+#[derive(Default)]
+struct Thumbnail;
+
+impl ComputerMut<Preview<'_>, Option<Arc<Mesh>>> for Thumbnail {
+    fn compute(&mut self, key: Preview<'_>) -> Option<Arc<Mesh>> {
+        let pattern = &key.pages.playlist.patterns[&key.clip.pattern];
+        match key.part {
+            Some(id) => {
+                let notes = pattern.part(&key.clip.track, id)?;
+                note_mesh(
+                    key.rect,
+                    key.color,
+                    key.clip.offset,
+                    key.clip.length,
+                    || notes.values(),
+                )
+            }
+            None => note_mesh(key.rect, key.color, 0, pattern.length(key.bar), || {
+                pattern.all_notes()
+            }),
+        }
+        .map(Arc::new)
+    }
+}
+
+fn thumbnail(p: &Painter, key: Preview<'_>) -> Option<Arc<Mesh>> {
+    p.ctx()
+        .memory_mut(|memory| memory.caches.cache::<FrameCache<_, Thumbnail>>().get(key))
+}
+
+pub(super) fn midi(
+    p: &Painter,
+    r: Rect,
+    color: Color32,
+    pages: &Pages,
+    clip: &philoop::MidiClip,
+    bar: u64,
+) -> bool {
+    let Some(mesh) = thumbnail(
+        p,
+        Preview {
+            pages,
+            clip,
+            part: None,
+            rect: r,
+            color,
+            bar,
+        },
+    ) else {
         return false;
     };
     p.with_clip_rect(r).add(mesh);
@@ -56,20 +135,27 @@ pub(super) fn midi(p: &Painter, r: Rect, color: Color32, pattern: &Pattern, bar:
 
 pub(super) struct Timeline<'a> {
     pub clip: &'a philoop::MidiClip,
-    pub pattern: &'a Pattern,
+    pub pages: &'a Pages,
     pub meter: philoop_music::Meter,
     pub position: Option<u64>,
 }
 
 impl Timeline<'_> {
-    pub fn part(&self, r: Rect, id: &str, color: Color32) -> Option<Mesh> {
-        let notes = self.pattern.part(&self.clip.track, id)?;
-        note_mesh(r, color, self.clip.offset, self.clip.length, || {
-            notes.values()
-        })
+    pub fn part(&self, p: &Painter, r: Rect, id: &str, color: Color32) -> Option<Arc<Mesh>> {
+        thumbnail(
+            p,
+            Preview {
+                pages: self.pages,
+                clip: self.clip,
+                part: Some(id),
+                rect: r,
+                color,
+                bar: self.meter.bar(),
+            },
+        )
     }
 
-    pub fn paint(&self, p: &Painter, r: Rect, mesh: Mesh) {
+    pub fn paint(&self, p: &Painter, r: Rect, mesh: Arc<Mesh>) {
         p.block(r.expand2(vec2(4., 3.)), 2, BG);
         let scale = r.width() / self.clip.length as f32;
         let beat = self.meter.pulse() as f32 * scale;

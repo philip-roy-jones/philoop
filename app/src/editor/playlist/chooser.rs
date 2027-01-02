@@ -106,7 +106,7 @@ impl Studio {
                         .unwrap_or_else(|| key.to_owned());
                     let title = format!("{name} · {label}");
                     ui.horizontal(|ui| {
-                        let remove = ui.add_enabled(!self.pending(), Button::new(ph::X));
+                        let remove = ui.add_enabled(self.can_queue_edit(), Button::new(ph::X));
                         self.pages.probe(&format!("curve-unlink-{track}-{key}"), remove.rect.center());
                         if remove.on_hover_text("Unlink this control and keep the curve").clicked() {
                             self.edit(json!({"op":"link_automation","id":id,"track":track,"parameter":key,"remove":true}));
@@ -146,11 +146,11 @@ impl Studio {
 
     fn automation_choices(&mut self, ui: &Ui, d: &Pages, track: &str) -> Option<Arc<Choices>> {
         let song = self.song.as_ref()?;
-        let revision = Id::new((&song.workspace, &song.digest, track));
+        let revision = Id::new((d.picker_revision, track));
         let cache = Id::new(("playlist-automation-choices", track));
         let choices = ui
             .data(|data| data.get_temp::<Arc<Choices>>(cache))
-            .filter(|c| c.revision == revision && !song.digest.is_empty())
+            .filter(|c| c.revision == revision)
             .unwrap_or_else(|| {
                 let entries = Arc::new(Choices::discover(
                     revision,
@@ -183,7 +183,7 @@ impl Studio {
                         .selected(linked == Some(id))
                         .truncate()
                         .min_size(vec2(ui.available_width(), 22.));
-                    let button = ui.add_enabled(!used && !self.pending(), option);
+                    let button = ui.add_enabled(!used && self.can_queue_edit(), option);
                     self.pages.probe(
                         &format!("track-menu-automation-{track}-{key}"),
                         button.rect.center(),

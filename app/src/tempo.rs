@@ -2,6 +2,23 @@ use super::*;
 
 const SETTLE: f64 = 0.4;
 
+pub(crate) struct Wheel {
+    until: f64,
+    rect: Rect,
+}
+
+impl Wheel {
+    pub(crate) fn finished(&self, ctx: &Context) -> bool {
+        ctx.input(|i| {
+            i.time >= self.until
+                || !i.focused
+                || i.viewport().close_requested()
+                || i.pointer.any_pressed()
+                || i.pointer.hover_pos().is_none_or(|p| !self.rect.contains(p))
+        })
+    }
+}
+
 #[derive(Default)]
 pub struct Tempo {
     value: Option<u64>,
@@ -9,7 +26,6 @@ pub struct Tempo {
     sent: Option<u64>,
     drag: bool,
     cancelled: bool,
-    wheel: Option<f64>,
 }
 
 impl Tempo {
@@ -52,13 +68,12 @@ impl Studio {
             .automation_value("backing", field.key())
             .map(|bpm| (bpm * 1000.).round() as u64)
             .or_else(|| milli(&s.bpm));
-        if self.tempo.sent.is_some() && !self.pages.saves.active() {
+        if self.tempo.sent.is_some()
+            && (!self.pages.saves.active() || self.pages.saves.audible().is_some())
+        {
             self.tempo.sent = None;
-            self.resume_after_tempo();
         }
-        let now = ui.input(|i| i.time);
-        let over = ui.rect_contains_pointer(r);
-        let wheel = over && ui.input(|i| i.raw_scroll_delta.y != 0.);
+        let wheel = ui.rect_contains_pointer(r) && ui.input(|i| i.raw_scroll_delta.y != 0.);
         let shown = self.tempo.value.or(self.tempo.sent).or(song);
         let bpm = shown.map_or(0., |m| m as f64 / 1000.);
         let mut ui = ui.new_child(UiBuilder::new().max_rect(r));
@@ -93,33 +108,21 @@ impl Studio {
             t.value = None;
         } else if live.commit {
             t.value = Some(clamp(value as i64));
-            if wheel {
-                t.wheel = Some(now);
-            } else {
-                t.ready = true;
-            }
+            t.ready = true;
         } else if live.changed {
             t.value = Some(clamp(value as i64));
         }
-        if let Some(at) = t.wheel {
-            if now - at >= SETTLE || !over {
-                t.wheel = None;
-                t.ready = true;
-            } else {
-                ui.ctx()
-                    .request_repaint_after(std::time::Duration::from_secs_f64(SETTLE));
-            }
-        }
-        let busy = t.drag || t.wheel.is_some() || live.response.has_focus();
-        if t.ready && !busy && !self.pages.saves.active() {
+        let busy = t.drag || live.response.has_focus();
+        if t.ready && !busy && (!self.pages.saves.active() || self.pages.saves.live()) {
             t.ready = false;
             if let Some(value) = t.value.take() {
                 if Some(value) != song {
-                    self.suspend_for_tempo();
-                    if self.edit(Edit::Tempo(value)) {
+                    let burst = wheel.then(|| Wheel {
+                        until: ui.input(|i| i.time) + SETTLE,
+                        rect: r,
+                    });
+                    if self.edit_tempo(value, burst) {
                         self.tempo.sent = Some(value);
-                    } else {
-                        self.resume_after_tempo();
                     }
                 }
             }

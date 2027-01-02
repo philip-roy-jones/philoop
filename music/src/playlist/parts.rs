@@ -114,6 +114,39 @@ pub(super) fn edit_notes(
 }
 
 impl Playlist {
+    /// A verified placement's primary notes only depend on the touched event
+    /// IDs. Assigning an instrument, editing a rack part or editing a source
+    /// in the picker can depend on every linked placement.
+    pub fn verified_note_edits(
+        score: &Value,
+        clip: &str,
+        instrument: Option<&str>,
+        set: &BTreeMap<String, Note>,
+        remove: &[String],
+    ) -> Result<Vec<Value>> {
+        let list = &score["playlist"];
+        if !clip.starts_with("midi/") {
+            let row = list["placements"].get(clip).context("Unknown clip")?;
+            let place = Placement::deserialize(row)?;
+            if !place.track.is_empty() && instrument.is_none_or(|id| id == place.track) {
+                let events = list["patterns"][&place.pattern]["events"]
+                    .as_object()
+                    .context("Unknown clip notes")?;
+                let mut pattern = Pattern::default();
+                for id in set.keys().chain(remove) {
+                    if let Some(note) = events.get(id) {
+                        pattern.events.insert(id.clone(), Note::deserialize(note)?);
+                    }
+                }
+                let mut focused = Self::default();
+                focused.patterns.insert(place.pattern.clone(), pattern);
+                focused.placements.insert(clip.to_owned(), place);
+                return focused.note_edits(clip, set, remove);
+            }
+        }
+        Self::read(score)?.part_note_edits(score, clip, instrument, set, remove)
+    }
+
     fn check_extra_instrument(
         &self,
         score: &Value,

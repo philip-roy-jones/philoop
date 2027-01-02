@@ -69,6 +69,43 @@ pub(crate) fn is_card(path: &[Value]) -> bool {
     path.len() == 3 && path[0] == "playlist" && path[1] == "picker"
 }
 
+pub(crate) fn picker_edits(edits: &[Value]) -> bool {
+    !edits.is_empty()
+        && edits.iter().all(|e| {
+            e["path"]
+                .as_array()
+                .is_some_and(|p| is_card(p) && p[2].is_string())
+        })
+}
+
+pub(crate) fn check_picker(score: &Value, after: &Value) -> Result<()> {
+    if let Some(map) = after["playlist"].get("picker") {
+        let list = &score["playlist"];
+        let allowed = |card: &str| match card.split_once(':') {
+            Some(("midi", id)) => list["patterns"].get(id).is_some(),
+            Some(("audio", id)) => score["tracks"][id]["kind"] == "audio",
+            Some(("clip", id)) => score["clips"]
+                .get(id)
+                .is_some_and(|c| has_own_card(score, c)),
+            Some(("automation", id)) => match id.split_once('/') {
+                Some(("", id)) => list["curves"].get(id).is_some(),
+                Some((owner, key)) => list["automation"][owner].get(key).is_some(),
+                _ => false,
+            },
+            _ => false,
+        };
+        let numbers = map.as_object().context("Expected picker numbers")?;
+        ensure!(!numbers.is_empty(), "Empty picker map");
+        for (card, number) in numbers {
+            ensure!(
+                allowed(card) && number.as_u64().is_some_and(|n| n > 0),
+                "Invalid picker number for {card}"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Put the cards an edit adds above all the others, and forget the ones it
 /// removes. Undo and redo bring back the numbers they recorded instead.
 pub(crate) fn number_cards(before: &Value, after: &mut Value) {
@@ -110,10 +147,41 @@ impl Playlist {
         cards.sort_by_key(|card| Reverse(self.card_number(card)));
     }
 
-    /// Every tab in the order its cards have without numbers: MIDI as first
-    /// placed, then audio and automation in Playlist order.
-    fn unnumbered(&self, score: &Value, clock: &Clock) -> Result<Picker> {
+    /// Audio and automation cards in Playlist order. Moving these cards
+    /// leaves the MIDI tab untouched and needs no MIDI placements.
+    pub fn unnumbered(&self, score: &Value, clock: &Clock) -> Result<Picker> {
         let order = self.playlist_order(&track_tree(score)?);
+        self.movable_cards(score, clock, &order)
+    }
+
+    fn movable_cards(&self, score: &Value, clock: &Clock, order: &[String]) -> Result<Picker> {
+        let mut picker = Picker::default();
+        let mut clips: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for (id, clip) in entries(&score["clips"]).filter(|(_, clip)| has_own_card(score, clip)) {
+            let track = clip["track"].as_str().unwrap_or_default();
+            let start = clock.span(score, &clip["span"])?[0];
+            clips.entry(track).or_default().push((start, id));
+        }
+        for id in order {
+            if id.contains('/') {
+                picker.automation.push(format!("automation:{id}"));
+            } else if score["tracks"][id]["kind"] == "audio" {
+                let mut own = clips.remove(id.as_str()).unwrap_or_default();
+                own.sort();
+                if own.is_empty() || self.audio_sources.contains_key(id) {
+                    picker.audio.push(format!("audio:{id}"));
+                }
+                picker
+                    .audio
+                    .extend(own.iter().map(|(_, clip)| format!("clip:{clip}")));
+            }
+        }
+        Ok(picker)
+    }
+
+    pub fn picker(&self, score: &Value, clock: &Clock) -> Result<Picker> {
+        let order = self.playlist_order(&track_tree(score)?);
+        let mut picker = self.movable_cards(score, clock, &order)?;
         let place: BTreeMap<_, _> = order.iter().zip(0usize..).collect();
         let mut first: BTreeMap<&str, _> = BTreeMap::new();
         for (id, p) in &self.placements {
@@ -132,35 +200,7 @@ impl Playlist {
             let at = first.get(id.as_str());
             (at.is_none(), at)
         });
-        let mut picker = Picker {
-            midi: patterns.iter().map(|id| format!("midi:{id}")).collect(),
-            ..Default::default()
-        };
-        let mut clips: BTreeMap<_, Vec<_>> = BTreeMap::new();
-        for (id, clip) in entries(&score["clips"]).filter(|(_, clip)| has_own_card(score, clip)) {
-            let track = clip["track"].as_str().unwrap_or_default();
-            let start = clock.span(score, &clip["span"])?[0];
-            clips.entry(track).or_default().push((start, id));
-        }
-        for id in &order {
-            if id.contains('/') {
-                picker.automation.push(format!("automation:{id}"));
-            } else if score["tracks"][id]["kind"] == "audio" {
-                let mut own = clips.remove(id.as_str()).unwrap_or_default();
-                own.sort();
-                if own.is_empty() || self.audio_sources.contains_key(id) {
-                    picker.audio.push(format!("audio:{id}"));
-                }
-                picker
-                    .audio
-                    .extend(own.iter().map(|(_, clip)| format!("clip:{clip}")));
-            }
-        }
-        Ok(picker)
-    }
-
-    pub fn picker(&self, score: &Value, clock: &Clock) -> Result<Picker> {
-        let mut picker = self.unnumbered(score, clock)?;
+        picker.midi = patterns.iter().map(|id| format!("midi:{id}")).collect();
         for tab in [&mut picker.midi, &mut picker.audio, &mut picker.automation] {
             self.sort_cards(tab);
         }

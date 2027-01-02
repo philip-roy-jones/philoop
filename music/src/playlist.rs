@@ -22,7 +22,7 @@ pub use lanes::{lane_name, Lanes, Row, RowChange};
 mod parts;
 mod picker;
 pub use picker::Picker;
-pub(crate) use picker::{is_card, number_cards};
+pub(crate) use picker::{check_picker, is_card, number_cards, picker_edits};
 mod positions;
 mod rows;
 mod sources;
@@ -442,14 +442,23 @@ impl Sampler {
 
 /// Keep the trigger inputs for live knob previews. The expanded clip alone
 /// has already combined the MIDI note with the sampler's pitch and trim.
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SamplerNote {
     pub frame: u64,
+    tick: u64,
+    duration: u64,
     pitch: u8,
     fine_pitch: i16,
     cut: u64,
 }
 
 pub(crate) type SamplerNotes = BTreeMap<String, BTreeMap<String, SamplerNote>>;
+
+/// The tick is relative to the trimmed placement. The frame is absolute.
+struct Onset {
+    tick: u64,
+    frame: u64,
+}
 
 /// The notes of a MIDI clip, or of linked copies. Its name and color show
 /// on the clip.
@@ -510,6 +519,10 @@ impl Pattern {
             .map(|n| n.tick.saturating_add(n.duration))
             .max()
             .unwrap_or(0);
+        Self::round_length(end, bar)
+    }
+
+    fn round_length(end: u64, bar: u64) -> u64 {
         end.div_ceil(bar).max(1).saturating_mul(bar)
     }
 }
@@ -558,6 +571,10 @@ impl Default for Note {
     }
 }
 
+pub(crate) mod preview;
+pub(crate) mod timing;
+pub use timing::moves as timing_edits;
+
 impl Note {
     /// Whether every field is in range.
     pub fn valid(&self) -> bool {
@@ -605,12 +622,32 @@ pub struct Placement {
 }
 
 impl Placement {
+    /// Moving only in time leaves the pattern and instrument routing intact.
+    pub fn move_to_tick(&self, clip: &str, tick: u64) -> Vec<Value> {
+        if self.tick == tick {
+            vec![]
+        } else {
+            vec![json!({"path":["playlist","placements",clip,"tick"],"value":tick})]
+        }
+    }
+
     /// Visible and audible clip length in ticks under `bar`: `length` when
     /// set, else to the end of the last bar holding a note, at least one
     /// bar, minus `offset`.
     pub fn span_ticks(&self, p: &Pattern, bar: u64) -> u64 {
         self.length
             .unwrap_or_else(|| p.length(bar).saturating_sub(self.offset).max(1))
+    }
+
+    fn note_window(&self, length: u64, swung: u64, duration: u64) -> Option<[u64; 2]> {
+        let end = self.offset.saturating_add(length);
+        if swung < self.offset || swung >= end {
+            return None;
+        }
+        Some([
+            swung - self.offset,
+            swung.saturating_add(duration).min(end) - self.offset,
+        ])
     }
 }
 
@@ -810,7 +847,7 @@ pub(crate) fn generated(key: &str) -> bool {
     key.starts_with(PREFIX)
 }
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     !id.trim().is_empty()
         && id.len() <= 96
         && !id.contains('/')
@@ -1276,6 +1313,13 @@ pub fn occurrence_id(placement: &str, event: &str) -> String {
     format!("{PREFIX}{placement}/{event}")
 }
 
+fn part_id(placement: &str, part: Option<&str>, event: &str) -> String {
+    match part {
+        None => occurrence_id(placement, event),
+        Some(instrument) => format!("{PREFIX}{placement}/{instrument}/{event}"),
+    }
+}
+
 impl Playlist {
     /// Sample the amount at the note's unswung song tick. The resulting
     /// delay is relative to the pattern, including in trimmed linked clips.
@@ -1300,7 +1344,21 @@ impl Playlist {
     pub fn read(score: &Value) -> Result<Self> {
         let raw = score.get("playlist").context("Score has no playlist")?;
         ensure!(!earlier(score), EARLIER);
-        serde_json::from_value(raw.clone()).context("Invalid playlist")
+        Self::deserialize(raw).context("Invalid playlist")
+    }
+
+    /// Decode a projection without copying unrelated patterns. Omitted fields
+    /// take their defaults, so use `read` for admission or a complete edit.
+    pub fn read_fields(score: &Value, fields: &[&str]) -> Result<Self> {
+        use serde::de::value::MapDeserializer;
+        let list = score["playlist"]
+            .as_object()
+            .context("Score has no playlist")?;
+        let entries = fields
+            .iter()
+            .filter_map(|&key| list.get(key).map(|v| (key, v)));
+        Self::deserialize(MapDeserializer::<_, serde_json::Error>::new(entries))
+            .context("Invalid playlist")
     }
 
     pub fn edit(&self) -> Value {
@@ -1557,6 +1615,17 @@ impl Playlist {
     /// top-level track it was under. `folded` is for buses. A field set back
     /// to its default is removed.
     pub fn track_edits(&self, score: &Value, id: &str, change: &TrackChange) -> Result<Vec<Value>> {
+        Self::plan_track_edits(score, id, change, Some(self))
+    }
+
+    /// Plan a strip change from the track row. Only a new group order
+    /// needs the Playlist, which a desktop editor may already have parsed.
+    pub fn plan_track_edits(
+        score: &Value,
+        id: &str,
+        change: &TrackChange,
+        playlist: Option<&Self>,
+    ) -> Result<Vec<Value>> {
         let key = master_key(id);
         let master = key == "backing";
         let track = if master {
@@ -1699,7 +1768,15 @@ impl Playlist {
                     }
                     None => leave(&mut after, score, key),
                 }
-                edits.extend(self.regroup(score, &before, &after, None));
+                let parsed;
+                let list = match playlist {
+                    Some(list) => list,
+                    None => {
+                        parsed = Self::read(score)?;
+                        &parsed
+                    }
+                };
+                edits.extend(list.regroup(score, &before, &after, None));
             }
         }
         if edits.len() == 1 && edits[0]["path"] == json!(["tracks", "backing"]) {
@@ -2466,17 +2543,13 @@ impl Playlist {
             );
             if place.track.is_empty() {
                 let mut edits = self.assign_primary(&place.pattern, track);
-                if moved.tick != place.tick {
-                    edits.push(
-                        json!({"path":["playlist","placements",clip,"tick"],"value":moved.tick}),
-                    );
-                }
+                edits.extend(place.move_to_tick(clip, moved.tick));
                 return Ok(edits);
             }
             moved.track = track.into();
         }
-        Ok(if moved == *place {
-            vec![]
+        Ok(if moved.track == place.track {
+            place.move_to_tick(clip, moved.tick)
         } else {
             vec![json!({"path":["playlist","placements",clip],"value":moved})]
         })
@@ -3472,20 +3545,105 @@ pub fn track_eq_edits(score: &Value, track: &str, change: &EqChange) -> Result<V
     })
 }
 
+impl Note {
+    fn pan_row(&self, row: &mut Value) {
+        if self.pan != 0 {
+            let pan = f64::from(self.pan) / 100.;
+            row["pan"] = json!(if row["sampler_swap"] == true {
+                -pan
+            } else {
+                pan
+            });
+        }
+    }
+
+    fn voice_row(&self, instrument: &str, span: [u64; 2]) -> Value {
+        let mut row = json!({"instrument":instrument,"pitch":self.pitch,
+            "velocity":self.velocity,"span":span});
+        if self.fine_pitch != 0 {
+            row["fine_pitch"] = json!(self.fine_pitch);
+        }
+        if self.release != DEFAULT_RELEASE {
+            row["release"] = json!(self.release);
+        }
+        if self.color != 0 {
+            row["channel"] = json!(self.color);
+        }
+        self.pan_row(&mut row);
+        row
+    }
+
+    fn sampler_row(
+        &self,
+        instrument: &str,
+        sampler: &Sampler,
+        base: &Sampler,
+        onset: Onset,
+        frames: u64,
+        rate: u32,
+    ) -> Option<(Value, SamplerNote)> {
+        let take = sampler.take.as_ref()?;
+        let Onset { frame, tick } = onset;
+        let mut note = SamplerNote {
+            frame,
+            tick,
+            duration: 0,
+            pitch: self.pitch,
+            fine_pitch: self.fine_pitch,
+            cut: u64::MAX,
+        };
+        let (signed, offset, stop) = sampler.trigger(&note, rate);
+        note.duration = stop - frame;
+        let gain = (f64::from(self.velocity) / 127.)
+            * if sampler.normalize {
+                sampler.normalize_gain
+            } else {
+                1.0
+            }
+            * if sampler.invert_phase != base.invert_phase {
+                -1.
+            } else {
+                1.
+            };
+        let end = stop.min(frames);
+        if end <= frame {
+            return None;
+        }
+        let mut row = json!({"track":instrument,"sampler":true,"take":take,
+            "span":[frame,end],"speed":signed,"gain":gain});
+        if stop > frames {
+            row["sampler_stop"] = json!(stop);
+        }
+        if sampler.swap_stereo != base.swap_stereo {
+            row["sampler_swap"] = json!(true);
+        }
+        if offset != 0 {
+            row["offset"] = json!(offset);
+        }
+        self.pan_row(&mut row);
+        Some((row, note))
+    }
+}
+
 pub(crate) fn expand(
     raw: &mut Value,
     clock: &Clock,
     frames: u64,
     sampler_notes: &mut SamplerNotes,
+    spans: &mut BTreeMap<String, u64>,
+    only: Option<&crate::score::EditedNotes<'_>>,
+    gated: &BTreeSet<String>,
 ) -> Result<(Lanes, BTreeSet<String>, crate::score::Automation)> {
     if raw.get("playlist").is_none() {
         return Ok(Default::default());
     }
-    for kind in ["notes", "clips"] {
-        ensure!(
-            crate::arrange::rows(raw, kind)?.all(|(key, _)| !generated(key)),
-            "Reserved clip event ID in {kind}"
-        );
+    if only.is_none() {
+        for kind in ["notes", "clips"] {
+            ensure!(
+                crate::arrange::rows(raw, kind)?.all(|(key, _)| !generated(key)),
+                "Reserved clip event ID in {kind}"
+            );
+        }
     }
     let list = Playlist::read(raw)?;
     list.validate(raw)?;
@@ -3495,7 +3653,7 @@ pub(crate) fn expand(
     let bar = Meter::read(raw)?.bar();
     let tracks = track_rows(raw)?;
     let muted = crate::arrange::rows(raw, "clips")?
-        .filter(|(_, clip)| clip["mute"] == true || lanes.silences_audio(clip))
+        .filter(|(id, clip)| !generated(id) && (clip["mute"] == true || lanes.silences_audio(clip)))
         .map(|(id, _)| id.clone())
         .collect();
     let voiced: BTreeSet<String> = tracks
@@ -3503,7 +3661,7 @@ pub(crate) fn expand(
         .filter(|id| plays_notes(&raw["instruments"][id.as_str()]))
         .cloned()
         .collect();
-    let position = |tick| clock.position(&json!({"beat":beat(tick)}));
+    let position = |tick| clock.tick_frame(tick);
     let mut remaining = LIMIT;
     let has_cuts = tracks
         .values()
@@ -3520,11 +3678,12 @@ pub(crate) fn expand(
             )
         };
         let length = place.span_ticks(p, bar);
+        spans.insert(key.clone(), length);
         ensure!(
             at(0)? < at(length)? && at(length)? <= frames,
             "Clip {key} outside the song"
         );
-        if place.mute {
+        if place.mute && !gated.contains(key) {
             continue;
         }
         for (instrument, notes) in place.instruments(p) {
@@ -3540,25 +3699,24 @@ pub(crate) fn expand(
                     .then(|| (s.clone(), lanes))
             });
             let track = &tracks[instrument];
-            let win_start = place.offset;
-            let win_end = place.offset.saturating_add(length);
             remaining = remaining
                 .checked_sub(notes.len())
                 .context("Too many placed clip events")?;
+            let part = (instrument != place.track).then_some(instrument);
             for (event, n) in notes {
-                if n.mute {
+                if n.mute
+                    || only.is_some_and(|ids| {
+                        !ids.contains(&(place.pattern.as_str(), part, event.as_str()))
+                    })
+                {
                     continue;
                 }
                 let swung = list.swung_part_tick(place, instrument, n.tick, track.swing_mix);
-                if swung < win_start || swung >= win_end {
+                let Some([rel_start, rel_end]) = place.note_window(length, swung, n.duration)
+                else {
                     continue;
-                }
-                let rel_start = swung - win_start;
-                let id = if instrument == place.track {
-                    occurrence_id(key, event)
-                } else {
-                    format!("{PREFIX}{key}/{instrument}/{event}")
                 };
+                let id = part_id(key, part, event);
                 let a = at(rel_start)?;
                 ensure!(a < frames, "Event outside the song in clip {key}");
                 let kind = if let Some(base) = sampler {
@@ -3573,46 +3731,22 @@ pub(crate) fn expand(
                     } else {
                         base
                     };
-                    let Some(take) = &s.take else {
-                        continue;
-                    };
-                    let note = SamplerNote {
+                    let onset = Onset {
+                        tick: rel_start,
                         frame: a,
-                        pitch: n.pitch,
-                        fine_pitch: n.fine_pitch,
-                        cut: u64::MAX,
                     };
-                    let (signed, offset, stop) = s.trigger(&note, clock.rate());
-                    let gain = (f64::from(n.velocity) / 127.)
-                        * if s.normalize { s.normalize_gain } else { 1.0 }
-                        * if s.invert_phase != base.invert_phase {
-                            -1.
-                        } else {
-                            1.
-                        };
-                    let b = stop.min(frames);
-                    if b <= a {
+                    let Some((row, note)) =
+                        n.sampler_row(instrument, s, base, onset, frames, clock.rate())
+                    else {
                         continue;
-                    }
+                    };
                     sampler_notes
                         .entry(instrument.into())
                         .or_default()
                         .insert(id.clone(), note);
-                    let mut row = json!({"track":instrument,"sampler":true,"take":take,
-                    "span":[a,b],"speed":signed,"gain":gain});
-                    if stop > frames {
-                        row["sampler_stop"] = json!(stop);
-                    }
-                    if s.swap_stereo != base.swap_stereo {
-                        row["sampler_swap"] = json!(true);
-                    }
-                    if offset != 0 {
-                        row["offset"] = json!(offset);
-                    }
                     raw["clips"][&id] = row;
                     "clips"
                 } else {
-                    let rel_end = swung.saturating_add(n.duration).min(win_end) - win_start;
                     if rel_end <= rel_start {
                         continue;
                     }
@@ -3620,28 +3754,9 @@ pub(crate) fn expand(
                     if a >= b {
                         continue;
                     }
-                    let mut row = json!({"instrument":instrument,"pitch":n.pitch,
-                    "velocity":n.velocity,"span":[a,b]});
-                    if n.fine_pitch != 0 {
-                        row["fine_pitch"] = json!(n.fine_pitch);
-                    }
-                    if n.release != DEFAULT_RELEASE {
-                        row["release"] = json!(n.release);
-                    }
-                    if n.color != 0 {
-                        row["channel"] = json!(n.color);
-                    }
-                    raw["notes"][&id] = row;
+                    raw["notes"][&id] = n.voice_row(instrument, [a, b]);
                     "notes"
                 };
-                if n.pan != 0 {
-                    let pan = f64::from(n.pan) / 100.;
-                    raw[kind][&id]["pan"] = json!(if raw[kind][&id]["sampler_swap"] == true {
-                        -pan
-                    } else {
-                        pan
-                    });
-                }
                 if has_cuts {
                     emitted.push((a, id, kind, instrument.into()));
                 }

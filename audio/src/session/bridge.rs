@@ -41,6 +41,8 @@ pub(super) struct Link {
     lead: AtomicUsize,
     #[cfg(feature = "device-bench")]
     render_ns: std::sync::OnceLock<Box<[AtomicU64]>>,
+    #[cfg(feature = "device-bench")]
+    preroll: [AtomicU64; 4],
     #[cfg(test)]
     settled: [AtomicU64; 2],
     #[cfg(test)]
@@ -58,7 +60,22 @@ unsafe impl Sync for Link {}
 
 #[cfg(feature = "device-bench")]
 impl Stop {
+    /// Number of latency-compensation steps, total and maximum step time,
+    /// and wall time from the first step through the first queued PCM block.
+    /// Times are in nanoseconds, including steps that produce no audio.
+    pub fn device_preroll(&self) -> Option<(u64, u64, u64, u64)> {
+        let link = self.0.link.get()?;
+        let [steps, total, peak, first] = &link.preroll;
+        Some((
+            steps.load(SeqCst),
+            total.load(SeqCst),
+            peak.load(SeqCst),
+            first.load(SeqCst),
+        ))
+    }
+
     /// Largest callback request in frames and the first 8192 active render times.
+    /// Includes individual latency-compensation steps before audible PCM.
     /// These are producer measurements. The device can consume several blocks at once.
     pub fn device_timings(&self) -> Option<(u64, Vec<u64>)> {
         let link = self.0.link.get()?;
@@ -150,6 +167,8 @@ impl Link {
                 lead: AtomicUsize::new(0),
                 #[cfg(feature = "device-bench")]
                 render_ns: Default::default(),
+                #[cfg(feature = "device-bench")]
+                preroll: Default::default(),
                 #[cfg(test)]
                 settled: Default::default(),
                 #[cfg(test)]
@@ -220,6 +239,8 @@ impl Link {
                 lead: AtomicUsize::new(0),
                 #[cfg(feature = "device-bench")]
                 render_ns: Default::default(),
+                #[cfg(feature = "device-bench")]
+                preroll: Default::default(),
                 #[cfg(test)]
                 settled: Default::default(),
                 #[cfg(test)]
@@ -309,6 +330,7 @@ struct Slot {
     /// The output clock at the slot's first frame and after its last.
     span: [u64; 2],
     epoch: Option<u64>,
+    used: usize,
     peaks: Box<[Stereo]>,
 }
 impl Heard {
@@ -333,38 +355,43 @@ impl Heard {
         if !self.queue.back().is_some_and(|s| {
             full || (s.epoch == epoch && s.span[1] - s.span[0] < GROUP && s.span[0] >= started)
         }) {
-            let mut peaks = self.free.pop().unwrap();
-            peaks.fill([0.; 2]);
+            let peaks = self.free.pop().unwrap();
             self.queue.push_back(Slot {
                 span: [end - frames as u64, end],
                 epoch,
+                used: 0,
                 peaks,
             });
         }
         let slot = self.queue.back_mut().unwrap();
         slot.span[1] = end;
         e.take_peaks(|bus, [l, r]| {
-            let p = &mut slot.peaks[bus];
-            *p = [p[0].max(l), p[1].max(r)];
+            if l > 0. || r > 0. {
+                slot.used = slot.used.max(bus + 1);
+                let p = &mut slot.peaks[bus];
+                *p = [p[0].max(l), p[1].max(r)];
+            }
         });
+    }
+    fn recycle(&mut self) {
+        if let Some(mut slot) = self.queue.pop_front() {
+            slot.peaks[..slot.used].fill([0.; 2]);
+            self.free.push(slot.peaks);
+        }
     }
     fn consume(&mut self, read: u64, epoch: u64, meters: &driver::Peaks) {
         while let Some(slot) = self.queue.front().filter(|s| s.span[1] <= read) {
             if slot.epoch == Some(epoch) {
-                for (bus, peak) in slot.peaks.iter().enumerate() {
+                for (bus, peak) in slot.peaks[..slot.used].iter().enumerate() {
                     meters.add(bus, *peak);
                 }
             }
-            if let Some(slot) = self.queue.pop_front() {
-                self.free.push(slot.peaks);
-            }
+            self.recycle();
         }
     }
     fn skip(&mut self, to: u64) {
         while self.queue.front().is_some_and(|s| s.span[1] <= to) {
-            if let Some(slot) = self.queue.pop_front() {
-                self.free.push(slot.peaks);
-            }
+            self.recycle();
         }
     }
 }
@@ -382,9 +409,13 @@ fn enqueue(d: &Shared, epoch: u64, pcm: &[Stereo]) {
 /// Request real-time scheduling for the calling thread. Without D-Bus the
 /// Linux request is a successful no-op, so only Windows (MMCSS) and Apple
 /// platforms (time-constraint threads) count as promoted.
-fn promote(block: usize, rate: u32) -> Option<audio_thread_priority::RtPriorityHandle> {
+pub(super) fn promote(block: usize, rate: u32) -> Option<impl Drop> {
     if cfg!(any(windows, target_vendor = "apple")) {
-        audio_thread_priority::promote_current_thread_to_real_time(block as u32, rate).ok()
+        let handle =
+            audio_thread_priority::promote_current_thread_to_real_time(block as u32, rate).ok()?;
+        Some(scopeguard::guard(handle, |h| {
+            let _ = audio_thread_priority::demote_current_thread_from_real_time(h);
+        }))
     } else {
         None
     }
@@ -471,6 +502,7 @@ fn start_with(
     ] {
         f.store(0, SeqCst);
     }
+    e.preroll = preroll::Pool::new(rate, block);
     let mut buf = vec![[0.; 2]; block];
     let mut replies = std::collections::VecDeque::with_capacity(CAP / block + 2);
     let mut heard = Heard::new();
@@ -506,7 +538,12 @@ fn start_with(
         .spawn(move || {
             let _guard = scopeguard::guard((), |_| feedback.failed.store(true, SeqCst));
             #[cfg(feature = "device-bench")]
+            let mut first_render = None;
+            #[cfg(feature = "device-bench")]
             let mut samples = {
+                for value in &lease.preroll {
+                    value.store(0, SeqCst);
+                }
                 let times = lease.render_ns.get_or_init(|| {
                     std::iter::repeat_with(AtomicU64::default)
                         .take(8192)
@@ -628,12 +665,18 @@ fn start_with(
                 } else if (ahead < target && available >= block) || (queued < size && available > 0)
                 {
                     let begin = Instant::now();
-                    if !e.device_block(&mut buf, lease.burst(block)) {
+                    let step = e.device_block(&mut buf, lease.burst(block));
+                    if e.state.fault == Some(Fault::WorkerLost) {
+                        break;
+                    }
+                    if step == DeviceStep::Waiting {
                         thread::sleep(Duration::from_micros(250));
                         continue;
                     }
-                    tail = available.min(block);
-                    enqueue(d, e.state.epoch, &buf[..tail]);
+                    if step == DeviceStep::Output {
+                        tail = available.min(block);
+                        enqueue(d, e.state.epoch, &buf[..tail]);
+                    }
                     let elapsed = begin.elapsed().as_nanos() as u64;
                     e.state.max_process_ns = e.state.max_process_ns.max(elapsed);
                     #[cfg(feature = "device-bench")]
@@ -641,6 +684,21 @@ fn start_with(
                         if let Some(ns) = samples.next() {
                             ns.store(elapsed.max(1), std::sync::atomic::Ordering::Relaxed);
                         }
+                        let [steps, total, peak, first] = &lease.preroll;
+                        let started = first_render.get_or_insert(begin);
+                        if step == DeviceStep::Preroll {
+                            steps.fetch_add(1, SeqCst);
+                            total.fetch_add(elapsed, SeqCst);
+                            peak.fetch_max(elapsed, SeqCst);
+                        } else if first.load(SeqCst) == 0 {
+                            first.store(started.elapsed().as_nanos() as u64, SeqCst);
+                        }
+                    }
+                    // SAFETY: A latency-compensation step advances only the input
+                    //   clock. Check the device, stop fence and pending commands
+                    //   again before more DSP. Never enqueue its scratch output.
+                    if step == DeviceStep::Preroll {
+                        continue;
                     }
                     replies.push_back((e.state, e.started, e.played_epoch));
                     heard.render(&mut e, block);
@@ -653,9 +711,7 @@ fn start_with(
                     thread::sleep(Duration::from_micros(250));
                 }
             }
-            if let Some(handle) = promoted {
-                let _ = audio_thread_priority::demote_current_thread_from_real_time(handle);
-            }
+            drop(promoted);
             drop(child);
             drop(lease);
         })?)
@@ -774,6 +830,15 @@ fn held_peaks_cover_the_ring_at_any_block_size_without_growing() -> Result<()> {
         heard.consume(e.state.clock, 0, &meters);
         assert_eq!(meters.take(0), [0.5; 2]);
         assert!(heard.queue.is_empty());
+        e.buses[0].peak = [0.75; 2];
+        e.state.clock += block as u64;
+        heard.render(&mut e, block);
+        heard.skip(e.state.clock);
+        e.buses[0].peak = [0.25; 2];
+        e.state.clock += block as u64;
+        heard.render(&mut e, block);
+        heard.consume(e.state.clock, 0, &meters);
+        assert_eq!(meters.take(0), [0.25; 2]);
     }
     Ok(())
 }

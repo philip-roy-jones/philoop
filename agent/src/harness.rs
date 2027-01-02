@@ -1243,6 +1243,11 @@ impl Harness {
                         "reversible":result["reversible"],"path":desk.path()?,"operation_id":operation
                     },"digest":result["digest"]});
                     if cmd["direct"] == true {
+                        if let Some(token) = result["token"].as_str() {
+                            if let Some(inverse) = desk.editor.take_inverses().remove(token) {
+                                reply["receipt"]["inverse"] = Value::Array(inverse);
+                            }
+                        }
                         match crate::display::song(desk.path()?, &result) {
                             Ok(song) => reply["song"] = song,
                             Err(e) => {

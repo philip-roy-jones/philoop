@@ -17,6 +17,90 @@ fn score() -> Value {
 }
 
 #[test]
+fn compact_receipts_replay_validate_and_bind_saves_to_the_actual_revision() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("song.phlp");
+    let dest = dir.path().join("copy.phlp");
+    let original = project(&db, json!({"op":"create","score":score()}))?;
+    let editor = crate::ProjectEditor::default();
+    let submit = |token: &Value, op: &str, edits: Vec<Value>| {
+        editor.commit_delta(
+            &db,
+            &json!({"op":op,"token":token,"operation_id":uuid::Uuid::new_v4().to_string()}),
+            "musician",
+            Some(&original),
+            |_, _| Ok(edits),
+        )
+    };
+    let first = |pitch| json!({"path":["playlist","patterns","keys","events","first","pitch"],"value":pitch});
+    assert!(submit(&original["token"], "notes", vec![first(128)]).is_err());
+    let changed = submit(&original["token"], "notes", vec![first(65)])?.unwrap();
+    let entry = json!({"path":["playlist","patterns","keys","events","added"],
+        "value":{"pitch":61,"velocity":100,"tick":5000,"duration":240}});
+    let added = submit(&changed["token"], "notes", vec![entry.clone()])?.unwrap();
+    let read = |receipt: &Value| edit_base(&db, string(receipt, "token")?, "musician");
+    let actual = read(&added)?;
+    let expected = apply_edits(&score(), &[first(65), entry])?;
+    assert_eq!(actual["score"], expected);
+    assert_eq!(actual["frames"], added["frames"]);
+    let request = json!({"token":added["token"],"checkpoint":changed["checkpoint"]});
+    assert!(crate::SavedSong::save_as_revision(&db, &dest, Some(&request)).is_err());
+    assert!(!dest.exists());
+    let (saved, _) = crate::SavedSong::save_as_revision(&db, &dest, Some(&added))?;
+    assert_eq!(actual["digest"], saved["digest"]);
+    let undo = submit(&added["token"], "undo", vec![])?.unwrap();
+    assert_eq!(read(&undo)?["score"], apply_edits(&score(), &[first(65)])?);
+    let restored = submit(&undo["token"], "undo", vec![])?.unwrap();
+    assert_eq!(restored["restored"], true);
+    assert_eq!(read(&restored)?["score"], original["score"]);
+    let redo = submit(&restored["token"], "redo", vec![])?.unwrap();
+    assert_eq!(read(&redo)?["score"], read(&undo)?["score"]);
+    Ok(())
+}
+
+#[test]
+fn live_note_edits_match_verified_replay_and_reject_a_changed_checkpoint() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("song.phlp");
+    let original = project(&db, json!({"op":"create","score":score()}))?;
+    let editor = crate::ProjectEditor::default();
+    let mut token = string(&original, "token")?.to_owned();
+    let path = json!(["playlist", "patterns", "keys", "events", "first", "pitch"]);
+    let edit = |expected: &str, pitch| {
+        editor.project(
+            &db,
+            json!({
+                "op":"edit","actor":"musician","expected":expected,
+                "edits":[{"path":path,"value":pitch}]
+            }),
+        )
+    };
+    for pitch in 61..65 {
+        let cached = editor.edit_base(&db, &token, "musician")?;
+        assert_eq!(*cached, edit_base(&db, &token, "musician")?);
+        assert!(std::sync::Arc::ptr_eq(
+            &cached,
+            &editor.edit_base(&db, &token, "musician")?
+        ));
+        let receipt = edit(&token, pitch)?;
+        token = string(&receipt, "token")?.to_owned();
+        let latest = editor.edit_base(&db, &token, "musician")?;
+        assert_eq!(*latest, edit_base(&db, &token, "musician")?);
+    }
+    let sql = rusqlite::Connection::open(&db)?;
+    let checkpoints: i64 = sql.query_row(
+        "SELECT count(*) FROM history WHERE position>0 AND substr(score,1,1)='['",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(checkpoints, 4);
+    sql.execute("UPDATE history SET score='[]' WHERE position=1", [])?;
+    assert!(edit(&token, 65).unwrap_err().is::<ConcurrentEdit>());
+    assert!(editor.edit_base(&db, &token, "musician").is_err());
+    Ok(())
+}
+
+#[test]
 fn placement_row_preserves_a_new_start_and_trim() -> Result<()> {
     let before = score();
     let mut current = before.clone();
