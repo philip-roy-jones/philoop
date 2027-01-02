@@ -80,6 +80,55 @@ fn header(d: &mut Desktop, n: u16, text: &str) -> (Color32, Color32) {
 }
 
 #[test]
+fn the_lane_light_and_card_order_respond_while_the_writer_is_locked() {
+    let mut d = Desktop::open("0", Output::Manual);
+    front(&mut d);
+    click(&mut d, "picker-Audio");
+    let row = data(&d)
+        .view
+        .playlist_order
+        .iter()
+        .position(|id| id == "keys")
+        .unwrap()
+        + 1;
+    let revision = data(&d).revision;
+    let old = token(&d);
+    let cards = data(&d).view.picker.audio.clone();
+    assert_eq!(cards.len(), 2);
+    let position = |d: &Desktop, card: &str| {
+        let clip = card.strip_prefix("clip:").unwrap();
+        at(d, &format!("picker-audio-{clip}")).y
+    };
+    assert!(position(&d, &cards[0]) < position(&d, &cards[1]));
+    let light = at(&d, &format!("lane-light-{row}"));
+    let writer = rusqlite::Connection::open(d.workspace()).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    d.motion(light);
+    d.button(light, true);
+    d.button(light, false);
+    assert!(!data(&d).lanes.heard(row as u16));
+    assert!(d.app.edit(json!({"op":"move_card","card":cards[1]})));
+    d.app.show_release();
+    d.frame(vec![]);
+    assert_eq!(data(&d).revision, revision);
+    assert!(position(&d, &cards[1]) < position(&d, &cards[0]));
+    assert!(!light_and_solo_ring(&mut d, &format!("lane-light-{row}")).0);
+    d.app.set_range(Some([24_000, 30_000]));
+    d.space();
+    let live = d.pull(128);
+    assert!(live.iter().all(|s| s[0].abs() < 1e-5));
+    assert!(live.iter().any(|s| s[1].abs() > 1e-5));
+    assert!(d.app.pending());
+    assert_eq!(token(&d), old);
+    writer.execute_batch("ROLLBACK").unwrap();
+    settle(&mut d, &old);
+    assert_eq!(data(&d).view.picker.audio[0], cards[1]);
+    assert!(!data(&d).lanes.heard(row as u16));
+    assert!(d.app.unconfirmed.is_empty());
+    compare(&live, &d.render(24_128)[24_000..]);
+}
+
+#[test]
 fn a_lane_light_mutes_and_solos_like_fl_studio_in_one_undo_step_each() {
     let mut d = open();
     let all = d.prefix(BAR);

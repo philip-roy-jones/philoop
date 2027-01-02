@@ -41,7 +41,7 @@ impl Journal {
 pub struct Control {
     pub worker: Option<std::thread::JoinHandle<()>>,
     stop: Stop,
-    tx: Sender<Request>,
+    tx: Arc<Sender<Message>>,
     pub events: Receiver<Update>,
     pub generation: u64,
     pub sent: u64,
@@ -49,13 +49,18 @@ pub struct Control {
     pub pending: usize,
     pub blocked: bool,
     pub ready: bool,
-    pub moved: u64,
+    pub play_serial: u64,
     pub play_epoch: Option<u64>,
-    standby_sent: bool,
+    activate: Option<Sender<()>>,
     save_serial: u64,
 }
 
 type Inspect = Box<dyn FnOnce(&mut Worker, &mut Update) + Send>;
+
+enum Message {
+    Request(Request),
+    Workspace,
+}
 
 struct Request {
     input: Value,
@@ -74,6 +79,7 @@ pub struct Change {
 
 #[derive(Default)]
 pub struct Update {
+    pub deferred_play: Option<(u64, Value)>,
     pub generation: u64,
     pub serial: u64,
     pub status: Value,
@@ -107,15 +113,27 @@ impl Control {
         let stop = Stop::default();
         let handle = stop.clone();
         let (tx, rx) = mpsc::channel();
+        let tx = Arc::new(tx);
+        let owner = Arc::downgrade(&tx);
         let (events_tx, events) = mpsc::channel();
+        let (activate, adopted) = mpsc::channel();
         let worker = std::thread::spawn(move || {
             let emit = |event| {
                 let ok = events_tx.send(event).is_ok();
                 ctx.request_repaint();
                 ok
             };
-            match Session::open_native(&path, &actor, handle.clone()) {
-                Ok(session) => Worker::new(session, handle, output, journal).run(token, rx, emit),
+            let notify = move || {
+                if let Some(owner) = owner.upgrade() {
+                    let _ = owner.send(Message::Workspace);
+                }
+            };
+            match Session::open_notified(&path, &actor, handle.clone(), notify) {
+                Ok(session) => {
+                    if adopted.recv().is_ok() {
+                        Worker::new(session, handle, output, journal).run(token, rx, emit);
+                    }
+                }
                 Err(e) => {
                     emit(Update {
                         error: Some(format!("Cannot connect to the workspace. {e:#}")),
@@ -135,39 +153,36 @@ impl Control {
             pending: 0,
             blocked: false,
             ready: false,
-            moved: 0,
+            play_serial: 0,
             play_epoch: None,
-            standby_sent: false,
+            activate: Some(activate),
             save_serial: 0,
         }
     }
 
-    pub(super) fn send(&mut self, input: Value) -> Result<()> {
+    pub(crate) fn send(&mut self, input: Value) -> Result<()> {
         let serial = self.sent + 1;
         let durable = matches!(
             input["op"].as_str(),
             Some("track" | "notes" | "note" | "clip" | "erase" | "nudge" | "undo" | "redo")
         ) && input["preview"] != true;
-        let moves = matches!(input["op"].as_str(), Some("play" | "seek"));
-        let starts = moves || input["op"] == "play_file";
+        let starts = matches!(input["op"].as_str(), Some("play" | "seek" | "play_file"));
         let epoch = self.stop.epoch();
         self.tx
-            .send(Request {
+            .send(Message::Request(Request {
                 input,
                 epoch,
                 generation: self.generation,
                 serial,
                 sent: Instant::now(),
                 inspect: None,
-            })
+            }))
             .map_err(|_| anyhow::anyhow!("The session closed. Reopen this song."))?;
         if durable {
             self.save_serial = serial;
         }
-        if moves {
-            self.moved = serial;
-        }
         if starts {
+            self.play_serial = serial;
             self.play_epoch = Some(epoch);
         }
         self.sent = serial;
@@ -176,10 +191,13 @@ impl Control {
     pub(super) fn stop(&self) {
         self.stop.stop();
     }
-    pub(super) fn standby(&mut self) {
-        if !self.standby_sent && self.send(json!({"op":"standby"})).is_ok() {
-            self.standby_sent = true;
+    /// Only the selected project may acquire the audio device. A superseded
+    /// open drops the sender and never prepares the candidate's instruments.
+    pub(crate) fn activate(mut self) -> Self {
+        if let Some(activate) = self.activate.take() {
+            let _ = activate.send(());
         }
+        self
     }
     pub fn epoch(&self) -> u64 {
         self.stop.epoch()
@@ -221,14 +239,14 @@ impl Control {
     }
     fn on_worker(&self, inspect: Inspect) {
         self.tx
-            .send(Request {
+            .send(Message::Request(Request {
                 input: Value::Null,
                 epoch: 0,
                 generation: 0,
                 serial: 0,
                 sent: Instant::now(),
                 inspect: Some(inspect),
-            })
+            }))
             .unwrap()
     }
     #[cfg(test)]
@@ -261,10 +279,15 @@ impl Drop for Control {
 }
 
 impl Control {
-    pub fn close(mut self) {
+    pub fn begin_close(&mut self) -> Option<std::thread::JoinHandle<()>> {
         self.stop();
-        drop(std::mem::replace(&mut self.tx, mpsc::channel().0));
-        if let Some(worker) = self.worker.take() {
+        self.activate.take();
+        drop(std::mem::replace(&mut self.tx, Arc::new(mpsc::channel().0)));
+        self.worker.take()
+    }
+
+    pub fn close(mut self) {
+        if let Some(worker) = self.begin_close() {
             let _ = worker.join();
         }
     }
@@ -345,7 +368,6 @@ struct Worker {
     generation: u64,
     serial: u64,
     route: Option<u64>,
-    standby: bool,
     reconnect: Reconnect,
     #[cfg(test)]
     output_unavailable: bool,
@@ -365,7 +387,6 @@ impl Worker {
             generation: 0,
             serial: 0,
             route: None,
-            standby: false,
             reconnect: Reconnect::default(),
             #[cfg(test)]
             output_unavailable: false,
@@ -381,19 +402,6 @@ impl Worker {
             || self.route.is_some_and(|epoch| epoch != self.stop.epoch());
         if self.route.is_some() && stopped {
             self.route = None;
-        }
-        self.settle_standby();
-    }
-
-    fn settle_standby(&mut self) {
-        if self.route.is_none()
-            && std::mem::take(&mut self.standby)
-            && !self.session.prepared()
-            && !self.reconnect.disconnected()
-        {
-            let _ = self
-                .session
-                .prepare(128, self.output, philoop_music::Registry::default());
         }
     }
 
@@ -418,7 +426,6 @@ impl Worker {
     fn receipt(&mut self, receipt: Value, update: &mut Update) {
         if let Some(epoch) = receipt["output_lost"].as_u64() {
             self.route = None;
-            self.standby = false;
             update.output_lost = Some(epoch);
             self.retry_later(update);
             return;
@@ -461,7 +468,7 @@ impl Worker {
         }
     }
 
-    fn run(mut self, token: String, rx: Receiver<Request>, emit: impl Fn(Update) -> bool) {
+    fn run(mut self, token: String, rx: Receiver<Message>, emit: impl Fn(Update) -> bool) {
         let mut update = Update::default();
         match self.journal.recover(&self.session) {
             Ok(report) => update.recovered = report,
@@ -470,6 +477,10 @@ impl Worker {
         if self.session.status()["token"] != token {
             self.generation += 1;
             update.reset = true;
+        } else if update.error.is_none() {
+            let _ = self
+                .session
+                .prepare(128, self.output, philoop_music::Registry::default());
         }
         let mut tick = Instant::now();
         let mut next = None;
@@ -504,28 +515,35 @@ impl Worker {
                     15
                 });
                 let req = match next.take().map(Ok).unwrap_or_else(|| rx.recv_timeout(wait)) {
-                    Ok(req) => Some(req),
-                    Err(mpsc::RecvTimeoutError::Timeout) => None,
+                    Ok(Message::Request(req)) => Some(req),
+                    Ok(Message::Workspace) | Err(mpsc::RecvTimeoutError::Timeout) => None,
                     Err(_) => return,
                 };
                 if let Some(mut req) = req {
                     while req.input["preview"] == true {
-                        let Ok(after) = rx.try_recv() else { break };
-                        if req.input["gesture"] != after.input["gesture"]
-                            || after.input["preview"] != true
-                        {
-                            next = Some(after);
-                            break;
+                        let Ok(message) = rx.try_recv() else { break };
+                        match message {
+                            Message::Request(after)
+                                if req.input["gesture"] == after.input["gesture"]
+                                    && after.input["preview"] == true =>
+                            {
+                                req = after
+                            }
+                            other => {
+                                next = Some(other);
+                                break;
+                            }
                         }
-                        req = after;
                     }
                     while req.input["jump"] == true {
-                        let Ok(after) = rx.try_recv() else { break };
-                        if after.input["jump"] != true {
-                            next = Some(after);
-                            break;
+                        let Ok(message) = rx.try_recv() else { break };
+                        match message {
+                            Message::Request(after) if after.input["jump"] == true => req = after,
+                            other => {
+                                next = Some(other);
+                                break;
+                            }
                         }
-                        req = after;
                     }
                     if let Some(inspect) = req.inspect {
                         inspect(&mut self, &mut update);
@@ -547,7 +565,7 @@ impl Worker {
                         || file
                         || matches!(
                             req.input["op"].as_str(),
-                            Some("play" | "seek" | "repeat" | "ride")
+                            Some("play" | "seek" | "repeat" | "ride" | "preview_edit")
                         );
                     let handled = self.handle(req.input, req.generation, req.epoch, &mut update);
                     if let Err(e) = handled {
@@ -669,6 +687,30 @@ impl Worker {
         update: &mut Update,
     ) -> Result<()> {
         let op = input["op"].as_str().context("Missing action")?;
+        if op == "preview_edit" {
+            let base = input["base"].as_str().context("Missing revision")?;
+            let id = input["operation"].as_str().context("Missing operation")?;
+            let after = input["after"].as_str();
+            let edits = input["edits"].as_array().context("Missing edits")?;
+            if input["replace"] == true {
+                return self.session.replace_preview(
+                    base,
+                    id,
+                    after.context("Missing previous tempo")?,
+                    edits,
+                );
+            }
+            return self.session.preview_edit(base, id, after, edits);
+        }
+        if op == "discard_edits" {
+            self.session.discard_edits();
+            return Ok(());
+        }
+        if op == "skip_edit" {
+            self.session
+                .skip_edit(input["operation"].as_str().context("Missing operation")?);
+            return Ok(());
+        }
         if op == "ride" {
             return self.session.ride(
                 input["phase"].as_str().context("Missing phase")?,
@@ -677,11 +719,6 @@ impl Worker {
                     .map(Vec::as_slice)
                     .unwrap_or_default(),
             );
-        }
-        if op == "standby" {
-            self.standby = true;
-            self.settle_standby();
-            return Ok(());
         }
         if op == "cancel" {
             self.cancel();
@@ -694,11 +731,16 @@ impl Worker {
             if epoch != self.stop.epoch() {
                 return Ok(());
             }
+            let draft = input["draft"].as_str();
+            if draft.is_some_and(|id| !self.session.has_preview(id)) {
+                update.deferred_play = Some((epoch, input));
+                return Ok(());
+            }
             if matches!(op, "play" | "play_file" | "seek") {
                 self.route = Some(epoch)
             }
             ensure!(
-                self.generation == generation || input["jump"] == true,
+                self.generation == generation || input["jump"] == true || draft.is_some(),
                 "Song changed. Review the selection before playing."
             );
             if op == "pitch" {

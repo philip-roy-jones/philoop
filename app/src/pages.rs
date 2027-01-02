@@ -51,6 +51,9 @@ pub(crate) struct PendingEdit {
     command: Value,
     id: String,
     delivery: Option<Value>,
+    projection: Option<Vec<Value>>,
+    before: Option<Vec<Value>>,
+    reverse: Option<Value>,
 }
 
 impl PendingEdit {
@@ -80,6 +83,9 @@ impl PendingEdit {
             command,
             id: uuid::Uuid::now_v7().to_string(),
             delivery: None,
+            projection: None,
+            before: None,
+            reverse: None,
         })
     }
 
@@ -92,7 +98,9 @@ impl PendingEdit {
     }
 
     fn previewable(&self) -> bool {
-        matches!(self.kind, EditKind::Planned | EditKind::Control)
+        self.reverse.is_some()
+            || self.kind == EditKind::Control
+            || philoop::ArrangementEdit::can_preview(&self.command)
     }
 }
 
@@ -164,6 +172,9 @@ impl Edit<'_> {
                     command: control.edit(),
                     id: uuid::Uuid::now_v7().to_string(),
                     delivery: None,
+                    projection: None,
+                    before: None,
+                    reverse: None,
                 });
             }
             Self::Command(cmd) => {
@@ -182,6 +193,7 @@ pub struct Editor {
     pub(crate) needs_refresh: bool,
     undo: Vec<String>,
     redo: Vec<String>,
+    inverses: std::collections::BTreeMap<String, Vec<Value>>,
     gesture_epoch: u64,
     pressed: Option<u64>,
     #[cfg(test)]
@@ -201,7 +213,13 @@ impl Editor {
             }
         });
     }
-    pub fn restore_history(&mut self, undo: Vec<String>, redo: Vec<String>) {
+    pub fn restore_history(
+        &mut self,
+        undo: Vec<String>,
+        redo: Vec<String>,
+        inverses: std::collections::BTreeMap<String, Vec<Value>>,
+    ) {
+        self.inverses = inverses;
         self.undo = undo;
         self.redo = redo;
     }
@@ -220,6 +238,16 @@ impl Editor {
         let Some(token) = v["token"].as_str() else {
             return;
         };
+        if let Some(inverse) = v["inverse"].as_array() {
+            self.inverses.insert(token.to_owned(), inverse.clone());
+        }
+        if let Some(target) = v["target"].as_str() {
+            self.inverses.remove(target);
+        } else {
+            for token in &self.redo {
+                self.inverses.remove(token);
+            }
+        }
         philoop_music::advance_history(
             &mut self.undo,
             &mut self.redo,

@@ -183,6 +183,12 @@ fn measure(workload: Workload) -> Result<()> {
     }
     let (request, mut ns) = d.inspect(|s| s.stop_handle().device_timings()).unwrap();
     ensure!(request > 0 && ns.len() >= 3000, "incomplete render trace");
+    let (preroll_steps, preroll_ns, max_preroll_ns, first_pcm_ns) =
+        d.inspect(|s| s.stop_handle().device_preroll()).unwrap();
+    ensure!(
+        first_pcm_ns > 0 && preroll_ns <= first_pcm_ns,
+        "incomplete first PCM trace"
+    );
     let first_ns = ns[0];
     let max_after_first = ns[1..].iter().copied().max().unwrap();
     let over_period = |times: &[u64]| {
@@ -207,6 +213,8 @@ fn measure(workload: Workload) -> Result<()> {
             "realtime":status["realtime"], "max_request_frames":request,
             "blocks":ns.len(), "mean_ns":ns.iter().sum::<u64>()/ns.len() as u64,
             "p50_ns":quantile(500), "p99_ns":quantile(990), "p999_ns":quantile(999),
+            "preroll_steps":preroll_steps,"preroll_ns":preroll_ns,
+            "max_preroll_ns":max_preroll_ns,"first_pcm_ns":first_pcm_ns,
             "first_ns":first_ns, "max_after_first_ns":max_after_first,
             "max_ns":ns.last().unwrap(), "over_period":over_period(&ns),
             "over_period_after_first":over_after_first,

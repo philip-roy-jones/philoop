@@ -1,5 +1,9 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+#[cfg(windows)]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod actions;
 mod assistant;
 mod authoring_bridge;
@@ -147,8 +151,14 @@ struct Studio {
 impl Drop for Studio {
     fn drop(&mut self) {
         self.close_sessions();
-        if let Some(control) = self.control.take() {
-            control.close();
+        let playback = self
+            .control
+            .as_mut()
+            .and_then(session::Control::begin_close);
+        self.bridge.begin_close();
+        self.song.take();
+        if let Some(worker) = playback {
+            let _ = worker.join();
         }
         self.bridge.close();
         self.working.take();
@@ -259,7 +269,8 @@ impl Studio {
     }
     fn start(ctx: &Context, open: Value, output: philoop_music::Output) -> std::io::Result<Self> {
         style::install(ctx);
-        let mut bridge = Bridge::start(ctx.clone())?;
+        let actor = format!("musician-{}", uuid::Uuid::new_v4());
+        let mut bridge = Bridge::launch(ctx.clone(), Some((actor.clone(), output)))?;
         if !open.is_null() {
             bridge.send(open)?;
         }
@@ -300,7 +311,7 @@ impl Studio {
             ctx: ctx.clone(),
             output,
             journals: Default::default(),
-            actor: format!("musician-{}", uuid::Uuid::new_v4()),
+            actor,
             control: None,
             gesture: None,
             suppressed: false,
@@ -338,6 +349,12 @@ impl Studio {
                 let _ = work.describe(named, digest, Some(saved_path.as_path()));
             }
             if let Some(s) = self.song.as_mut().and_then(Arc::get_mut) {
+                if ev.saved_token.as_ref() == Some(&s.token) && s.checkpoint.is_some() {
+                    if let Some(saved) = self.saved_digest.as_ref() {
+                        s.digest.clone_from(saved);
+                        s.checkpoint = None;
+                    }
+                }
                 if let Some(title) = title {
                     s.title = title;
                 }
@@ -414,17 +431,25 @@ impl Studio {
                 self.saved_path = s.saved_path.clone();
                 self.saved_digest = (!ev.reverted).then(|| s.digest.clone());
                 self.force_close = false;
-                self.control = Some(session::Control::open(
-                    self.ctx.clone(),
-                    &s.workspace,
-                    s.token.clone(),
-                    self.actor.clone(),
-                    self.journals
-                        .entry(s.workspace.clone())
-                        .or_default()
-                        .clone(),
-                    self.output,
-                ));
+                self.control = Some(
+                    ev.opening
+                        .take()
+                        .and_then(|opening| opening.accept(&s, &mut self.journals))
+                        .unwrap_or_else(|| {
+                            session::Control::open(
+                                self.ctx.clone(),
+                                &s.workspace,
+                                s.token.clone(),
+                                self.actor.clone(),
+                                self.journals
+                                    .entry(s.workspace.clone())
+                                    .or_default()
+                                    .clone(),
+                                self.output,
+                            )
+                            .activate()
+                        }),
+                );
                 self.save_label = "Opening…".into();
                 s.undo = false;
                 s.redo = false;
@@ -434,7 +459,8 @@ impl Studio {
                 s.saved_path = old.saved_path.clone();
                 if ev.refresh {
                     if let Some([undo, redo]) = s.history.take() {
-                        self.pages.restore_history(undo, redo);
+                        self.pages
+                            .restore_history(undo, redo, std::mem::take(&mut s.inverses));
                     }
                 }
                 s.undo = old.undo;
@@ -449,7 +475,8 @@ impl Studio {
             if ev.opened {
                 self.pages = Default::default();
                 if let Some([undo, redo]) = s.history.take() {
-                    self.pages.restore_history(undo, redo);
+                    self.pages
+                        .restore_history(undo, redo, std::mem::take(&mut s.inverses));
                 }
                 self.position = 0;
                 self.range = None;
@@ -459,7 +486,8 @@ impl Studio {
                     self.dialog = Dialog::Error(e);
                 }
             } else if let Some(previous) = prev_song.as_deref() {
-                self.agent.record(previous, &s, ev.status.as_deref());
+                self.agent
+                    .record(previous, &s, ev.status.as_deref(), ev.local_change.take());
                 self.follow_agent_views(previous, &s);
             }
             self.order
@@ -476,6 +504,7 @@ impl Studio {
             if let Some(digest) = ev.digest.take() {
                 if let Some(song) = self.song.as_mut().and_then(Arc::get_mut) {
                     song.digest = digest;
+                    song.checkpoint = None;
                 }
             }
         }
@@ -691,7 +720,6 @@ impl Studio {
         self.input(ctx);
         self.receive();
         self.poll_plugin_editors(ctx);
-        self.standby();
         self.note_tick(ctx);
         if !self.close_pending() {
             self.closing = false;

@@ -32,6 +32,7 @@ pub fn fallback_root() -> PathBuf {
 pub struct Working {
     dir: PathBuf,
     lock: Option<fs::File>,
+    pub(super) journal: Option<music::WorkingJournal>,
     pending: Arc<Mutex<Option<PathBuf>>>,
 }
 
@@ -43,6 +44,22 @@ pub struct PendingBackup {
 }
 
 impl PendingBackup {
+    /// Extend the same still-queued snapshot with its next command. After a
+    /// receipt, retry or workspace change, publish a fresh snapshot instead.
+    pub fn append(&mut self, work: &Working, previous: &str, edit: Value) -> bool {
+        if !Arc::ptr_eq(&self.folder, &work.pending)
+            || !self.edits.last().is_some_and(|tail| {
+                tail["operation_id"] == previous
+                    && tail["workspace"] == edit["workspace"]
+                    && tail["base"] == edit["base"]
+            })
+        {
+            return false;
+        }
+        self.edits.push(edit);
+        true
+    }
+
     pub fn write(self) -> io::Result<()> {
         let folder = self.folder.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(dir) = folder.as_ref() {
@@ -64,6 +81,7 @@ impl Working {
             pending: Arc::new(Mutex::new(Some(dir.clone()))),
             dir,
             lock: Some(lock),
+            journal: None,
         })
     }
 
@@ -109,8 +127,23 @@ fn write_pending(dir: &Path, edits: &[Value]) -> io::Result<()> {
             other => other,
         };
     }
+    #[cfg(windows)]
+    let mut draft = {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_WRITE_THROUGH: u32 = 0x8000_0000;
+        tempfile::Builder::new().make_in(dir, |path| {
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .custom_flags(FILE_FLAG_WRITE_THROUGH)
+                .open(path)
+        })?
+    };
+    #[cfg(not(windows))]
     let mut draft = tempfile::NamedTempFile::new_in(dir)?;
     draft.write_all(&serde_json::to_vec(edits)?)?;
+    #[cfg(not(windows))]
     draft.as_file().sync_data()?;
     draft.persist(path)?;
     Ok(())
@@ -141,6 +174,7 @@ impl Drop for Working {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
+        self.journal.take();
         self.lock.take();
         let _ = retry(|| fs::remove_dir_all(&self.dir));
     }
@@ -452,13 +486,21 @@ fn prune(backups: &Path, keep: usize) {
 }
 
 pub fn save_as(working: &Path, dest: &Path) -> Result<(Value, music::SavedSong)> {
-    check_destination(working, dest)?;
-    music::save_as(working, dest)
+    save_as_revision(working, dest, None)
 }
 
-pub(super) fn save(song: &mut music::SavedSong) -> Result<Value> {
+pub(super) fn save_as_revision(
+    working: &Path,
+    dest: &Path,
+    request: Option<&Value>,
+) -> Result<(Value, music::SavedSong)> {
+    check_destination(working, dest)?;
+    music::SavedSong::save_as_revision(working, dest, request)
+}
+
+pub(super) fn save(song: &mut music::SavedSong, request: &Value) -> Result<Value> {
     check_destination(song.working(), song.path())?;
-    song.save()
+    song.save_revision(Some(request))
 }
 
 fn check_destination(working: &Path, dest: &Path) -> Result<()> {
@@ -512,6 +554,7 @@ mod tests {
     }
 
     fn crash(mut work: Working) -> PathBuf {
+        work.journal.take();
         work.lock.take();
         let dir = work.dir.clone();
         std::mem::forget(work);
@@ -548,6 +591,35 @@ mod tests {
     }
 
     #[test]
+    fn queued_recovery_accepts_only_successive_edits_to_one_working_copy() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let work = Working::create(home.path())?;
+        let other = Working::create(home.path())?;
+        let path = workspace(work.dir());
+        let entry = |id: u64| {
+            json!({
+                "operation_id":id.to_string(), "workspace":path, "base":"song.4",
+                "edit":{"op":"track","track":"backing","gain":id as f64 / 128.}
+            })
+        };
+        let mut queued = work.pending_backup(vec![entry(1)]);
+        assert!(!queued.append(&other, "1", entry(2)));
+        assert!(!queued.append(&work, "0", entry(2)));
+        let mut changed = entry(2);
+        changed["base"] = json!("song.5");
+        assert!(!queued.append(&work, "1", changed));
+        for i in 2..=128 {
+            assert!(queued.append(&work, &(i - 1).to_string(), entry(i)));
+        }
+        queued.write()?;
+        assert_eq!(
+            read_pending(&path)?,
+            (1..=128).map(entry).collect::<Vec<_>>()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn a_queued_backup_cannot_write_after_its_song_closes() -> Result<()> {
         let home = tempfile::tempdir()?;
         let work = Working::create(home.path())?;
@@ -557,6 +629,50 @@ mod tests {
         fs::create_dir(&dir)?;
         queued.write()?;
         assert!(!dir.join(PENDING).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_includes_the_last_private_commit_and_publishes_a_portable_song() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let base = root(home.path());
+        let mut desk = Desk::default();
+        let opened = desk.request(
+            &json!({"op":"new","playlist":true,"untitled":true,"work_root":base}),
+            true,
+        )?;
+        let work = desk.take_working().context("missing working copy")?;
+        let path = workspace(work.dir());
+        let id = Uuid::now_v7().to_string();
+        let cmd = json!({"op":"tempo","token":opened["song"]["token"],"bpm":95,"direct":true,"operation_id":id});
+        work.pending_backup(vec![json!({"operation_id":id,"edit":cmd})])
+            .write()?;
+        let saved = desk
+            .commit_projected(&cmd, &mut || {})?
+            .context("expected projected edit")?["receipt"]
+            .clone();
+        drop(desk);
+        let wal = work.dir().join(format!("{NAME}.{EXTENSION}-wal"));
+        assert!(wal.metadata()?.len() > 32);
+        assert!(music::SavedSong::open(&path, &home.path().join("other.phlp")).is_err());
+        let bytes = fs::read(&path)?;
+        assert_eq!(&bytes[18..20], &[2, 2]);
+        let foreign = home.path().join("foreign.phlp");
+        fs::write(&foreign, &bytes)?;
+        assert!(snapshot(&foreign, None).is_err());
+        assert_eq!(fs::read(&foreign)?, bytes);
+        assert_eq!(snapshot(&path, None)?["token"], saved["token"]);
+        crash(work);
+        assert!(snapshot(&path, None).is_err());
+        assert_eq!(recover(&base, Some(home.path())), [NAME]);
+        let backup = last_backup(&home.path().join("Backup"), NAME).context("missing backup")?;
+        assert!(interrupted_edits(&backup)?.is_empty());
+        assert_eq!(&fs::read(&backup)?[18..20], &[1, 1]);
+        assert_eq!(snapshot(&backup, None)?["score"]["tempo"], json!([[0, 95]]));
+        assert_eq!(
+            music::operation_receipt(&backup, &id)?.unwrap()["token"],
+            saved["token"]
+        );
         Ok(())
     }
 
@@ -761,6 +877,40 @@ mod tests {
     }
 
     #[test]
+    fn desktop_reopens_the_saved_musician_history_and_refuses_a_stale_save() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let original = home.path().join("Song.phlp");
+        let work = root(home.path());
+        let open = json!({"op":"open","path":original,"work_root":work});
+        let mut desk = Desk::default();
+        let first = desk.request(&json!({"op":"new","path":original}), false)?;
+        let changed = desk.request(
+            &json!({"op":"tempo","token":first["token"],"bpm":130}),
+            true,
+        )?;
+        let latest = desk.request(
+            &json!({"op":"tempo","token":changed["token"],"bpm":135}),
+            false,
+        )?;
+        let opened = desk.request(&open, true)?;
+        assert_eq!(opened["song"]["digest"], latest["digest"]);
+        assert_eq!(opened["song"]["history"], json!([[changed["token"]], []]));
+        let disk = fs::read(&original)?;
+        let dest = home.path().join("Stale.phlp");
+        for key in ["token", "digest"] {
+            for (overwrite, path) in [(false, &dest), (true, &original)] {
+                let save = json!({"op":"save_song","path":path,"overwrite":overwrite,
+                    (key):changed[key]});
+                let err = desk.request(&save, true).unwrap_err();
+                assert!(err.to_string().contains("workspace changed"), "{err:#}");
+                assert!(!dest.exists());
+                assert_eq!(fs::read(&original)?, disk);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn explicit_save_writes_standalone_copy_and_overwrites_on_resave() -> Result<()> {
         let home = tempfile::tempdir()?;
         let work = Working::create(&root(home.path()))?;
@@ -779,7 +929,7 @@ mod tests {
         assert_eq!(snapshot(&song, None)?["score"]["tempo"], json!([[0, 140]]));
         assert!(save_as(&ws, &song).is_err());
         assert_eq!(snapshot(&song, None)?["score"]["tempo"], json!([[0, 140]]));
-        let updated = save(&mut target)?;
+        let updated = save(&mut target, &edited)?;
         assert_eq!(updated["digest"], edited["digest"]);
         assert_eq!(snapshot(&song, None)?["score"]["tempo"], json!([[0, 95]]));
         assert!(save_as(&ws, &work.dir().join("Inside.phlp")).is_err());

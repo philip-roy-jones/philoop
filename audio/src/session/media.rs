@@ -16,7 +16,6 @@ const JUMP_PAGES: usize = 8;
 const HEADS: usize = 48;
 const _: () = assert!(HEADS <= u64::BITS as usize);
 const ROLL: usize = 7;
-const STREAMS: usize = 128;
 const RESIDENT: usize = 32 * 1024 * 1024;
 const EMPTY: u64 = u64::MAX;
 
@@ -339,10 +338,66 @@ impl Pins {
 }
 
 pub(super) enum Sound {
-    Pcm(Arc<[Stereo]>, Option<Box<SampleClock>>),
+    Pcm(Arc<[Stereo]>, Option<Arc<SampleClock>>),
     Stream(Arc<Head>),
     Voice(Arc<dyn Voice>),
 }
+
+fn duration(start: u64, stop: u64, release: u64, fades: [u64; 2], level: Stereo) -> Result<u64> {
+    let dur = stop.saturating_sub(start);
+    let [fade_in, fade_out] = fades;
+    ensure!(
+        dur > 0
+            && fade_in != 1
+            && fade_out != 1
+            && fade_in <= dur
+            && fade_out <= dur - fade_in
+            && release <= dur
+            && finite(level),
+        "invalid interval, fades, release or level"
+    );
+    Ok(dur)
+}
+
+impl Event {
+    pub(super) fn check_time(&self, start: u64, stop: u64, release: u64) -> Result<()> {
+        let dur = duration(
+            start,
+            stop,
+            release,
+            [self.fade_in, self.fade_out],
+            self.level,
+        )?;
+        if matches!(self.sound, Sound::Voice(_)) {
+            self.offset
+                .checked_add(dur - 1)
+                .context("source offset overflow")?;
+        }
+        Ok(())
+    }
+    /// A new streamed interval shares cached pages, but pins its own jump
+    /// destinations until the render thread retires the old revision.
+    pub(super) fn retime(&self, start: u64, stop: u64, release: u64) -> Result<Arc<Self>> {
+        self.check_time(start, stop, release)?;
+        let sound = match &self.sound {
+            Sound::Pcm(data, clock) => Sound::Pcm(data.clone(), clock.clone()),
+            Sound::Stream(head) => Sound::Stream(Arc::new(Head {
+                cursor: head.cursor.clone(),
+                active: AtomicU64::new(0),
+                hold: head.hold,
+            })),
+            Sound::Voice(v) => Sound::Voice(v.clone()),
+        };
+        Ok(Arc::new(Self {
+            start,
+            stop,
+            release,
+            sound,
+            ..*self
+        }))
+    }
+}
+
 impl Sound {
     pub fn sample(&self, age: u64, offset: u64) -> Option<Sample> {
         match self {
@@ -385,6 +440,7 @@ pub(super) type Leases = Arc<BTreeMap<u64, Arc<Pins>>>;
 #[derive(Default)]
 struct Service {
     cursors: Mutex<Vec<Weak<Cursor>>>,
+    changed: AtomicBool,
     quit: AtomicBool,
     failed: AtomicBool,
 }
@@ -513,8 +569,11 @@ impl Bank {
             let service = shared.clone();
             self.worker = Some(thread::Builder::new().name("philoop-pages".into()).spawn(
                 move || {
+                    let mut work = Vec::new();
                     while !service.quit.load(SeqCst) {
-                        let work = service.cursors.lock().unwrap().clone();
+                        if service.changed.swap(false, SeqCst) {
+                            work.clone_from(&service.cursors.lock().unwrap());
+                        }
                         for c in work.iter().filter_map(Weak::upgrade) {
                             if c.service_demand().is_err() {
                                 service.failed.store(true, SeqCst);
@@ -547,9 +606,15 @@ impl Bank {
             service: Mutex::new(()),
         });
         let mut list = shared.cursors.lock().unwrap();
-        list.retain(|w| w.strong_count() > 0);
-        ensure!(list.len() < STREAMS * 2, "stream cache admission exhausted");
+        if list.len().is_multiple_of(MAX_SIMULTANEOUS_STREAMS) {
+            list.retain(|w| w.strong_count() > 0);
+        }
+        ensure!(
+            list.len() < MAX_STREAMS * 2,
+            "stream cache admission exhausted"
+        );
         list.push(Arc::downgrade(&c));
+        shared.changed.store(true, SeqCst);
         Ok(c)
     }
     fn media(&mut self, hit: u64, id: u64, offset: u64, speed: f64) -> Result<Sound> {
@@ -560,7 +625,7 @@ impl Bank {
         };
         Ok(match self.assets.get(&id).context("unknown media")? {
             Asset::Pcm(x, rate) => {
-                Sound::Pcm(x.clone(), clock(*rate, x.len() as u64).map(Box::new))
+                Sound::Pcm(x.clone(), clock(*rate, x.len() as u64).map(Arc::new))
             }
             Asset::File(x) => {
                 let hold = speed == 0.;
@@ -574,17 +639,7 @@ impl Bank {
         })
     }
     pub fn resolve(&mut self, bus: usize, h: Hit) -> Result<Arc<Event>> {
-        let dur = h.stop.saturating_sub(h.start);
-        ensure!(
-            dur > 0
-                && h.fade_in != 1
-                && h.fade_out != 1
-                && h.fade_in <= dur
-                && h.fade_out <= dur - h.fade_in
-                && h.release <= dur
-                && finite(h.level),
-            "invalid interval, fades, release or level"
-        );
+        let dur = duration(h.start, h.stop, h.release, [h.fade_in, h.fade_out], h.level)?;
         let sound = match h.source {
             Source::Voice(v) => {
                 h.offset
@@ -614,6 +669,35 @@ impl Bank {
         }))
     }
 
+    /// While a stream is silent its rolling read head stays behind. Give
+    /// each newly audible stream fresh pins at the actual render boundary.
+    pub fn reopening(&self, prior: &Timeline, silent: &[u64]) -> Vec<Edit> {
+        self.streams
+            .iter()
+            .filter(|(id, _)| prior.is_silent(**id) && silent.binary_search(id).is_err())
+            .map(|(&id, event)| Edit::Retime {
+                id,
+                start: event.start,
+                stop: event.stop,
+                release: event.release,
+            })
+            .collect()
+    }
+
+    /// The new playhead may enter an otherwise unchanged stream. Give it
+    /// independent pins so a refused tempo change keeps the old route live.
+    pub fn retime_streams(&self, delta: &mut BTreeMap<u64, Option<Arc<Event>>>) -> Result<()> {
+        for (&id, event) in &self.streams {
+            if let std::collections::btree_map::Entry::Vacant(slot) = delta.entry(id) {
+                slot.insert(Some(event.retime(
+                    event.start,
+                    event.stop,
+                    event.release,
+                )?));
+            }
+        }
+        Ok(())
+    }
     pub fn stage(&self, delta: &BTreeMap<u64, Option<Arc<Event>>>) -> Result<Option<Streams>> {
         let mut staged = None;
         for (&id, e) in delta {
@@ -632,7 +716,27 @@ impl Bank {
         let Some(streams) = staged else {
             return Ok(None);
         };
-        ensure!(streams.len() <= STREAMS, "too many streamed intervals");
+        ensure!(streams.len() <= MAX_STREAMS, "too many streamed intervals");
+        if streams.len() > MAX_SIMULTANEOUS_STREAMS {
+            let mut edges = Vec::with_capacity(2 * streams.len());
+            for event in streams.values() {
+                edges.push((event.start, true));
+                edges.push((event.stop, false));
+            }
+            edges.sort_unstable();
+            let mut active = 0;
+            for (_, start) in edges {
+                if start {
+                    active += 1;
+                    ensure!(
+                        active <= MAX_SIMULTANEOUS_STREAMS,
+                        "too many streamed intervals playing at once"
+                    );
+                } else {
+                    active -= 1;
+                }
+            }
+        }
         Ok(Some(streams))
     }
     pub fn leases(&self) -> Leases {
@@ -646,13 +750,30 @@ impl Bank {
         frame: u64,
         burst: usize,
     ) -> Result<Leases> {
+        let prepare = |event: &Event| -> Result<Arc<Pins>> {
+            let mut pins = Pins::default();
+            pins.reserve(event, visits, frame, burst)?;
+            pins.activate();
+            Ok(Arc::new(pins))
+        };
+        if delta.len() >= streams.len() {
+            let leases = streams
+                .iter()
+                .map(|(&id, event)| {
+                    if !delta.contains_key(&id) {
+                        if let Some(pins) = self.leases.get(&id) {
+                            return Ok((id, pins.clone()));
+                        }
+                    }
+                    Ok((id, prepare(event)?))
+                })
+                .collect::<Result<_>>()?;
+            return Ok(Arc::new(leases));
+        }
         let mut leases = (*self.leases).clone();
         for id in delta.keys() {
             if let Some(e) = streams.get(id) {
-                let mut pins = Pins::default();
-                pins.reserve(e, visits, frame, burst)?;
-                pins.activate();
-                leases.insert(*id, Arc::new(pins));
+                leases.insert(*id, prepare(e)?);
             } else {
                 leases.remove(id);
             }

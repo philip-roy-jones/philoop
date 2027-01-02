@@ -1,7 +1,8 @@
 use super::*;
+use crate::authoring_bridge::notes::Hit;
 use egui_phosphor::regular as ph;
 use philoop::MidiClip;
-use philoop_music::playlist::{beat, Note, DEFAULT_RELEASE, PPQ, STEP};
+use philoop_music::playlist::{Note, DEFAULT_RELEASE, PPQ, STEP};
 use philoop_music::Meter;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -413,30 +414,35 @@ fn nearest(ticks: f64, unit: u64) -> i64 {
 }
 
 fn tick_to_frame(d: &Pages, tick: u64) -> u64 {
-    d.clock
-        .position(&json!({ "beat": beat(tick) }))
-        .unwrap_or(u64::MAX)
+    d.clock.tick_frame(tick).unwrap_or(u64::MAX)
 }
 
 fn frame_to_tick(d: &Pages, frame: u64) -> f64 {
     d.clock.display_beat(frame).unwrap_or(0.) * PPQ as f64
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Hit {
-    tick: u64,
-    duration: u64,
-    pitch: u8,
-    velocity: u8,
-    pan: i8,
-    mute: bool,
-    fine_pitch: i16,
-    release: u8,
-    color: u8,
+/// Center the densest pitch range when opening a roll. Prefer the lower
+/// range on a tie, counting every occurrence in a chord or repeat.
+fn pitch_center(notes: impl Iterator<Item = u8>, rows: u8) -> f32 {
+    let mut counts = [0usize; 128];
+    for pitch in notes {
+        counts[usize::from(pitch)] += 1;
+    }
+    counts
+        .iter()
+        .enumerate()
+        .filter(|(_, count)| **count != 0)
+        .map(|(low, _)| {
+            let window = &counts[low..(low + usize::from(rows)).min(128)];
+            let high = window.iter().rposition(|&n| n > 0).unwrap_or(0);
+            (window.iter().sum::<usize>(), low as f32 + high as f32 / 2.)
+        })
+        .max_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)))
+        .map_or(60., |(_, center)| center)
 }
 
 impl Hit {
-    fn of(n: &Note) -> Self {
+    pub(crate) fn of(n: &Note) -> Self {
         Self {
             tick: n.tick,
             duration: n.duration.max(1),
@@ -2307,15 +2313,12 @@ impl Studio {
             note.tick = clip.tick.saturating_add(note.tick);
             studio.audition_note(&instrument, note);
         };
-        let own: BTreeMap<String, Hit> = d.playlist.patterns[&clip.pattern]
-            .part(&clip.track, &instrument)
-            .into_iter()
-            .flatten()
-            .filter_map(|(k, n)| {
-                let tick = n.tick.checked_sub(clip.offset)?;
-                Some((k.clone(), Hit { tick, ..Hit::of(n) }))
-            })
-            .collect();
+        let drawing = d.drawing(&clip.pattern);
+        let part = drawing.part(&clip.track, &instrument);
+        let own = part
+            .zip(d.playlist.patterns[&clip.pattern].part(&clip.track, &instrument))
+            .map(|(index, events)| index.roll(events, clip.offset))
+            .unwrap_or_default();
         self.editor.roll.picked.retain(|k| own.contains_key(k));
         if self
             .editor
@@ -2410,23 +2413,7 @@ impl Studio {
         });
         if !scrolled && opened.is_none_or(|(size, _)| (size - view_h).abs() >= row) {
             let rows = (view_h / row).floor().max(1.) as u8;
-            let pitches: Vec<u8> = own.values().map(|n| n.pitch).collect();
-            let center = pitches
-                .iter()
-                .map(|&low| {
-                    let inside = || {
-                        pitches
-                            .iter()
-                            .filter(move |p| (low..low.saturating_add(rows)).contains(*p))
-                    };
-                    let high = inside().max().copied().unwrap_or(low);
-                    (
-                        inside().count(),
-                        f32::from(low) + f32::from(high - low) / 2.,
-                    )
-                })
-                .max_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)))
-                .map_or(60., |(_, center)| center);
+            let center = pitch_center(own.values().map(|n| n.pitch), rows);
             let at = ((127. - center) * row + row / 2. - view_h / 2.).max(0.);
             scroll = scroll.vertical_scroll_offset(at);
             ui.data_mut(|m| m.insert_temp(visited, (view_h, at)));
@@ -2624,6 +2611,12 @@ impl Studio {
                 p.rule(pos2(x, body.top()), pos2(x, body.bottom()), line);
             }
 
+            let start = clip
+                .offset
+                .saturating_add(g.tick(body.left() - 8.).max(0.) as u64);
+            let end = clip
+                .offset
+                .saturating_add(g.tick(body.right() + 8.).ceil().max(0.) as u64);
             if self.editor.roll.ghost_notes {
                 let pattern = &d.playlist.patterns[&clip.pattern];
                 for (track, events) in pattern.instruments(&clip.track) {
@@ -2637,7 +2630,9 @@ impl Studio {
                         .find(|t| t.id == track)
                         .map_or(QUIET, playlist::track_color)
                         .gamma_multiply(0.25);
-                    for note in events.values() {
+                    let index = drawing.part(&clip.track, track).unwrap();
+                    for key in index.visible(start, end) {
+                        let note = &events[key];
                         if note.mute || !(lo..=hi).contains(&note.pitch) {
                             continue;
                         }
@@ -2665,7 +2660,11 @@ impl Studio {
             let tool = self.editor.roll.tool;
 
             let mut hits: Vec<(&str, Hit, Rect, Response)> = Vec::new();
-            for (key, n) in &own {
+            let mut visible = part
+                .map(|index| index.visible(start, end))
+                .unwrap_or_default();
+            for &key in &visible {
+                let Some(n) = own.get(key) else { continue };
                 let r = g.note(n);
                 let target = r.intersect(body);
                 if !target.is_positive() {
@@ -2956,7 +2955,7 @@ impl Studio {
                     let at = pointer.unwrap();
                     let cur_tick = g.tick(at.x).max(0.);
                     let mut sounding = BTreeSet::new();
-                    for (k, n) in &own {
+                    for (k, n) in own.iter() {
                         if !n.mute && (n.tick as f64) <= cur_tick && cur_tick < n.end() as f64 {
                             audition(self, n.note());
                             sounding.insert(k.clone());
@@ -2979,7 +2978,7 @@ impl Studio {
                         let (lo_t, hi_t) = (prev.min(cur), prev.max(cur));
                         let mut now_sounding = BTreeSet::new();
                         let mut to_play: Vec<Hit> = Vec::new();
-                        for (k, n) in &own {
+                        for (k, n) in own.iter() {
                             if n.mute {
                                 continue;
                             }
@@ -3105,7 +3104,7 @@ impl Studio {
                 };
                 let slice_unit = if alt_now { 1 } else { snap_unit };
                 let mut cuts: Vec<(String, Hit, u64, Pos2)> = Vec::new();
-                for (k, n) in &own {
+                for (k, n) in own.iter() {
                     let r = g.note(n);
                     if let Some(cx) = seg_cut_x(sl.from, eff_to, r) {
                         let cut_tick = nearest(g.tick(cx), slice_unit).max(0) as u64;
@@ -3582,11 +3581,6 @@ impl Studio {
 
             let mut level = None;
             if let Some(response) = &velocity {
-                let pool: Vec<(&String, Hit)> = own
-                    .iter()
-                    .filter(|(k, _)| picks.is_empty() || picks.contains(*k))
-                    .map(|(k, n)| (k, shown.get(k).copied().flatten().unwrap_or(*n)))
-                    .collect();
                 let down =
                     response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down());
                 if down && self.editor.roll.lane.is_none() {
@@ -3598,6 +3592,11 @@ impl Studio {
                 }
                 if let (Some(ld), Some(now)) = (&mut self.editor.roll.lane, pointer) {
                     if down {
+                        let pool: Vec<(&String, Hit)> = own
+                            .iter()
+                            .filter(|(k, _)| picks.is_empty() || picks.contains(*k))
+                            .map(|(k, n)| (k, shown.get(k).copied().flatten().unwrap_or(*n)))
+                            .collect();
                         let v = if mods.alt {
                             ld.target.default_val()
                         } else {
@@ -3674,9 +3673,15 @@ impl Studio {
                 Some((_, set)) => set.clone(),
                 None => self.editor.roll.picked.clone(),
             };
-            let current: Vec<(&String, Hit)> = own
-                .iter()
-                .filter_map(|(k, n)| {
+            if !shown.is_empty() {
+                visible.extend(shown.keys());
+                visible.sort_unstable();
+                visible.dedup();
+            }
+            let current: Vec<(&String, Hit)> = visible
+                .into_iter()
+                .filter_map(|k| {
+                    let n = own.get(k)?;
                     let mut m = match shown.get(k) {
                         Some(Some(m)) => *m,
                         Some(None) => return None,
@@ -4966,6 +4971,14 @@ impl Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn roll_centers_the_densest_pitch_window_with_ties_towards_low_notes() {
+        assert_eq!(pitch_center([30, 31, 60, 60].into_iter(), 3), 30.5);
+        assert_eq!(pitch_center([30, 31, 60, 60, 62].into_iter(), 3), 61.);
+        assert_eq!(pitch_center([127, 126, 127].into_iter(), 4), 126.5);
+        assert_eq!(pitch_center(std::iter::empty(), 12), 60.);
+    }
 
     #[test]
     fn line_snap_follows_the_zoom() {

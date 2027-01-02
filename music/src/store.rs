@@ -1,11 +1,18 @@
-use crate::workspace::Access;
+mod publication;
+#[cfg(test)]
+pub(crate) use publication::checked_timing;
+pub(crate) use publication::{commit_delta, preview_timing, publish};
+use publication::{Committed, Subscription};
+
+use crate::{score::Score, workspace::Access};
 use anyhow::{bail, ensure, Context, Result};
 use rusqlite::{params, Connection, TransactionBehavior};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
-    sync::mpsc::{self, Receiver, Sender},
+    sync::mpsc::{self, Receiver},
+    sync::Arc,
     thread,
     time::Duration,
 };
@@ -147,13 +154,16 @@ pub struct Request {
 
 enum Work {
     Write(Request),
-    Reload(u64),
+    Reload(Option<u64>),
+    Follow(Option<Committed>),
+    Published,
 }
 
 pub enum Event {
     Saved(String, u64),
-    External(Vec<Vec<Value>>, u64, Option<History>),
-    Reset(Value, History),
+    External(Vec<Vec<Value>>, u64, Option<History>, Vec<String>),
+    Reset(Result<Box<Score>>, u64, History, Vec<String>),
+    Delta(Vec<Value>, u64, String, [u8; 32]),
     Failed(String),
     Fatal(String),
 }
@@ -162,9 +172,12 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(6);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 struct Db {
+    subscription: std::sync::Weak<Subscription>,
+    ready: std::collections::VecDeque<Event>,
     playlist: bool,
     silent_lanes: bool,
     routed_backing: bool,
+    stamp: Option<[u8; 32]>,
     path: PathBuf,
     actor: String,
     identity: String,
@@ -173,9 +186,8 @@ struct Db {
     busy_wait: Duration,
 }
 
-// EXTERNAL: SQLite's read-only connection can observe a rollback journal during
-//   the short interval in which a peer releases its lock. Retry just that
-//   read on this background worker. Never retry a write or a stale token.
+// EXTERNAL: Readers can race rollback recovery or a peer rebuilding the WAL
+//   index. Retry the read on the background worker. Never replay a write.
 fn sqlite_code(e: &anyhow::Error) -> Option<i32> {
     e.downcast_ref::<rusqlite::Error>()
         .and_then(|err| err.sqlite_error())
@@ -185,8 +197,11 @@ pub(crate) fn needs_rollback(e: &anyhow::Error) -> bool {
     sqlite_code(e) == Some(rusqlite::ffi::SQLITE_READONLY_ROLLBACK)
 }
 pub(crate) fn retry_journal<T>(mut read: impl FnMut() -> Result<T>) -> Result<T> {
-    for _ in 0..5 {
+    for delay in [1, 2, 4, 8, 16] {
         match read() {
+            Err(ref e) if sqlite_code(e) == Some(rusqlite::ffi::SQLITE_BUSY_RECOVERY) => {
+                thread::sleep(Duration::from_millis(delay));
+            }
             Err(ref e) if needs_rollback(e) => {
                 thread::sleep(Duration::from_millis(10));
             }
@@ -197,24 +212,29 @@ pub(crate) fn retry_journal<T>(mut read: impl FnMut() -> Result<T>) -> Result<T>
 }
 
 #[test]
-fn retry_only_a_transient_rollback_read() {
+fn retry_only_transient_journal_recovery_reads() {
     let failure = |code| {
         anyhow::Error::from(rusqlite::Error::SqliteFailure(
             rusqlite::ffi::Error::new(code),
             None,
         ))
     };
-    let mut reads = 0;
-    retry_journal(|| {
-        reads += 1;
-        if reads == 1 {
-            Err(failure(rusqlite::ffi::SQLITE_READONLY_ROLLBACK))
-        } else {
-            Ok(())
-        }
-    })
-    .unwrap();
-    assert_eq!(reads, 2);
+    for code in [
+        rusqlite::ffi::SQLITE_READONLY_ROLLBACK,
+        rusqlite::ffi::SQLITE_BUSY_RECOVERY,
+    ] {
+        let mut reads = 0;
+        retry_journal(|| {
+            reads += 1;
+            if reads == 1 {
+                Err(failure(code))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(reads, 2);
+    }
     let mut denied = 0;
     let read: Result<()> = retry_journal(|| {
         denied += 1;
@@ -228,29 +248,74 @@ pub(crate) const SCHEMA: &str = "philoop.workspace/1";
 pub(crate) const APP_ID: u32 = u32::from_be_bytes(*b"PHLP");
 pub(crate) const VERSION: u32 = 1;
 
-// EXTERNAL: Even a read-only SQLite connection can create WAL sidecars. Inspect the
-//   file first, without asking SQLite to interpret a foreign journal.
-pub(crate) fn check_header(path: &Path) -> Result<()> {
+pub(crate) fn journal_marker(path: &Path) -> PathBuf {
+    let mut marker = path.as_os_str().to_owned();
+    marker.push("-philoop-live");
+    marker.into()
+}
+
+// EXTERNAL: Even a read-only SQLite connection can create WAL sidecars.
+//   Inspect ordinary songs before opening them. For a marked, locked working
+//   copy let SQLite check the header and schema itself. On Unix, closing a
+//   second file descriptor can drop the live connection's POSIX locks.
+pub(crate) fn check_header(path: &Path) -> Result<bool> {
     use std::io::Read;
+    let live = journal_marker(path)
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_file())
+        && private_folder(path);
+    if live {
+        ensure!(
+            path.symlink_metadata()?.file_type().is_file(),
+            "Expected a regular workspace file"
+        );
+    } else {
+        let mut header = [0; 100];
+        let mut file = std::fs::File::open(path)?;
+        file.read_exact(&mut header)?;
+        ensure!(
+            &header[..16] == b"SQLite format 3\0"
+                && header[60..64] == VERSION.to_be_bytes()
+                && header[68..72] == APP_ID.to_be_bytes()
+                && header[18..20] == [1, 1],
+            "Unsupported workspace or journal format. Expected {SCHEMA}"
+        );
+    }
     for suffix in ["-wal", "-shm"] {
         let mut sidecar = path.as_os_str().to_owned();
         sidecar.push(suffix);
-        ensure!(
-            matches!(std::fs::symlink_metadata(&sidecar), Err(e) if e.kind()==std::io::ErrorKind::NotFound),
-            "Unexpected {suffix} file beside a DELETE-mode workspace"
-        );
+        match std::fs::symlink_metadata(&sidecar) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Ok(meta) if live && meta.file_type().is_file() => (),
+            _ => bail!("Unexpected {suffix} beside this workspace"),
+        }
     }
-    let mut header = [0; 100];
-    let mut file = std::fs::File::open(path)?;
-    file.read_exact(&mut header)?;
-    ensure!(
-        &header[..16] == b"SQLite format 3\0"
-            && header[18..20] == [1, 1]
-            && header[60..64] == VERSION.to_be_bytes()
-            && header[68..72] == APP_ID.to_be_bytes(),
-        "Unsupported workspace or journal format. Expected {SCHEMA}"
-    );
-    Ok(())
+    Ok(live)
+}
+
+/// A live desktop and its recovery worker both hold the exclusive session
+/// lock. Check the lock from a separate handle so peer processes can follow
+/// that workspace without accepting a journal beside an imported song.
+pub(crate) fn private_folder(path: &Path) -> bool {
+    let Some(dir) = path.parent() else {
+        return false;
+    };
+    if !dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return false;
+    }
+    let lock = dir.join("session.lock");
+    if !lock
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_file())
+    {
+        return false;
+    }
+    std::fs::File::open(lock)
+        .is_ok_and(|f| matches!(f.try_lock_shared(), Err(std::fs::TryLockError::WouldBlock)))
 }
 
 pub(crate) fn check_schema(db: &Connection, name: &str) -> Result<()> {
@@ -325,9 +390,12 @@ fn history(db: &Connection, actor: &str, last: u64) -> Result<History> {
 impl Db {
     fn new(path: &Path, actor: &str) -> Self {
         Self {
+            subscription: Default::default(),
+            ready: Default::default(),
             playlist: false,
             silent_lanes: false,
             routed_backing: false,
+            stamp: None,
             path: path.to_owned(),
             actor: actor.to_string(),
             identity: String::new(),
@@ -344,49 +412,90 @@ impl Db {
         }
         Ok(db)
     }
-    fn load(&mut self, access: Access) -> Result<(Value, History)> {
-        let data = crate::workspace::load(&self.path, access)?;
+    fn load(&mut self, access: Access) -> Result<(Value, History, Vec<String>)> {
+        retry_journal(|| self.read(access))
+    }
+
+    fn read(&mut self, access: Access) -> Result<(Value, History, Vec<String>)> {
         let mut db = self.connect(access)?;
         let tx = db.transaction()?;
-        let (identity, seq) = head(&tx)?;
+        if self.identity.is_empty() {
+            if let Some(opened) = crate::workspace::opened_playback(&self.path, &tx)? {
+                let (identity, last) = head(&tx)?;
+                let history = crate::workspace::reversal::groups(
+                    &tx,
+                    &identity,
+                    last,
+                    &self.actor,
+                    &opened.view["score"],
+                )?;
+                drop(tx);
+                let stamp = opened.stamp;
+                let data = opened.load()?;
+                self.adopt_opened(identity, last, Some(stamp), &data);
+                return Ok((data, history, Vec::new()));
+            }
+        }
+        let verified = crate::workspace::admission::verify(&tx, 0)?;
         ensure!(
-            self.identity.is_empty() || self.identity == identity,
+            self.identity.is_empty() || self.identity == verified.identity,
             "workspace replaced"
         );
-        let imported = data["token"]
-            .as_str()
-            .and_then(|s| s.strip_prefix(&format!("{identity}.")))
-            .context("workspace replaced during verification")?
-            .parse::<u64>()?;
-        ensure!(
-            imported <= seq,
-            "workspace history rewound during verification"
-        );
-        let playlist = data["score"].get("playlist").is_some();
+        let identity = verified.identity.clone();
+        let imported = verified.last;
+        let playlist = verified.score.get("playlist").is_some();
+        let stamp = playlist.then(|| crate::workspace::stamp(&tx)).transpose()?;
+        let operations = if playlist && !self.identity.is_empty() {
+            publication::operations(&tx, self.seq.min(imported.saturating_sub(1)), imported)?
+        } else {
+            Vec::new()
+        };
         let h = if playlist {
             crate::workspace::reversal::groups(
                 &tx,
                 &identity,
                 imported,
                 &self.actor,
-                &data["score"],
+                &verified.score,
             )?
         } else if imported == 0 {
             History {
-                soloed: soloed(&data["score"]["tracks"]),
+                soloed: soloed(&verified.score["tracks"]),
                 ..History::default()
             }
         } else {
             history(&tx, &self.actor, imported)?
         };
-        self.playlist = playlist;
+        let data = crate::workspace::load(&self.path, tx, verified)?;
+        self.adopt_opened(identity, imported, stamp, &data);
+        Ok((data, h, operations))
+    }
+
+    fn adopt_opened(
+        &mut self,
+        identity: String,
+        imported: u64,
+        stamp: Option<[u8; 32]>,
+        data: &Value,
+    ) {
+        self.stamp = stamp;
+        self.playlist = stamp.is_some();
         self.silent_lanes = crate::playlist::lanes_switched(&data["score"]);
         self.identity = identity;
         self.seq = imported;
         let backing = &data["score"]["tracks"]["backing"];
         self.routed_backing =
             backing.get("instruments").is_some() || backing.get("effects").is_some();
-        Ok((data, h))
+    }
+
+    fn reset(&mut self, access: Access) -> Result<Event> {
+        let (data, h, operations) = self.load(access)?;
+        Ok(Event::Reset(
+            Score::load(data).map(Box::new),
+            self.seq,
+            h,
+            operations,
+        ))
     }
 
     fn write(&mut self, req: &Request) -> Result<()> {
@@ -399,7 +508,7 @@ impl Db {
             "stale workspace token"
         );
         let verified = crate::workspace::admission::verify(&tx, 0)?;
-        let cursor: i64 = tx.query_row("SELECT cursor FROM workspace", [], |r| r.get(0))?;
+        let cursor = verified.position;
         let g = &req.group;
         let (edits, inverse) = if req.action == "undo" {
             (&g.inverse, &g.edits)
@@ -427,10 +536,7 @@ impl Db {
             )? == 1,
             "history rejected"
         );
-        ensure!(
-            tx.execute("UPDATE workspace SET cursor=?", [position])? == 1,
-            "workspace missing"
-        );
+        crate::workspace::cursor::advance(&tx, position, false)?;
         let next = seq + 1;
         ensure!(
             tx.execute(
@@ -467,15 +573,18 @@ impl Db {
             crate::workspace::reversal::record(&tx, next, inverse)?;
         }
         tx.commit()?;
+        self.stamp = None;
         self.seq = next;
         Ok(())
     }
 
-    fn poll(&mut self) -> Result<Option<Event>> {
-        match retry_journal(|| self.follow()) {
+    fn poll(&mut self, mut published: Option<Committed>) -> Result<Option<Event>> {
+        match retry_journal(|| self.follow(&mut published)) {
             Err(e)
-                if sqlite_code(&e) == Some(rusqlite::ffi::SQLITE_BUSY)
-                    && self.busy_wait < BUSY_TIMEOUT =>
+                if matches!(
+                    sqlite_code(&e),
+                    Some(rusqlite::ffi::SQLITE_BUSY | rusqlite::ffi::SQLITE_BUSY_RECOVERY)
+                ) && self.busy_wait < BUSY_TIMEOUT =>
             {
                 self.busy_wait += POLL_INTERVAL;
                 Ok(None)
@@ -487,7 +596,15 @@ impl Db {
         }
     }
 
-    fn follow(&mut self) -> Result<Option<Event>> {
+    fn needs_reset(&self, edits: &[Value]) -> bool {
+        edits.iter().any(|e| {
+            (!crate::score::supported(e) && !crate::score::visual(e))
+                || (self.silent_lanes && crate::score::changes_lane(e))
+                || (self.routed_backing && e["path"][0] == "tracks" && e["path"].get(2).is_none())
+        })
+    }
+
+    fn follow(&mut self, published: &mut Option<Committed>) -> Result<Option<Event>> {
         let mut db = self.connect(Access::Poll)?;
         let tx = db.transaction()?;
         let (identity, seq) = head(&tx)?;
@@ -497,6 +614,22 @@ impl Db {
         );
         if seq == self.seq {
             return Ok(None);
+        }
+        if self.playlist && self.pending_delta(seq) {
+            if self.accept_deltas(&tx, seq)? {
+                return Ok(self.ready.pop_front());
+            }
+            drop(tx);
+            return self.reset(Access::Poll).map(Some);
+        }
+        if let Some(local) = published.take() {
+            if self.playlist && seq == self.seq + 1 {
+                if local.matches(&tx, &identity, seq)? {
+                    return self.accept(&tx, seq, local).map(Some);
+                }
+                drop(tx);
+                return self.reset(Access::Poll).map(Some);
+            }
         }
         let mut edits = vec![];
         let mut query = tx.prepare(
@@ -510,22 +643,16 @@ impl Db {
             ensure!(row.get::<_, u64>(0)? == expected, "gap in history");
             same_actor |= row.get::<_, String>(2)? == self.actor;
             let batch: Vec<Value> = serde_json::from_str(&row.get::<_, String>(1)?)?;
-            if batch.iter().any(|e| {
-                (!crate::score::supported(e) && !crate::score::visual(e))
-                    || (self.silent_lanes && crate::score::changes_lane(e))
-                    || (self.routed_backing
-                        && e["path"][0] == "tracks"
-                        && e["path"].get(2).is_none())
-            }) {
+            if self.needs_reset(&batch) {
                 drop(rows);
                 drop(query);
                 drop(tx);
-                let (data, h) = self.load(Access::Poll)?;
-                return Ok(Some(Event::Reset(data, h)));
+                return self.reset(Access::Poll).map(Some);
             }
             edits.push(batch);
         }
         ensure!(expected == seq, "incomplete history");
+        let operations = publication::operations(&tx, self.seq, seq)?;
         let h = if self.playlist {
             let v = crate::workspace::admission::verify(&tx, 0)?;
             Some(crate::workspace::reversal::groups(
@@ -540,22 +667,45 @@ impl Db {
                 .then(|| history(&tx, &self.actor, seq))
                 .transpose()?
         };
+        self.stamp = None;
         self.seq = seq;
-        Ok(Some(Event::External(edits, seq, h)))
+        Ok(Some(Event::External(edits, seq, h, operations)))
     }
-    fn run(&mut self, rx: Receiver<Work>, tx: &Sender<Event>) -> Result<()> {
+    fn run(
+        &mut self,
+        rx: Receiver<Work>,
+        events: &mpsc::Sender<Event>,
+        notify: &impl Fn(),
+    ) -> Result<()> {
+        let emit = |event| {
+            if events.send(event).is_err() {
+                return false;
+            }
+            notify();
+            true
+        };
         let mut verified = self.seq;
         loop {
-            let event = match rx.recv_timeout(POLL_INTERVAL) {
-                Ok(Work::Reload(seq)) => {
-                    if verified >= seq {
+            self.wait_for_commit(events);
+            let next = rx.recv_timeout(POLL_INTERVAL);
+            if self.resume_after_wait() {
+                notify();
+            }
+            let work = match next {
+                Ok(work) => work,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                Err(mpsc::RecvTimeoutError::Timeout) => Work::Follow(None),
+            };
+            let event = match work {
+                Work::Published => continue,
+                Work::Reload(seq) => {
+                    if seq.is_some_and(|target| verified >= target) {
                         continue;
                     }
                     self.generation += 1;
-                    let (data, h) = self.load(Access::Read)?;
-                    Event::Reset(data, h)
+                    self.reset(Access::Read)?
                 }
-                Ok(Work::Write(req)) => {
+                Work::Write(req) => {
                     if req.generation != self.generation {
                         continue;
                     }
@@ -563,20 +713,15 @@ impl Db {
                         Ok(()) => Event::Saved(req.id, self.seq),
                         Err(error) => {
                             self.generation += 1;
-                            if tx
-                                .send(Event::Failed(format!("operation {}: {error:#}", req.id)))
-                                .is_err()
-                            {
+                            if !emit(Event::Failed(format!("operation {}: {error:#}", req.id))) {
                                 return Ok(());
                             }
-                            let (data, h) = self.load(Access::Read)?;
-                            Event::Reset(data, h)
+                            self.reset(Access::Read)?
                         }
                     }
                 }
-                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    let Some(event) = self.poll()? else {
+                Work::Follow(published) => {
+                    let Some(event) = self.poll(published)? else {
                         continue;
                     };
                     self.generation += 1;
@@ -587,9 +732,36 @@ impl Db {
             if matches!(event, Event::Reset(..)) {
                 verified = self.seq;
             }
-            let _ = tx.send(event);
+            emit(event);
+            for next in self.ready.drain(..) {
+                self.generation += 1;
+                emit(next);
+            }
         }
     }
+}
+
+#[test]
+fn a_workspace_wakeup_always_has_a_receipt_ready_for_the_session() -> Result<()> {
+    use serde_json::json;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("song.phlp");
+    let initial = crate::project(&path, json!({"op":"create"}))?;
+    let (signal, wake) = mpsc::channel();
+    let (store, _, _) = Store::open(&path, "listener", move || {
+        let _ = signal.send(());
+    })?;
+    let saved = crate::project(
+        &path,
+        json!({"op":"edit","actor":"peer","expected":initial["token"],
+            "edits":[{"path":["tracks","backing","gain"],"value":0.5}]}),
+    )?;
+    wake.recv_timeout(BUSY_TIMEOUT)?;
+    let Event::External(_, seq, _, _) = store.rx.try_recv()? else {
+        bail!("expected the peer edit");
+    };
+    assert_eq!(saved["token"], store.receipt_id(seq));
+    Ok(())
 }
 
 #[test]
@@ -602,9 +774,9 @@ fn follower_defers_a_busy_read_but_reports_a_persistent_lock() -> Result<()> {
     observer.load(Access::Read)?;
     let mut writer = Connection::open(&path)?;
     let lock = writer.transaction_with_behavior(TransactionBehavior::Exclusive)?;
-    assert!(observer.poll()?.is_none());
+    assert!(observer.poll(None)?.is_none());
     assert_eq!(observer.busy_wait, POLL_INTERVAL);
-    assert!(observer.poll()?.is_none());
+    assert!(observer.poll(None)?.is_none());
     assert_eq!(observer.busy_wait, 2 * POLL_INTERVAL);
     assert_eq!(observer.seq, 0);
     lock.rollback()?;
@@ -613,25 +785,28 @@ fn follower_defers_a_busy_read_but_reports_a_persistent_lock() -> Result<()> {
         json!({"op":"edit","actor":"peer","expected":initial["token"],
             "edits":[{"path":["tracks","backing","gain"], "value":0.5}]}),
     )?;
-    assert!(matches!(observer.poll()?, Some(Event::External(_, 1, _))));
+    assert!(matches!(
+        observer.poll(None)?,
+        Some(Event::External(_, 1, _, _))
+    ));
     assert_eq!(
         saved["token"],
         format!("{}.{}", observer.identity, observer.seq)
     );
     assert_eq!(observer.busy_wait, Duration::ZERO);
-    assert!(observer.poll()?.is_none());
+    assert!(observer.poll(None)?.is_none());
 
     let lock = writer.transaction_with_behavior(TransactionBehavior::Exclusive)?;
     observer.busy_wait = BUSY_TIMEOUT - POLL_INTERVAL;
-    assert!(observer.poll()?.is_none());
+    assert!(observer.poll(None)?.is_none());
     assert_eq!(observer.busy_wait, BUSY_TIMEOUT);
     lock.rollback()?;
-    assert!(observer.poll()?.is_none());
+    assert!(observer.poll(None)?.is_none());
     assert_eq!(observer.busy_wait, Duration::ZERO);
 
     let _lock = writer.transaction_with_behavior(TransactionBehavior::Exclusive)?;
     observer.busy_wait = BUSY_TIMEOUT;
-    let Err(error) = observer.poll() else {
+    let Err(error) = observer.poll(None) else {
         bail!("persistent lock was ignored");
     };
     assert_eq!(sqlite_code(&error), Some(rusqlite::ffi::SQLITE_BUSY));
@@ -640,8 +815,9 @@ fn follower_defers_a_busy_read_but_reports_a_persistent_lock() -> Result<()> {
 
 pub struct Store {
     path: PathBuf,
+    pub stamp: Option<[u8; 32]>,
     pub rx: Receiver<Event>,
-    tx: Option<Sender<Work>>,
+    tx: Option<Arc<Subscription>>,
     worker: Option<thread::JoinHandle<()>>,
     pub generation: u64,
     pub seq: u64,
@@ -687,11 +863,13 @@ impl Store {
     pub fn enqueue(&self, req: Request) -> bool {
         self.tx
             .as_ref()
-            .is_some_and(|tx| tx.send(Work::Write(req)).is_ok())
+            .is_some_and(|sub| sub.tx.send(Work::Write(req)).is_ok())
     }
     pub fn reload(&self, sequence: u64) {
-        if let Some(tx) = &self.tx {
-            let _ = tx.send(Work::Reload(sequence));
+        if let Some(sub) = &self.tx {
+            let _ = sub
+                .tx
+                .send(Work::Reload((sequence > self.seq).then_some(sequence)));
         }
     }
     pub fn receipt(&self, id: &str) -> Result<Value> {
@@ -730,18 +908,25 @@ impl Store {
     pub fn token(&self) -> String {
         format!("{}.{}", self.identity, self.seq)
     }
-    pub fn open(path: &Path, actor: &str) -> Result<(Self, Value, History)> {
+    pub fn open(
+        path: &Path,
+        actor: &str,
+        notify: impl Fn() + Send + 'static,
+    ) -> Result<(Self, Value, History)> {
         if actor.trim().is_empty() {
             bail!("empty actor")
         }
         let mut db = Db::new(path, actor);
-        let (data, h) = db.load(Access::Read)?;
+        let (data, h, _) = db.load(Access::Read)?;
         let (tx, requests) = mpsc::channel();
         let (events, rx) = mpsc::channel();
+        let subscription = Subscription::open(path.canonicalize()?, tx);
+        db.subscription = Arc::downgrade(&subscription);
         let mut store = Self {
             path: path.into(),
             rx,
-            tx: Some(tx),
+            tx: Some(subscription),
+            stamp: db.stamp,
             worker: None,
             generation: 0,
             seq: db.seq,
@@ -751,8 +936,10 @@ impl Store {
             thread::Builder::new()
                 .name("philoop-workspace".into())
                 .spawn(move || {
-                    if let Err(e) = db.run(requests, &events) {
-                        let _ = events.send(Event::Fatal(format!("{e:#}")));
+                    if let Err(e) = db.run(requests, &events, &notify) {
+                        if events.send(Event::Fatal(format!("{e:#}"))).is_ok() {
+                            notify();
+                        }
                     }
                 })?,
         );

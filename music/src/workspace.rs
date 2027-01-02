@@ -1,11 +1,16 @@
 pub(crate) mod admission;
+pub use admission::note_rows;
+pub(crate) mod cursor;
+mod editor;
+pub(crate) use editor::stamp;
+pub use editor::{ProjectEditor, WorkingJournal};
 mod asset_lock;
 mod follow;
 mod help;
 pub use follow::Playback;
 mod preview;
 pub use preview::mix_graph;
-mod layout;
+pub(crate) mod layout;
 mod playback;
 mod rebase;
 pub use rebase::{edit_base, rebase_edits, rebase_score};
@@ -22,6 +27,7 @@ pub(crate) use playback::Wav;
 pub use playback::{render, write_stem};
 pub(crate) use revision::valid_hash;
 use revision::{check_files, view};
+pub(crate) use snapshot::opened_playback;
 pub use snapshot::{copy_workspace, save_as, SavedSong};
 
 use crate::{
@@ -35,9 +41,10 @@ use philoop_engine::batch::project as graph;
 use rusqlite::{params, Connection, OpenFlags, Transaction, TransactionBehavior};
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io::Write,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use tempfile::NamedTempFile;
 
@@ -58,16 +65,49 @@ fn root(path: &Path) -> Result<PathBuf> {
 pub fn project_edits(score: &Value, edits: &[Value]) -> Result<Value> {
     apply_edits(score, edits)
 }
+/// Project a reordering without copying patterns or renumbering other cards.
+/// Returns the new picker (null when empty) and exact edits for undo.
+pub fn project_picker(score: &Value, edits: &[Value]) -> Result<(Value, Vec<Value>)> {
+    ensure!(
+        crate::playlist::picker_edits(edits),
+        "Expected picker edits"
+    );
+    let before = admission::touched(score, edits)?;
+    let mut next = before.clone();
+    apply(&mut next, edits)?;
+    if crate::playlist::check_picker(score, &next).is_err()
+        && crate::playlist::check_picker(score, score).is_err()
+    {
+        next = admission::touched(&apply_edits(score, edits)?, edits)?;
+    }
+    crate::playlist::check_picker(score, &next)?;
+    let inverse = difference(&next, &before);
+    Ok((
+        next["playlist"]
+            .as_object_mut()
+            .and_then(|p| p.remove("picker"))
+            .unwrap_or_default(),
+        inverse,
+    ))
+}
+
 /// Apply a verified proposal to complete data.
 pub fn apply_edits(score: &Value, edits: &[Value]) -> Result<Value> {
-    let mut next = requested(score, edits)?;
+    apply_to_copy(score, score.clone(), edits)
+}
+
+pub(crate) fn apply_to_copy(score: &Value, next: Value, edits: &[Value]) -> Result<Value> {
+    let mut next = requested_on(score, next, edits)?;
     crate::playlist::number_cards(score, &mut next);
     Ok(next)
 }
-/// Only what an edit asks for. The song that saves it numbers its new cards, so
-/// merging an edit never carries numbers from an older version.
+
+/// Rebase the request without carrying card numbers from an older version.
 fn requested(score: &Value, edits: &[Value]) -> Result<Value> {
-    let mut next = score.clone();
+    requested_on(score, score.clone(), edits)
+}
+
+fn requested_on(score: &Value, mut next: Value, edits: &[Value]) -> Result<Value> {
     apply(&mut next, edits)?;
     preserve_numbers(score, &mut next);
     crate::parameter::pact::mark_modified(score, &mut next, edits);
@@ -232,7 +272,12 @@ pub(crate) fn gesture(score: &Score, edits: &[Value]) -> Result<(Vec<Value>, Vec
             before[kind][id] = row.clone();
         }
     }
-    if score.raw.get("playlist").is_some() && before.get("clips").is_some() {
+    if score.raw.get("playlist").is_some()
+        && edits.iter().any(|e| {
+            let path = &e["path"];
+            path[0] == "clips" && (path.get(2).is_none() || path[2] == "take" || path[2] == "track")
+        })
+    {
         let song = score.authored();
         let next = apply_edits(&song, edits)?;
         return Ok((difference(&song, &next), difference(&next, &song)));
@@ -277,10 +322,15 @@ pub fn difference(before: &Value, after: &Value) -> Vec<Value> {
                 3 => processor && key == "params",
                 _ => false,
             };
-            let empty = json!({});
-            let picker = [a.unwrap_or(&empty), b.unwrap_or(&empty)];
-            if *path == ["playlist", "picker"] && picker.iter().all(|map| map.is_object()) {
-                visit(picker[0], picker[1], path, edits);
+            let picker = *path == ["playlist", "picker"];
+            if picker
+                && [a, b]
+                    .into_iter()
+                    .flatten()
+                    .all(|map| map.as_object().is_some_and(|m| !m.is_empty()))
+            {
+                let empty = json!({});
+                visit(a.unwrap_or(&empty), b.unwrap_or(&empty), path, edits);
                 path.pop();
                 continue;
             }
@@ -290,7 +340,7 @@ pub fn difference(before: &Value, after: &Value) -> Vec<Value> {
             }
             if panels && a.is_none() && new[key].as_object().is_some_and(|m| !m.is_empty()) {
                 visit(&json!({}), &new[key], path, edits);
-            } else if expand && old[key].is_object() && new[key].is_object() {
+            } else if expand && !picker && old[key].is_object() && new[key].is_object() {
                 visit(&old[key], &new[key], path, edits);
             } else {
                 let mut e = json!({"path":path});
@@ -329,15 +379,14 @@ fn open_database(path: &Path, access: Access) -> Result<Connection> {
     if access == Access::Poll {
         db.busy_timeout(std::time::Duration::ZERO)?;
     }
-    db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL;")?;
+    db.execute_batch(
+        "PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL; PRAGMA mmap_size=67108864;",
+    )?;
     Ok(db)
 }
 fn token(tx: &Transaction) -> Result<String> {
     let (id, seq) = store::head(tx)?;
     Ok(format!("{id}.{seq}"))
-}
-fn cursor(tx: &Transaction) -> Result<i64> {
-    Ok(tx.query_row("SELECT cursor FROM workspace", [], |r| r.get(0))?)
 }
 fn read(path: &Path, shift: i64) -> Result<(Value, Value)> {
     let (view, pins, _) = read_base(path, shift)?;
@@ -347,21 +396,26 @@ fn project_score(base: &Value, score: &Value) -> Result<Value> {
     if score == &base["score"] {
         Ok(base["project"].clone())
     } else {
-        arrange(&base["project"], score)
+        crate::arrange::recompile(base, score).map(|(project, _)| project)
     }
 }
 struct Checkpoint {
     view: Value,
     pins: Value,
-    base: Value,
+    base: Arc<Value>,
     history: Option<[Vec<String>; 2]>,
+    inverses: BTreeMap<String, Vec<Value>>,
 }
 
-fn read_base(path: &Path, shift: i64) -> Result<(Value, Value, Value)> {
+fn read_base(path: &Path, shift: i64) -> Result<(Value, Value, Arc<Value>)> {
     store::retry_journal(|| read_checkpoint(path, shift, None))
 }
 
-fn read_checkpoint(path: &Path, shift: i64, actor: Option<&str>) -> Result<(Value, Value, Value)> {
+fn read_checkpoint(
+    path: &Path,
+    shift: i64,
+    actor: Option<&str>,
+) -> Result<(Value, Value, Arc<Value>)> {
     let state = read_state(path, shift, actor, None, Access::Read, None)?;
     Ok((state.view, state.pins, state.base))
 }
@@ -390,6 +444,19 @@ fn read_state(
 ) -> Result<Checkpoint> {
     let mut db = admission::open(path, access)?;
     let tx = db.transaction()?;
+    let verified = admission::verify_at(&tx, shift, expected)?;
+    finish_read(path, tx, verified, actor, history_actor, expected, shift)
+}
+
+fn finish_read(
+    path: &Path,
+    tx: Transaction<'_>,
+    verified: admission::Verified,
+    actor: Option<&str>,
+    history_actor: Option<Option<&str>>,
+    expected: Option<&str>,
+    shift: i64,
+) -> Result<Checkpoint> {
     let admission::Verified {
         identity: id,
         last,
@@ -398,7 +465,7 @@ fn read_state(
         pins,
         position,
         end,
-    } = admission::verify_at(&tx, shift, expected)?;
+    } = verified;
     let head = format!("{id}.{last}");
     let token = expected.unwrap_or(&head);
     let actions = if token == head {
@@ -414,34 +481,52 @@ fn read_state(
     };
     drop(tx);
     let root = root(path)?;
-    check_files(&base["project"], &root, &pins)?;
-    let p = project_score(&base, &score)?;
-    let files = if score == base["score"] {
-        base["files"].clone()
+    let originals = check_files(&base["project"], &root, &pins)?;
+    let mut v = if score == base["score"] {
+        let mut v = json!({});
+        for (key, value) in object(&base)? {
+            if key != "score" {
+                v[key] = value.clone();
+            }
+        }
+        v["score"] = score;
+        v
     } else {
-        check_files(&p, &root, &pins)?
+        revision::arranged_view(&base, score, &root, &pins, &originals)?
     };
-    revision::check_pact(&p, &root, &files)?;
-    let mut v = view(p, files)?;
+    revision::check_pact(&v["project"], &root, &v["files"])?;
     v["token"] = json!(token);
     v["schema"] = json!(store::SCHEMA);
     if token == head {
         v["can_undo"] = json!(position > 0);
         v["can_redo"] = json!(position < end);
-        reversal::availability(&mut v, actions);
+        reversal::availability(&mut v, &actions);
     }
     Ok(Checkpoint {
         view: v,
         pins,
         base,
         history,
+        inverses: actions.into_iter().flatten().flatten().collect(),
     })
 }
-pub(crate) fn load(path: &Path, access: Access) -> Result<Value> {
+pub(crate) fn load(
+    path: &Path,
+    tx: Transaction<'_>,
+    verified: admission::Verified,
+) -> Result<Value> {
     let path = path.canonicalize()?;
+    if verified.last == 0 {
+        drop(tx);
+        let root = root(&path)?;
+        let base = &verified.origin;
+        check_files(&base["project"], &root, &verified.pins)?;
+        revision::check_pact(&base["project"], &root, &base["files"])?;
+        return layout::playback(base, &root, &base["project"], verified.score);
+    }
     let Checkpoint {
         view: mut v, base, ..
-    } = store::retry_journal(|| read_state(&path, 0, None, None, access, None))?;
+    } = finish_read(&path, tx, verified, None, None, None, 0)?;
     import(&mut v, &root(&path)?)?;
     v["floor"] = json!(crate::length::floor(&base["project"])?);
     Ok(v)
@@ -615,21 +700,67 @@ fn exact(v: &Value, r: &Value) -> Result<()> {
     ensure!(v["token"] == string(r, "expected")?, ConcurrentEdit::STALE);
     Ok(())
 }
+struct Journal<'a> {
+    edits: &'a [Value],
+    new_files: &'a Value,
+    shift: i64,
+    inverse: Option<&'a [Value]>,
+    compact: bool,
+    separate_cursor: bool,
+    before_write: Option<&'a mut dyn FnMut()>,
+    writer: Option<&'a mut editor::LiveWriter>,
+}
+
 fn save(
     path: &Path,
     r: &Value,
-    v: &Value,
-    edits: &[Value],
-    new_files: &Value,
-    shift: i64,
-    inverse: Option<&[Value]>,
-) -> Result<Value> {
+    v: Value,
+    journal: Journal<'_>,
+    previous: Option<[u8; 32]>,
+) -> Result<(Value, Option<[u8; 32]>)> {
+    let Journal {
+        edits,
+        new_files,
+        shift,
+        inverse,
+        compact,
+        separate_cursor,
+        before_write,
+        writer,
+    } = journal;
     let actor = string(r, "actor")?;
-    check_files(&v["project"], &root(path)?, &v["files"])?;
+    let dir = root(path)?;
+    if compact && v["external_nodes"].as_array().is_some_and(Vec::is_empty) {
+        revision::check_active_files(&dir, &v["files"])?;
+    } else {
+        check_files(&v["project"], &dir, &v["files"])?;
+    }
     let _reservation = reserve(&path.canonicalize()?)?;
-    let mut db = connect(path, true)?;
+    let mut local;
+    let mut uncached = None;
+    let (db, cache) = if let Some(live) = writer {
+        (&mut live.db, &mut live.verified)
+    } else {
+        local = admission::open(path, Access::Write)?;
+        (&mut local, &mut uncached)
+    };
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    ensure!(token(&tx)? == r["expected"], ConcurrentEdit::STALE);
+    let (id, seq) = store::head(&tx)?;
+    ensure!(
+        format!("{id}.{seq}") == r["expected"],
+        ConcurrentEdit::STALE
+    );
+    let (mut pos, checkpoint, base_size) = if let Some(previous) = previous {
+        let append = compact
+            && shift == 0
+            && r.get("gesture").is_none()
+            && new_files.as_object().is_some_and(serde_json::Map::is_empty);
+        let (checkpoint, pos, base_size) =
+            editor::WriteStamp::verify(&tx, previous, seq, append, cache)?;
+        (pos, Some(checkpoint), base_size)
+    } else {
+        (admission::verify(&tx, 0)?.position, None, 0)
+    };
     let operation = r
         .get("operation_id")
         .map(|_| string(r, "operation_id"))
@@ -650,12 +781,11 @@ fn save(
         );
     }
     if shift == 0 && edits.is_empty() {
-        let mut unchanged = v.clone();
+        let mut unchanged = v;
         unchanged["changed"] = json!(false);
         unchanged["edit_token"] = Value::Null;
-        return Ok(unchanged);
+        return Ok((unchanged, None));
     }
-    let (_, seq) = store::head(&tx)?;
     if shift != 0 && r["global"] != true && r.get("checked").is_none() {
         let prior = if shift < 0 { "edit" } else { "undo" };
         let own: bool = tx.query_row(
@@ -665,13 +795,20 @@ fn save(
         )?;
         ensure!(own,"global {} may move another editor's work; inspect offset {shift} and pass checked, or explicitly request global:true",string(r,"op")?);
     }
-    let mut pos = cursor(&tx)?;
     let gesture = if r["op"] == "edit" && r.get("gesture").is_some() {
         Some(string(r, "gesture")?)
     } else {
         None
     };
+    if let Some(ready) = before_write {
+        ready();
+    }
     let action = if shift == 0 {
+        let checkpoint = if v["score"].get("playlist").is_some() {
+            serde_json::to_string(edits)?
+        } else {
+            v["score"].to_string()
+        };
         tx.execute("DELETE FROM history WHERE position>?", [pos])?;
         let extend =
             if let Some(label) = gesture {
@@ -687,7 +824,7 @@ fn save(
             ensure!(
                 tx.execute(
                     "UPDATE history SET sequence=?, score=? WHERE position=?",
-                    params![seq + 1, v["score"].to_string(), pos]
+                    params![seq + 1, checkpoint, pos]
                 )? == 1,
                 "missing gesture checkpoint"
             );
@@ -695,7 +832,7 @@ fn save(
             pos += 1;
             tx.execute(
                 "INSERT INTO history VALUES(?,?,?)",
-                params![pos, seq + 1, v["score"].to_string()],
+                params![pos, seq + 1, checkpoint],
             )?;
         }
         "edit"
@@ -708,10 +845,7 @@ fn save(
         }
     };
     archive(&tx, &root(path)?, new_files)?;
-    ensure!(
-        tx.execute("UPDATE workspace SET cursor=?", [pos])? == 1,
-        "workspace missing"
-    );
+    cursor::advance(&tx, pos, separate_cursor && base_size >= cursor::MIN_BYTES)?;
     ensure!(
         tx.execute(
             "INSERT INTO changes VALUES(?,?,?,?,?)",
@@ -725,11 +859,10 @@ fn save(
         )? == 1,
         "change rejected"
     );
-    let (id, _) = store::head(&tx)?;
-    let mut result = v.clone();
+    let mut result = v;
     if let Some(inverse) = inverse {
         reversal::record(&tx, seq + 1, inverse)?;
-        if r["op"] == "revert" && v["score"].get("playlist").is_some() {
+        if r["op"] == "revert" && result["score"].get("playlist").is_some() {
             reversal::link(&tx, seq + 1, string(r, "target")?)?;
         }
         result["reversible"] = json!(true);
@@ -758,10 +891,32 @@ fn save(
         [pos],
         |row| row.get::<_, bool>(0)
     )?);
-    let actions = reversal::describe(&tx, &result["score"], Some(actor), 0)?;
-    reversal::availability(&mut result, actions);
-    tx.commit()?;
-    Ok(result)
+    if !compact {
+        let actions = reversal::describe(&tx, &result["score"], Some(actor), 0)?;
+        reversal::availability(&mut result, &actions);
+    }
+    if checkpoint.is_none() {
+        cursor::check_triggers(&tx)?;
+    }
+    let stamp = checkpoint
+        .map(|checkpoint| checkpoint.finish(&tx, pos))
+        .transpose()?;
+    if let (true, Some(previous), Some(stamp), Some(operation)) =
+        (compact, previous, stamp, operation)
+    {
+        store::commit_delta(
+            tx,
+            path,
+            string(&result, "token")?,
+            operation,
+            edits,
+            (previous, stamp),
+            crate::playlist::lanes_switched(&result["score"]),
+        )?;
+    } else {
+        tx.commit()?;
+    }
+    Ok((result, stamp))
 }
 
 fn check_timing(request: &Value, before: &Value, after: &Value) -> Result<()> {
@@ -782,9 +937,54 @@ fn check_timing(request: &Value, before: &Value, after: &Value) -> Result<()> {
         ["/tempo", "/meter", "/playlist/swing", "/playlist/automation/backing/tempo"]
             .iter()
             .all(|path| crate::score::same(before.pointer(path), after.pointer(path)))
-            && linked_tempo(before) == linked_tempo(after),
+            && linked_tempo(before) == linked_tempo(after)
+            && (!(crate::playlist::lanes_switched(before) || crate::playlist::lanes_switched(after))
+                || crate::time::automated_tempo(before)? == crate::time::automated_tempo(after)?),
         "Song timing is locked for this request. Keep tempo, meter and main swing unchanged. Adjust notes or the instrument's swing_mix instead."
     );
+    Ok(())
+}
+
+#[test]
+fn timing_lock_protects_tempo_clips_from_lane_changes() -> Result<()> {
+    let request = json!({"keep_timing":true});
+    let current = json!({"tempo":[[0,120]],"tracks":{"backing":{}},
+    "playlist":{"automation":{"backing":{"tempo":{"mode":"step","clips":[
+        {"id":"1","tick":0,"length":960,"row":2,"source":{"points":[[0,200]]}}
+    ]}}}}});
+    let mut after = current.clone();
+    after["playlist"]["rows"] = json!({"1":{"mute":true}});
+    check_timing(&request, &current, &after)?;
+    for rows in [json!({"2":{"mute":true}}), json!({"1":{"solo":true}})] {
+        after["playlist"]["rows"] = rows;
+        let error = check_timing(&request, &current, &after).unwrap_err();
+        assert!(error.to_string().contains("Song timing is locked"));
+    }
+    Ok(())
+}
+
+#[test]
+fn picker_projection_cleans_stale_cards_and_replays_an_explicit_empty_map() -> Result<()> {
+    let edit = [json!({"path":["playlist","picker","audio:t"],"value":2})];
+    for old in [json!({}), json!({"midi:gone":7})] {
+        let score = json!({"playlist":{"picker":old},"tracks":{"t":{"kind":"audio"}}});
+        for edits in [
+            edit.as_slice(),
+            &[json!({"path":["playlist","rows","3"],"value":{"name":"Verse"}})],
+        ] {
+            let next = project_edits(&score, edits)?;
+            let mut replay = score.clone();
+            apply(&mut replay, &difference(&score, &next))?;
+            assert_eq!(replay, next);
+            apply(&mut replay, &difference(&next, &score))?;
+            assert_eq!(replay, score);
+        }
+        let (picker, undo) = project_picker(&score, &edit)?;
+        assert_eq!(picker, json!({"audio:t":2}));
+        let mut after = project_edits(&score, &edit)?;
+        apply(&mut after, &undo)?;
+        assert_eq!(after, score);
+    }
     Ok(())
 }
 
@@ -801,7 +1001,13 @@ fn timing_lock_protects_unplaced_tempo_points_but_allows_other_links() {
     assert!(check_timing(&request, &current, &score).is_err());
 }
 
-fn change(path: &Path, r: &Value, registry: Registry, op: &str) -> Result<Value> {
+fn change(
+    path: &Path,
+    r: &Value,
+    registry: Registry,
+    op: &str,
+    editor: Option<&ProjectEditor>,
+) -> Result<Value> {
     let reversing = matches!(op, "preview_revert" | "revert");
     if op == "revert" {
         ensure!(
@@ -829,11 +1035,20 @@ fn change(path: &Path, r: &Value, registry: Registry, op: &str) -> Result<Value>
             "unexpected target; use preview_revert and revert for a receipt"
         );
     }
-    let (mut v, mut pins, base) = read_checkpoint(path, shift, r["actor"].as_str())?;
+    let live = editor
+        .filter(|_| op == "edit")
+        .and_then(|editor| editor.revision(path, r).map(|v| (editor, v)));
+    let (mut v, mut pins, base) = if let Some((_, live)) = &live {
+        (live.view.clone(), live.pins.clone(), live.base.clone())
+    } else {
+        let (v, pins, base) = read_checkpoint(path, shift, r["actor"].as_str())?;
+        (Arc::new(v), pins, base)
+    };
     exact(&v, r)?;
     let mut detached = Vec::new();
     let mut edits = vec![];
     let mut inverse = None;
+    let mut compiled = None;
     let mut added = json!({});
     let dir = root(path)?;
     if shift == 0 {
@@ -883,7 +1098,13 @@ fn change(path: &Path, r: &Value, registry: Registry, op: &str) -> Result<Value>
                 }
             }
         }
-        let p = project_score(&base, &raw)?;
+        let p = if raw == base["score"] {
+            base["project"].clone()
+        } else {
+            let (project, score) = crate::arrange::recompile(&base, &raw)?;
+            compiled = Some(score);
+            project
+        };
         for (name, hash) in rows(r, "files")? {
             ensure!(
                 valid_hash(hash) && graph::files(&p).contains(name.as_str()),
@@ -913,7 +1134,7 @@ fn change(path: &Path, r: &Value, registry: Registry, op: &str) -> Result<Value>
             next[k] = v[k].clone();
         }
         if !edits.is_empty() {
-            v = next;
+            v = Arc::new(next);
         }
     } else {
         let (prior, _) = read(path, 0)?;
@@ -926,7 +1147,8 @@ fn change(path: &Path, r: &Value, registry: Registry, op: &str) -> Result<Value>
     }
     let audition = op == "revert" || r["playable"] == true;
     let prepare = r["prepare"] == true;
-    let score = layout::checked(&v, &dir)?;
+    let mut score = layout::checked(&v, &dir, compiled)?;
+    score.floor = crate::length::floor(&base["project"])?;
     for id in detached {
         crate::audio::patch(&score.raw["effects"][&id], &score)
             .with_context(|| format!("effect {id}"))?;
@@ -934,8 +1156,8 @@ fn change(path: &Path, r: &Value, registry: Registry, op: &str) -> Result<Value>
     if prepare && !audition {
         playback::prepare(&score, &dir, registry.clone())?;
     }
-    drop(score);
     if op == "preview_revert" {
+        let mut v = Arc::unwrap_or_clone(v);
         v["target"] = r["target"].clone();
         return Ok(v);
     }
@@ -948,7 +1170,30 @@ fn change(path: &Path, r: &Value, registry: Registry, op: &str) -> Result<Value>
             |_, _| Ok(()),
         )?;
     }
-    save(path, r, &v, &edits, &added, shift, inverse.as_deref())
+    let previous = live.as_ref().map(|(_, revision)| revision.stamp);
+    let (result, stamp) = save(
+        path,
+        r,
+        Arc::unwrap_or_clone(v),
+        Journal {
+            edits: &edits,
+            new_files: &added,
+            shift,
+            inverse: inverse.as_deref(),
+            compact: false,
+            separate_cursor: false,
+            before_write: None,
+            writer: None,
+        },
+        previous,
+    )?;
+    if let (Some((editor, revision)), Some(stamp)) = (live, stamp) {
+        editor.advance(revision, &result, pins, stamp, inverse);
+    }
+    if result["changed"] == true {
+        store::publish(path, &result, &edits, score, previous.zip(stamp));
+    }
+    Ok(result)
 }
 /// JSON API shared by the headless agent command and Rust hosts.
 pub fn project(path: &Path, request: Value) -> Result<Value> {
@@ -956,6 +1201,15 @@ pub fn project(path: &Path, request: Value) -> Result<Value> {
 }
 
 pub fn project_with_registry(path: &Path, r: Value, registry: Registry) -> Result<Value> {
+    project_in(path, r, registry, None)
+}
+
+fn project_in(
+    path: &Path,
+    r: Value,
+    registry: Registry,
+    editor: Option<&ProjectEditor>,
+) -> Result<Value> {
     let op = string(&r, "op")?;
     if let Some(out) = r["out"].as_str() {
         graph::editable(Path::new(out))?;
@@ -1096,7 +1350,7 @@ pub fn project_with_registry(path: &Path, r: Value, registry: Registry) -> Resul
             let files = check_files(&p, &dir, &r["files"])?;
             revision::check_pact(&p, &dir, &files)?;
             let v = view(p, files)?;
-            layout::checked(&v, &dir)?;
+            layout::checked(&v, &dir, None)?;
             if r["playable"] == true {
                 listen(
                     path,
@@ -1126,13 +1380,13 @@ pub fn project_with_registry(path: &Path, r: Value, registry: Registry) -> Resul
             let mut request = r.clone();
             request["op"] = json!("revert");
             request["target"] = json!(target);
-            let mut result = change(&path, &request, registry, "revert")?;
+            let mut result = change(&path, &request, registry, "revert", editor)?;
             result["target"] = json!(target);
             return Ok(result);
         }
     }
     if matches!(op, "edit" | "undo" | "redo" | "preview_revert" | "revert") {
-        return change(&path, &r, registry, op);
+        return change(&path, &r, registry, op, editor);
     }
     if matches!(op, "changes" | "recover") {
         return history_request(&path, &r);

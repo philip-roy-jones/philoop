@@ -72,10 +72,63 @@ pub(crate) fn timing_extension(score: &Value) -> Value {
     out
 }
 
+#[derive(Clone, PartialEq)]
 struct Segment {
     beat: Q,
     frame: Q,
     step: Q,
+}
+
+/// Express a tempo segment on the integer tick grid with one common
+/// denominator. The first tick can fall *after* the tempo change. Carry
+/// that fraction of a tick, and the fractional start frame, through to
+/// the final rounding just as frame_at does.
+#[derive(Clone)]
+struct TickSegment {
+    first: u64,
+    origin: u128,
+    step: u128,
+    divisor: u128,
+}
+
+impl TickSegment {
+    fn new(segment: &Segment) -> Option<Self> {
+        let ppq = u128::from(crate::playlist::PPQ);
+        let ticks = segment.beat.numer().to_u128()?.checked_mul(ppq)?;
+        let beat_den = segment.beat.denom().to_u128()?;
+        let first = ticks.div_ceil(beat_den);
+        let offset = first.checked_mul(beat_den)? - ticks;
+
+        let frame_den = segment.frame.denom().to_u128()?;
+        let rate_num = segment.step.numer().to_u128()?.checked_mul(frame_den)?;
+        let rate_den = segment
+            .step
+            .denom()
+            .to_u128()?
+            .checked_mul(ppq)?
+            .checked_mul(beat_den)?;
+        let divisor = rate_den.checked_mul(frame_den)?;
+        let origin = segment
+            .frame
+            .numer()
+            .to_u128()?
+            .checked_mul(rate_den)?
+            .checked_add(offset.checked_mul(rate_num)?)?
+            .checked_add(divisor / 2)?;
+        Some(Self {
+            first: first.try_into().ok()?,
+            origin,
+            step: rate_num.checked_mul(beat_den)?,
+            divisor,
+        })
+    }
+
+    fn frame(&self, tick: u64) -> Option<u64> {
+        let delta = u128::from(tick - self.first).checked_mul(self.step)?;
+        (self.origin.checked_add(delta)? / self.divisor)
+            .try_into()
+            .ok()
+    }
 }
 
 pub(crate) fn initial_bpm(score: &Value) -> Result<f64> {
@@ -104,7 +157,9 @@ pub fn automated_tempo(score: &Value) -> Result<Option<Value>> {
     let lane: Lane = if let Some(raw) = direct.filter(|_| !lanes_switched(score)) {
         serde_json::from_value(raw.clone())?
     } else if direct.is_some() || linked() {
-        let mut list = Playlist::playing(score)?;
+        let list = Playlist::read_fields(score, &["order", "rows", "automation", "curves"])?;
+        let lanes = list.lanes(score)?;
+        let mut list = list.heard(&lanes);
         list.resolve_curves(score)?;
         let Some(lane) = list
             .automation
@@ -179,6 +234,30 @@ fn section_edges_follow_exact_meter_and_tempo_boundaries_without_rounding_into_b
 }
 
 #[test]
+fn tempo_projection_follows_default_lanes_without_loading_midi_events() -> Result<()> {
+    let mut score = json!({
+        "tempo":[[0,120]],
+        "tracks":{"backing":{},"keys":{"kind":"instrument","name":"Keys","position":0}},
+        "playlist":{
+            "samplers":{"keys":{}},
+            "patterns":{"p":{"name":"P","events":{"note":{"tick":0,"duration":240,"pitch":60,"velocity":90}}}},
+            "placements":{"one":{"pattern":"p","track":"keys","tick":0}},
+            "automation":{"backing":{"tempo":{"mode":"step","clips":[
+                {"id":"1","tick":0,"length":960,"source":{"points":[[0,200]]}}
+            ]}}},
+            "rows":{"1":{"mute":true}}
+        }
+    });
+    let frame = |score: &Value| Clock::new(48000, u64::MAX, score)?.tick_frame(960);
+    assert_eq!(frame(&score)?, 14400);
+    score["playlist"]["order"] = json!(["backing/tempo", "keys"]);
+    assert_eq!(frame(&score)?, 24000);
+    score["playlist"]["rows"]["1"]["solo"] = json!(true);
+    assert_eq!(frame(&score)?, 14400);
+    Ok(())
+}
+
+#[test]
 fn tempo_curve_uses_the_same_clock_for_drawing_and_playback() -> Result<()> {
     let mut score = json!({"tempo":[[0,120]],"playlist":{"automation":{"backing":{"tempo":{
         "points":[[960,120],[1920,60],[2880,120]]
@@ -193,12 +272,74 @@ fn tempo_curve_uses_the_same_clock_for_drawing_and_playback() -> Result<()> {
     assert!(Clock::new(48000, u64::MAX, &score)?.tick_frame(1920)? > frame);
     Ok(())
 }
+
+#[test]
+fn tick_positions_match_exact_beats_across_fractional_tempo_changes() -> Result<()> {
+    for tempo in [
+        json!([[0, 120]]),
+        json!([[0, 98.125], ["1/7", 123.45], ["4/5", 90], [2, 137.25]]),
+        json!([
+            [0, 120],
+            ["1/1920", 80],
+            ["1/1200", 76],
+            ["1/960", 200],
+            [0.75, 115]
+        ]),
+    ] {
+        let clock = Clock::new(44100, u64::MAX, &json!({"tempo":tempo}))?;
+        assert!(clock.ticks.is_some());
+        for tick in [
+            0, 1, 2, 16, 137, 138, 719, 720, 721, 767, 768, 769, 1919, 1920, 1921, 90000001,
+        ] {
+            let exact = clock.position(&json!({"beat":crate::playlist::beat(tick)}))?;
+            assert_eq!(clock.tick_frame(tick)?, exact, "{tempo} at tick {tick}");
+        }
+    }
+    let clock = Clock::new(44100, u64::MAX, &json!({}))?;
+    assert_eq!(clock.tick_frame(16)?, 368);
+    assert!(clock.tick_frame(u64::MAX).is_err());
+    Ok(())
+}
+
+#[test]
+fn oversized_tick_products_and_tempo_ratios_keep_the_exact_clock() -> Result<()> {
+    for (ratio, compiled) in [
+        ("1000000000000000000001/1000000000000000000000", true),
+        (
+            "10000000000000000000000000000000000000001/10000000000000000000000000000000000000000",
+            false,
+        ),
+    ] {
+        let clock = Clock::new(1, u64::MAX, &json!({"tempo":[[0,ratio]]}))?;
+        assert_eq!(clock.ticks.is_some(), compiled);
+        if let Some(segments) = &clock.ticks {
+            assert!(segments[0].frame(u64::MAX).is_none());
+        }
+        let exact = clock.position(&json!({"beat":crate::playlist::beat(u64::MAX)}))?;
+        assert_eq!(clock.tick_frame(u64::MAX)?, exact);
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
 pub struct Clock {
     segments: Vec<Segment>,
+    ticks: Option<Vec<TickSegment>>,
     frames: u64,
     rate: u32,
 }
 impl Clock {
+    /// When every tick spans at least one frame, rounding an onset before
+    /// a placement's end can never put it on that end frame.
+    pub(crate) fn separates_ticks(&self) -> bool {
+        let ppq = Q::from_integer(crate::playlist::PPQ.into());
+        self.segments.iter().all(|s| s.step >= ppq)
+    }
+
+    pub fn same_tempo(&self, other: &Self) -> bool {
+        self.segments == other.segments
+    }
+
     pub fn rate(&self) -> u32 {
         self.rate
     }
@@ -237,6 +378,7 @@ impl Clock {
         }
         ensure!(!segments.is_empty(), "empty tempo");
         Ok(Self {
+            ticks: segments.iter().map(TickSegment::new).collect(),
             segments,
             frames,
             rate,
@@ -291,7 +433,14 @@ impl Clock {
         );
         self.frame_at(&rational(&value["beat"])?)
     }
-    pub(crate) fn tick_frame(&self, tick: u64) -> Result<u64> {
+    /// Resolve a Playlist tick at the same exact boundary as a beat position.
+    pub fn tick_frame(&self, tick: u64) -> Result<u64> {
+        if let Some(segments) = &self.ticks {
+            let i = segments.partition_point(|s| s.first <= tick);
+            if let Some(frame) = segments[i - 1].frame(tick) {
+                return Ok(frame);
+            }
+        }
         self.frame_at(&Q::new(tick.into(), crate::playlist::PPQ.into()))
     }
     fn frame_at(&self, beat: &Q) -> Result<u64> {

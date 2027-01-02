@@ -141,6 +141,7 @@ pub(super) fn options(cmd: &Value, desktop: bool) -> Result<(Cow<'_, Value>, Opt
 /// Preserve the original plan across races. A fresh view is used to merge
 /// that plan, never to reinterpret the original command with different inputs.
 pub(super) struct Submission<'a> {
+    editor: &'a music::ProjectEditor,
     pub path: &'a Path,
     pub base: &'a Value,
     pub command: &'a Value,
@@ -150,6 +151,7 @@ pub(super) struct Submission<'a> {
 
 impl<'a> Submission<'a> {
     pub(super) fn new(
+        editor: &'a music::ProjectEditor,
         path: &'a Path,
         base: &'a Value,
         command: &'a Value,
@@ -157,6 +159,7 @@ impl<'a> Submission<'a> {
         options: Options<'a>,
     ) -> Self {
         Self {
+            editor,
             path,
             base,
             command,
@@ -270,7 +273,7 @@ impl<'a> Submission<'a> {
                     force = false;
                 }
             }
-            match music::project(self.path, request.clone()) {
+            match self.editor.project(self.path, request.clone()) {
                 Ok(next) => return Ok(self.annotate(next, &current)),
                 Err(error) if error.is::<music::ConcurrentEdit>() => {}
                 Err(error) => return Err(error),

@@ -66,6 +66,7 @@ impl Routing {
 }
 
 /// Forget history in constant time on a seek, without clearing the ring.
+#[derive(Default)]
 struct Line<T> {
     samples: Vec<T>,
     cursor: usize,
@@ -101,6 +102,7 @@ impl<T: Copy + Default> Line<T> {
     }
 }
 
+#[derive(Default)]
 pub(super) struct Delays {
     direct: Line<[f64; 2]>,
     dry: Line<[f64; 2]>,
@@ -108,12 +110,37 @@ pub(super) struct Delays {
 }
 
 impl Delays {
-    pub fn local(&mut self, samples: &mut [[f64; 2]]) {
-        if !self.direct.samples.is_empty() {
+    pub fn local(&mut self, samples: &mut [[f64; 2]], received: bool) {
+        if !self.direct.samples.is_empty() && (received || self.direct.valid > 0) {
             for sample in samples {
                 *sample = self.direct.shift(*sample);
             }
         }
+    }
+    pub fn pending(&self) -> bool {
+        self.direct.valid > 0
+            || self.dry.valid > 0
+            || self.outputs.iter().any(|line| line.valid > 0)
+    }
+    /// Keep the dry path ready for a mix edit without reading it while fully wet.
+    pub fn record_dry(&mut self, samples: &[[f64; 2]]) {
+        let line = &mut self.dry;
+        let n = line.samples.len();
+        if n == 0 {
+            return;
+        }
+        let take = samples.len().min(n);
+        let (tail, head) = samples[samples.len() - take..].split_at(take.min(n - line.cursor));
+        line.samples[line.cursor..][..tail.len()].copy_from_slice(tail);
+        line.samples[..head.len()].copy_from_slice(head);
+        line.valid = n.min(line.valid + take);
+        line.cursor += take;
+        if line.cursor >= n {
+            line.cursor -= n;
+        }
+    }
+    pub fn routed_delay(&self, edge: usize) -> bool {
+        !self.outputs[edge].samples.is_empty()
     }
     pub fn dry(&mut self, x: [f64; 2]) -> [f64; 2] {
         self.dry.shift(x)
@@ -132,9 +159,42 @@ impl Delays {
 #[derive(Default)]
 pub(super) struct Alignment {
     pub buses: Vec<Delays>,
+    #[cfg(feature = "devices")]
+    pub leaves: Vec<std::ops::Range<usize>>,
     pub clock: Clock,
     pub ahead: Option<Status>,
     pub warm: usize,
+}
+
+/// Independent straight paths from a source down to its first summing bus.
+/// Only contiguous, single-output paths can be run out of order. Leave every
+/// shared destination on the mixer so floating-point sums stay in order.
+#[cfg(feature = "devices")]
+fn leaves(paths: &[Path]) -> Vec<std::ops::Range<usize>> {
+    let mut inputs = vec![0; paths.len()];
+    for path in paths {
+        for &dst in path.destinations() {
+            inputs[dst] += 1;
+        }
+    }
+    let mut ranges = Vec::new();
+    for end in (1..=paths.len()).rev() {
+        let mut start = end - 1;
+        if inputs[start] != 0 || paths[start].sends.is_some() {
+            continue;
+        }
+        while start > 0
+            && paths[start].parent == Some(start - 1)
+            && inputs[start - 1] == 1
+            && paths[start - 1].sends.is_none()
+        {
+            start -= 1;
+        }
+        if paths[start..end].iter().any(|path| path.insert > 0) {
+            ranges.push(start..end);
+        }
+    }
+    ranges
 }
 
 impl Alignment {
@@ -191,6 +251,8 @@ impl Alignment {
             .unwrap_or_default();
         Ok(Self {
             buses,
+            #[cfg(feature = "devices")]
+            leaves: leaves(paths),
             clock: Clock::new(history, lead),
             ..Self::default()
         })
@@ -198,6 +260,7 @@ impl Alignment {
 
     pub fn restart(&mut self, s: Status, solo: bool) {
         self.clock.written = 0;
+        self.clock.last_jump = 0;
         self.clock.jump = Jump::None;
         self.warm = if solo { 0 } else { self.clock.lead };
         self.ahead = (self.warm > 0).then_some(Status { ring: true, ..s });
@@ -237,11 +300,12 @@ struct Stamp {
     jump: Jump,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Clock {
-    history: Vec<Stamp>,
+    history: Arc<[Stamp]>,
     lead: usize,
     written: u64,
+    last_jump: u64,
     pub jump: Jump,
     start: usize,
 }
@@ -256,7 +320,8 @@ impl Clock {
                     jump: Jump::None
                 };
                 delay + MIX_FRAMES
-            ],
+            ]
+            .into(),
             lead,
             jump: Jump::None,
             ..Self::default()
@@ -265,8 +330,14 @@ impl Clock {
     pub fn record(&mut self, pos: u64, tail: bool, len: usize) {
         let n = self.history.len();
         self.start = (self.written % n as u64) as usize;
-        for i in 0..len {
-            self.history[(self.start + i) % n] = Stamp {
+        if self.jump != Jump::None {
+            self.last_jump = self.written;
+        }
+        let (prefix, suffix) = Arc::get_mut(&mut self.history)
+            .unwrap()
+            .split_at_mut(self.start);
+        for (i, slot) in suffix.iter_mut().chain(prefix).take(len).enumerate() {
+            *slot = Stamp {
                 position: if tail { pos } else { pos + i as u64 },
                 tail,
                 jump: if i == 0 { self.jump } else { Jump::None },
@@ -298,9 +369,13 @@ impl Clock {
                 }
                 Jump::None => {}
             }
-            let mut end = start + 1;
-            while end < frames.len() && at(end).jump == Jump::None {
-                end += 1;
+            let age = (lag + frames.len() - start) as u64;
+            let mut end = frames.len();
+            if age > self.written - self.last_jump {
+                end = start + 1;
+                while end < frames.len() && at(end).jump == Jump::None {
+                    end += 1;
+                }
             }
             let data = &mut frames[start..end];
             if stamp.tail {

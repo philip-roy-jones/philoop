@@ -38,7 +38,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
     }
 }
 
-fn heap_calls(f: impl FnOnce()) -> usize {
+pub(crate) fn heap_calls(f: impl FnOnce()) -> usize {
     let before = HEAP_CALLS.get();
     f();
     HEAP_CALLS.get().wrapping_sub(before)

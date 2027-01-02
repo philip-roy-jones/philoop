@@ -317,7 +317,30 @@ pub(super) struct Panel {
     selected: Option<(String, u64)>,
     armed: bool,
     reveal: bool,
-    displayed_digest: String,
+    displayed_revision: u64,
+}
+
+#[test]
+fn previewing_a_saved_curve_retires_only_its_own_draft() -> anyhow::Result<()> {
+    let score = json!({
+        "tracks":{"loop":{"kind":"audio","name":"Loop","position":0}},
+        "playlist":{}
+    });
+    let clock = philoop_music::Clock::new(48000, u64::MAX, &score)?;
+    let view = philoop::PlaylistView::new(&clock, &score)?;
+    let mut pages = Pages::new(score, clock, view)?;
+    let mut panel = Panel::default();
+    panel.sync(&pages);
+    panel.draft(&pages, "loop/gain");
+    panel.draft(&pages, "loop/pan");
+    let (preview, _) = pages.project(&[json!({
+        "path":["playlist","automation"],"value":{"loop":{"gain":{"points":[[0,0.8]]}}}
+    })])?;
+    panel.sync(&preview);
+    assert!(!panel.drafts.contains_key("loop/gain"));
+    assert!(panel.drafts.contains_key("loop/pan"));
+    assert_eq!(preview.view.picker.automation, ["automation:loop/gain"]);
+    Ok(())
 }
 
 impl Panel {
@@ -325,11 +348,11 @@ impl Panel {
         self.drag = None;
     }
 
-    fn sync(&mut self, s: &Song, d: &Pages) {
-        if !s.digest.is_empty() && self.displayed_digest == s.digest {
+    fn sync(&mut self, d: &Pages) {
+        if self.displayed_revision == d.picker_revision {
             return;
         }
-        self.displayed_digest.clone_from(&s.digest);
+        self.displayed_revision = d.picker_revision;
         self.targets.clear();
         self.drafts.retain(|row, _| {
             row.split_once('/').is_some_and(|(id, parameter)| {
@@ -455,10 +478,10 @@ impl Studio {
         graph.show(self, ui, s, lane, &response, interactive);
     }
 
-    pub(super) fn sync_automation(&mut self, s: &Song, d: &Pages) {
+    pub(super) fn sync_automation(&mut self, d: &Pages) {
         let st = &mut self.editor.playlist;
         let panel = &mut st.automation;
-        panel.sync(s, d);
+        panel.sync(d);
         if let Some(id) = panel.added.take_if(|id| d.playlist.curves.contains_key(id)) {
             panel.reveal("", &id);
             st.rack.arm_curve(Some(format!("/{id}")));

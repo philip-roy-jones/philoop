@@ -829,13 +829,13 @@ impl Studio {
             if cancel && holding {
                 self.cancel_preview();
             }
-            if !cancel && connection.bridge.ready && !self.pending() && (self.gesture.is_none() || holding) {
+            if !cancel && connection.bridge.ready && self.can_queue_edit() && (self.gesture.is_none() || holding) {
                 self.webview_automation(d, target, &bundle.manifest, connection);
             }
             let bridge = &mut connection.bridge;
             let pin = &connection.pin;
             let mut params = target.editor_params(d, &bundle.manifest, self.position_tick(d));
-            if !cancel && bridge.ready && bridge.held.is_empty() && self.gesture.is_none() && !self.pending() {
+            if !cancel && bridge.ready && bridge.held.is_empty() && self.gesture.is_none() && self.can_queue_edit() {
                 let mut changes = std::mem::take(&mut bridge.changes);
                 changes.retain(|key, value| {
                     connection.last.remove(key);
@@ -889,7 +889,7 @@ impl Studio {
                 return true;
             }
             if self.playing() {
-                if self.gesture.is_none() && !self.pending() {
+                if self.gesture.is_none() && self.can_queue_edit() {
                     for (key, &preview) in &bridge.preview {
                         feedback.preview(effect, id, pin, key, preview);
                     }

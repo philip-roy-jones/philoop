@@ -29,6 +29,10 @@ impl Studio {
         self.pages.saves.active() || self.control.as_ref().is_some_and(Control::busy)
     }
 
+    pub(crate) fn can_queue_edit(&self) -> bool {
+        !self.pending() || self.pages.saves.live()
+    }
+
     pub(crate) fn panic_stop(&mut self) {
         self.abort();
         self.stop();
@@ -201,11 +205,20 @@ impl Studio {
             .playback_error
             .as_ref()
             .is_some_and(|(at, _)| interrupted(*at));
-        let moved = update.serial >= control.moved;
+        let mut moved = update.serial >= control.play_serial;
+        if let Some((at, cmd)) = update.deferred_play {
+            if moved && at == epoch {
+                self.await_committed_play(cmd);
+                moved = false;
+            }
+        }
         if generation_changed && (!following || update.error.is_some()) {
             self.abort();
         }
-        if (failed || (generation_changed && !current)) && self.playing() && !self.play_pending() {
+        if (failed || (generation_changed && !current && moved))
+            && self.playing()
+            && !self.play_pending()
+        {
             self.stop();
         }
         if disconnected {

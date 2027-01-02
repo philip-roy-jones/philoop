@@ -656,7 +656,7 @@ impl Studio {
         else {
             return;
         };
-        let enabled = !self.pending() && self.gesture.is_none() && !self.editing_paused();
+        let enabled = self.can_queue_edit() && self.gesture.is_none() && !self.editing_paused();
         let mute = parameter == Strip::Mute.key();
         if let Some(id) = d.playlist.linked_curve(track, parameter) {
             let label = if mute {

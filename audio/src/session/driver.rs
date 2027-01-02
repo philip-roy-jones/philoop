@@ -308,6 +308,15 @@ fn fault_published_during_snapshot_retries_all_fields() {
     });
 }
 
+/// Reserve at most a small fraction of each block for the final clock
+/// check. Long periods still wake often enough to observe shutdown.
+fn sleep_for(period: Duration, remaining: Duration) -> Duration {
+    let margin = (period / 32).min(Duration::from_micros(80));
+    remaining
+        .saturating_sub(margin)
+        .min(Duration::from_millis(5))
+}
+
 pub(super) fn paced(
     rate: u32,
     block: usize,
@@ -321,6 +330,12 @@ pub(super) fn paced(
             let _guard = scopeguard::guard((), |_| feedback.failed.store(true, SeqCst));
             let mut out = vec![[0.; 2]; block];
             let period = Duration::from_secs_f64(block as f64 / rate as f64);
+            #[cfg(feature = "devices")]
+            let _priority = {
+                let guard = bridge::promote(block, rate);
+                engine.state.realtime = guard.is_some();
+                guard
+            };
             let mut deadline = Instant::now();
             let mut pace = Pacing::default();
             while !feedback.quit.load(SeqCst) {
@@ -329,10 +344,9 @@ pub(super) fn paced(
                     if left.is_zero() {
                         break;
                     }
-                    if left > Duration::from_micros(450) {
-                        thread::sleep(
-                            (left - Duration::from_micros(400)).min(Duration::from_millis(5)),
-                        );
+                    let wait = sleep_for(period, left);
+                    if !wait.is_zero() {
+                        thread::sleep(wait);
                         if feedback.quit.load(SeqCst) {
                             return;
                         }
@@ -362,6 +376,21 @@ pub(super) fn paced(
                 engine.take_peaks(|bus, peak| feedback.peaks.add(bus, peak));
             }
         })?)
+}
+
+#[test]
+fn short_audio_periods_still_sleep_and_long_waits_observe_shutdown() {
+    for micros in [3, 32, 125, 400, 1333, 2667, 5000] {
+        let period = Duration::from_micros(micros);
+        let slept = sleep_for(period, period);
+        assert!(slept >= period - period / 32);
+        assert!(period - slept <= Duration::from_micros(80));
+        assert!(sleep_for(period, period - slept).is_zero());
+    }
+    assert_eq!(
+        sleep_for(Duration::from_secs(1), Duration::from_secs(1)),
+        Duration::from_millis(5)
+    );
 }
 
 #[test]

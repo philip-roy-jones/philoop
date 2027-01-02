@@ -1,5 +1,5 @@
 use super::*;
-use music::playlist::{EqBand, Kind, PanLaw, Pattern, Picker, Playlist};
+use music::playlist::{EqBand, Kind, Note, PanLaw, Pattern, Picker, Playlist};
 use philoop_engine::Wave;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -10,6 +10,29 @@ struct Peaks {
     bins: Vec<f32>,
 }
 impl Peaks {
+    /// The workspace verifies the file pins before projection. Keep at most
+    /// 128 thumbnails on the authoring thread, with 4096 bins each.
+    fn pinned(root: &Path, name: &str, files: &Value) -> Option<Arc<Self>> {
+        use std::{cell::RefCell, collections::VecDeque};
+        thread_local! {
+            static WAVES: RefCell<VecDeque<(String, Arc<Peaks>)>> = const { RefCell::new(VecDeque::new()) };
+        }
+        let Some(pin) = files[name].as_str() else {
+            return Self::read(root, name).ok().map(Arc::new);
+        };
+        WAVES.with_borrow_mut(|waves| {
+            let entry = if let Some(at) = waves.iter().position(|(key, _)| key == pin) {
+                waves.remove(at)?
+            } else {
+                (pin.to_owned(), Arc::new(Self::read(root, name).ok()?))
+            };
+            let peaks = entry.1.clone();
+            waves.push_front(entry);
+            waves.truncate(128);
+            Some(peaks)
+        })
+    }
+
     fn read(root: &Path, name: &str) -> Result<Self> {
         let p = root.join(name).canonicalize()?;
         ensure!(p.starts_with(root), "Outside song");
@@ -70,7 +93,33 @@ impl Peaks {
     }
 }
 
+pub fn display_bpm(score: &Value) -> String {
+    score["tempo"][0][1]
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            if score["tempo"].is_null() {
+                "120".into()
+            } else {
+                score["tempo"][0][1].to_string()
+            }
+        })
+}
+
 pub fn song(path: &Path, view: &Value) -> Result<Value> {
+    project_song(path, view, None)
+}
+
+pub struct Drawing {
+    pub playlist: Playlist,
+    pub view: PlaylistView,
+}
+
+pub(super) fn project_song(
+    path: &Path,
+    view: &Value,
+    drawing: Option<&mut Option<Drawing>>,
+) -> Result<Value> {
     let score = &view["score"];
     let frames = view["frames"].as_u64().context("Missing frames")?;
     let rate = view["rate"].as_u64().context("Missing rate")? as u32;
@@ -168,7 +217,7 @@ pub fn song(path: &Path, view: &Value) -> Result<Value> {
         let file = field(&score["takes"], name)?;
         let peaks = waves
             .entry(file)
-            .or_insert_with(|| Peaks::read(path.parent().unwrap(), file).ok())
+            .or_insert_with(|| Peaks::pinned(path.parent().unwrap(), file, &view["files"]))
             .as_ref();
         let source_rate = peaks.map_or(0, |p| p.rate);
         let wave = peaks
@@ -182,19 +231,12 @@ pub fn song(path: &Path, view: &Value) -> Result<Value> {
     }
     let automated = philoop_music::automated_tempo(score)?;
     let grid_tempo = automated.as_ref().unwrap_or(&score["tempo"]);
-    let bpm = score["tempo"][0][1]
-        .as_str()
-        .map(str::to_owned)
-        .unwrap_or_else(|| {
-            if score["tempo"].is_null() {
-                "120".into()
-            } else {
-                score["tempo"][0][1].to_string()
-            }
-        });
+    let bpm = display_bpm(score);
     let pages = if playlist {
-        let mut data = json!({"score":{"playlist":score["playlist"],"tracks":score["tracks"],"regions":score["regions"],"clips":score["clips"]},
-            "clock":[rate, u64::MAX, grid_tempo]});
+        let mut data = json!({"score":{}, "clock":[rate, u64::MAX, grid_tempo]});
+        for key in ["playlist", "tracks", "regions", "clips"] {
+            data["score"][key] = score[key].clone();
+        }
         for key in ["meter", "tempo", "takes"] {
             if let Some(v) = score.get(key) {
                 data["score"][key] = v.clone();
@@ -243,16 +285,17 @@ pub fn song(path: &Path, view: &Value) -> Result<Value> {
                 }
             }
         }
-        let mut projection = PlaylistView::new(&clock, &data["score"])?;
+        let list = Playlist::read(&data["score"])?;
+        let mut projection = PlaylistView::from_playlist(&clock, &data["score"], &list, None)?;
         let root = path.parent().unwrap();
-        if let Ok(list) = Playlist::read(score) {
+        {
             for (id, source) in &list.audio_sources {
                 let Some(file) = score["takes"][&source.take].as_str() else {
                     continue;
                 };
                 if let Some(peaks) = waves
                     .entry(file)
-                    .or_insert_with(|| Peaks::read(root, file).ok())
+                    .or_insert_with(|| Peaks::pinned(root, file, &view["files"]))
                     .as_ref()
                 {
                     projection.audio_waves.insert(
@@ -270,7 +313,7 @@ pub fn song(path: &Path, view: &Value) -> Result<Value> {
                         let file = score["takes"][take].as_str().unwrap_or_default();
                         let peaks = waves
                             .entry(file)
-                            .or_insert_with(|| Peaks::read(root, file).ok())
+                            .or_insert_with(|| Peaks::pinned(root, file, &view["files"]))
                             .as_ref();
                         if let Some(p) = peaks {
                             projection.sampler_waves.insert(
@@ -306,26 +349,33 @@ pub fn song(path: &Path, view: &Value) -> Result<Value> {
             if let Some(file) = score["takes"][&ac.take].as_str() {
                 let peaks = waves
                     .entry(file)
-                    .or_insert_with(|| Peaks::read(root, file).ok())
+                    .or_insert_with(|| Peaks::pinned(root, file, &view["files"]))
                     .as_ref();
                 ac.source_frames = peaks.map_or(0, |p| p.len as u64);
                 ac.source_rate = peaks.map_or(0, |p| p.rate as u32);
             }
         }
-        for (key, value) in serde_json::to_value(projection)?
-            .as_object()
-            .context("Playlist projection")?
-        {
-            data[key] = value.clone();
+        if let Some(output) = drawing {
+            *output = Some(Drawing {
+                playlist: list,
+                view: projection,
+            });
+        } else {
+            let Value::Object(fields) = serde_json::to_value(projection)? else {
+                bail!("Expected Playlist projection");
+            };
+            data.as_object_mut().unwrap().extend(fields);
         }
         data
     } else {
         Value::Null
     };
-    Ok(
-        json!({"pages":pages,"token":view["token"],"digest":view["digest"],"workspace":path,"title":path.file_stem().unwrap().to_string_lossy(),
-        "undo":false,"redo":false,"frames":frames,"room":room,"horizon":horizon,"rate":rate,"bpm":bpm,"meter":meter,"grid":[rate, horizon, grid_tempo],"tracks":tracks,"regions":regions}),
-    )
+    let mut song = json!({"token":view["token"],"digest":view["digest"],"workspace":path,"title":path.file_stem().unwrap().to_string_lossy(),
+        "undo":false,"redo":false,"frames":frames,"room":room,"horizon":horizon,"rate":rate,"bpm":bpm,"meter":meter,"grid":[rate, horizon, grid_tempo]});
+    song["pages"] = pages;
+    song["tracks"] = Value::Array(tracks);
+    song["regions"] = Value::Array(regions);
+    Ok(song)
 }
 
 fn track_name(score: &Value, id: &str, playlist: bool) -> String {
@@ -337,15 +387,50 @@ fn track_name(score: &Value, id: &str, playlist: bool) -> String {
     }
 }
 
-fn room(clock: &music::Clock, frames: u64, meter: music::Meter) -> Result<u64> {
-    let bar = |n: u64| {
-        clock.position(&json!({"beat":format!("{}/{}", n * meter.bar(), music::playlist::PPQ)}))
-    };
-    let mut bars = 0;
-    while bar(bars)? < frames {
-        bars += 1;
+pub fn room(clock: &music::Clock, frames: u64, meter: music::Meter) -> Result<u64> {
+    let bar =
+        |n: u64| clock.tick_frame(n.checked_mul(meter.bar()).context("Timeline is too long")?);
+    let before_end = |n| bar(n).is_ok_and(|at| at < frames);
+    let mut low = 8;
+    let mut high = 8;
+    while before_end(high) {
+        low = high + 1;
+        high *= 2;
     }
-    bar((bars + 8).max(16))
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if before_end(middle) {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    bar(low + 8)
+}
+
+#[test]
+fn room_keeps_eight_spare_bars_across_rounded_tempo_boundaries() -> Result<()> {
+    let clock = music::Clock::new(
+        44100,
+        u64::MAX,
+        &json!({"tempo":[[0,137.25],["49/3",99.5]]}),
+    )?;
+    for meter in [music::Meter::default(), music::Meter::try_from([7, 8])?] {
+        let bar = |n: u64| {
+            clock
+                .position(&json!({"beat": format!("{}/{}", n * meter.bar(), music::playlist::PPQ)}))
+        };
+        assert_eq!(room(&clock, 0, meter)?, bar(16)?);
+        for n in [7, 8, 9, 16, 17, 1024, 250_001] {
+            let end = bar(n)?;
+            for frames in [end - 1, end, end + 1] {
+                let count = n + u64::from(frames > end);
+                assert_eq!(room(&clock, frames, meter)?, bar(count.max(8) + 8)?);
+            }
+        }
+    }
+    assert!(room(&clock, u64::MAX, music::Meter::default()).is_err());
+    Ok(())
 }
 
 /// One fixed FX slot (`0..25`) on a mixer strip.
@@ -380,6 +465,14 @@ pub struct Strip {
     pub effects: Vec<(String, String)>,
     /// Source track IDs connected directly to this strip, in track order.
     pub inputs: Vec<String>,
+}
+
+impl Strip {
+    pub fn update_levels(&mut self, row: &Value) {
+        self.gain = row["gain"].as_f64().unwrap_or(1.);
+        self.pan = row["pan"].as_f64().unwrap_or(0.);
+        self.mute = row["mute"] == true;
+    }
 }
 
 /// The instrument of an instrument track.
@@ -506,22 +599,25 @@ pub struct MidiClip {
 
 impl MidiClip {
     fn from_pattern(id: &str, pattern_id: &str, pattern: &Pattern, track: &str) -> Self {
-        let mut instruments = Vec::new();
-        let mut notes = 0;
-        for (instrument, part) in pattern.instruments(track) {
-            instruments.push(instrument.to_owned());
-            notes += part.len();
-        }
-        Self {
+        let mut clip = Self {
             id: id.into(),
             track: track.into(),
-            instruments,
             parts: pattern.parts.keys().cloned().collect(),
             pattern: pattern_id.into(),
             name: pattern.name.clone(),
             color: pattern.color.clone(),
-            notes,
             ..Default::default()
+        };
+        clip.count_notes(pattern);
+        clip
+    }
+
+    fn count_notes(&mut self, pattern: &Pattern) {
+        self.instruments.clear();
+        self.notes = 0;
+        for (instrument, part) in pattern.instruments(&self.track) {
+            self.instruments.push(instrument.to_owned());
+            self.notes += part.len();
         }
     }
 }
@@ -634,7 +730,192 @@ fn instrument(score: &Value, list: &Playlist, id: &str) -> InstrumentView {
     }
 }
 
+fn miniature_ticks<'a>(
+    pattern: &'a Pattern,
+    clip: &'a MidiClip,
+) -> impl Iterator<Item = (u64, u64, u8)> + 'a {
+    let end = clip.offset.saturating_add(clip.length);
+    pattern
+        .all_notes()
+        .filter(move |n| !n.mute && n.tick >= clip.offset && n.tick < end)
+        .map(move |n| {
+            let start = clip.tick + (n.tick - clip.offset);
+            let stop = start
+                .saturating_add(n.duration)
+                .min(clip.tick + clip.length);
+            (start, stop, n.pitch)
+        })
+}
+
 impl PlaylistView {
+    fn draw(&mut self, clock: &music::Clock, clip: &MidiClip, pattern: &Pattern) -> Result<()> {
+        let end = clip
+            .tick
+            .checked_add(clip.length)
+            .context("Clip position overflow")?;
+        self.bounds.insert(
+            clip.id.clone(),
+            [clock.tick_frame(clip.tick)?, clock.tick_frame(end)?],
+        );
+        let mut rows = Vec::new();
+        for (a, b, pitch) in miniature_ticks(pattern, clip) {
+            rows.push((clock.tick_frame(a)?, clock.tick_frame(b)?, pitch));
+        }
+        self.miniatures.insert(clip.id.clone(), rows);
+        Ok(())
+    }
+
+    /// Piano-roll edits and their reversals can replace whole notes or
+    /// individual fields. Routing and part creation use the full projection.
+    pub fn preview_notes(
+        &mut self,
+        clock: &music::Clock,
+        score: &mut Value,
+        list: &mut Playlist,
+        edits: &[Value],
+    ) -> Result<Option<Vec<Value>>> {
+        let Some(before) = music::note_rows(score, edits) else {
+            return Ok(None);
+        };
+        let path = edits[0]["path"].as_array().unwrap();
+        let event = if path[3] == "parts" { 5 } else { 4 };
+        let parent = &path[..event];
+        let mut keys = std::collections::BTreeSet::new();
+        for edit in edits {
+            let path = edit["path"].as_array().unwrap();
+            if !path.starts_with(parent) {
+                return Ok(None);
+            }
+            keys.insert(path[event].as_str().unwrap());
+        }
+        let mut next = music::project_edits(&before, edits)?;
+        let inverse = music::difference(&next, &before);
+        let mut proposed = &mut next;
+        for key in parent {
+            proposed = &mut proposed[key.as_str().unwrap()];
+        }
+        let proposed = proposed.as_object_mut().context("Missing notes")?;
+        let id = path[2].as_str().unwrap();
+        let Some(pattern) = list.patterns.get(id) else {
+            return Ok(None);
+        };
+        let part = match &parent[3..] {
+            [kind] if kind == "events" => None,
+            [kind, track] if kind == "parts" => track.as_str(),
+            _ => return Ok(None),
+        };
+        let events = match part {
+            Some(track) => pattern.parts.get(track).context("Missing note part")?,
+            None => &pattern.events,
+        };
+        let mut timing = false;
+        let mut repitch = false;
+        let mut changes = Vec::new();
+        for &key in &keys {
+            let next = proposed.get(key).map(Note::deserialize).transpose()?;
+            match (events.get(key), &next) {
+                (Some(old), Some(new)) => {
+                    timing |= old.tick != new.tick
+                        || old.duration != new.duration
+                        || old.mute != new.mute;
+                    repitch |= old.pitch != new.pitch;
+                }
+                (None, None) => continue,
+                _ => timing = true,
+            }
+            changes.push((key, next));
+        }
+        let bar = music::Meter::read(score)?.bar();
+        let Some(raw) = parent
+            .iter()
+            .try_fold(score, |row, key| row.get_mut(key.as_str()?))
+            .and_then(Value::as_object_mut)
+        else {
+            return Ok(None);
+        };
+        let empty = pattern.events.is_empty();
+        let mut swap = |pattern: &mut Pattern| {
+            let rows = match part {
+                Some(track) => pattern.parts.get_mut(track).unwrap(),
+                None => &mut pattern.events,
+            };
+            for (key, next) in &mut changes {
+                *next = match next.take() {
+                    Some(note) => rows.insert((*key).to_owned(), note),
+                    None => rows.remove(*key),
+                };
+            }
+        };
+        swap(list.patterns.get_mut(id).unwrap());
+        if timing {
+            let changed = &list.patterns[id];
+            if changed.events.is_empty() != empty
+                && (!changed.parts.is_empty()
+                    || list.patterns.values().any(|p| p.outputs.is_some()))
+            {
+                swap(list.patterns.get_mut(id).unwrap());
+                return Ok(None);
+            }
+            if let Err(error) = self.redraw_pattern(clock, list, id, bar) {
+                swap(list.patterns.get_mut(id).unwrap());
+                return Err(error);
+            }
+        } else if repitch {
+            for clip in self.clips.iter().filter(|c| c.pattern == id) {
+                let notes = miniature_ticks(&list.patterns[id], clip);
+                if let Some(rows) = self.miniatures.get_mut(&clip.id) {
+                    for (row, (_, _, pitch)) in rows.iter_mut().zip(notes) {
+                        row.2 = pitch;
+                    }
+                }
+            }
+        }
+        for key in keys {
+            if let Some(value) = proposed.remove(key) {
+                raw.insert(key.to_owned(), value);
+            } else {
+                raw.remove(key);
+            }
+        }
+        Ok(Some(inverse))
+    }
+
+    /// Stage all linked placements before replacing the drawings, so failed
+    /// clock conversions only need to restore the edited notes.
+    fn redraw_pattern(
+        &mut self,
+        clock: &music::Clock,
+        list: &Playlist,
+        id: &str,
+        bar: u64,
+    ) -> Result<()> {
+        let changed = &list.patterns[id];
+        let mut redraw = Self::default();
+        let mut clips = Vec::new();
+        for (i, clip) in self
+            .clips
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.pattern == id)
+        {
+            let mut next = clip.clone();
+            next.length = list.placements[&clip.id].span_ticks(changed, bar);
+            next.count_notes(changed);
+            redraw.draw(clock, &next, changed)?;
+            clips.push((i, next));
+        }
+        for (i, next) in clips {
+            self.clips[i] = next;
+        }
+        self.bounds.extend(redraw.bounds);
+        self.miniatures.extend(redraw.miniatures);
+        for clip in self.unplaced.iter_mut().filter(|c| c.pattern == id) {
+            clip.length = changed.length(bar);
+            clip.count_notes(changed);
+        }
+        Ok(())
+    }
+
     /// All MIDI editor targets, including patterns outside the timeline.
     pub fn midi_clips(&self) -> impl Iterator<Item = &MidiClip> {
         self.clips.iter().chain(&self.unplaced)
@@ -653,7 +934,17 @@ impl PlaylistView {
 
     /// Use the same exact beat boundaries for drafts and saved projections.
     pub fn new(clock: &music::Clock, score: &Value) -> Result<Self> {
-        let list = Playlist::read(score)?;
+        Self::from_playlist(clock, score, &Playlist::read(score)?, None)
+    }
+
+    /// Reuse the layout of unchanged placements when their patterns, meter
+    /// and clock are unchanged. Transfer the drawings only after validation.
+    pub fn from_playlist(
+        clock: &music::Clock,
+        score: &Value,
+        list: &Playlist,
+        previous: Option<&mut Self>,
+    ) -> Result<Self> {
         let bar = music::Meter::read(score)?.bar();
         let tree = music::playlist::track_tree(score)?;
         let index: HashMap<&str, usize> = tree
@@ -699,10 +990,7 @@ impl PlaylistView {
                     })
                 })
                 .collect();
-            Strip {
-                gain: row["gain"].as_f64().unwrap_or(1.),
-                pan: row["pan"].as_f64().unwrap_or(0.),
-                mute: row["mute"] == true,
+            let mut strip = Strip {
                 color: row["color"].as_str().map(str::to_owned),
                 fx_enabled: row["fx_enabled"] != false,
                 stereo_sep: row["stereo_sep"].as_f64().unwrap_or(0.),
@@ -713,7 +1001,10 @@ impl PlaylistView {
                 slots,
                 effects,
                 inputs: inputs.into_iter().map(str::to_owned).collect(),
-            }
+                ..Default::default()
+            };
+            strip.update_levels(row);
+            strip
         };
         let mut view = Self {
             playlist_order: list.playlist_order(&tree),
@@ -752,7 +1043,7 @@ impl PlaylistView {
                 parent: row.parent.clone(),
                 folded: t.folded,
                 members: row.members,
-                instrument: (t.kind == Kind::Instrument).then(|| instrument(score, &list, id)),
+                instrument: (t.kind == Kind::Instrument).then(|| instrument(score, list, id)),
                 solo: t.solo,
                 heard: !silenced.contains(id),
                 outputs,
@@ -763,21 +1054,17 @@ impl PlaylistView {
                 strip: strip(id),
             });
         }
-        let rows: HashMap<&str, usize> = view
-            .playlist_order
+        let prior: HashMap<_, _> = previous
             .iter()
-            .enumerate()
-            .map(|(i, id)| (id.as_str(), i))
+            .flat_map(|old| old.midi_clips())
+            .map(|clip| (clip.id.as_str(), clip))
             .collect();
-        let place = |id: &str| rows.get(id).copied().unwrap_or(usize::MAX);
-        let mut boundaries = HashMap::new();
-        let mut at = |tick: u64| -> Result<u64> {
-            if let std::collections::hash_map::Entry::Vacant(row) = boundaries.entry(tick) {
-                row.insert(clock.position(&json!({"beat":music::playlist::beat(tick)}))?);
-            }
-            Ok(boundaries[&tick])
-        };
         let mut routing_instruments = HashMap::new();
+        let mut placements = HashMap::new();
+        for p in list.placements.values() {
+            *placements.entry(p.pattern.as_str()).or_insert(0usize) += 1;
+        }
+        let mut spans = HashMap::new();
         for (id, p) in &list.placements {
             let pattern = list
                 .patterns
@@ -786,37 +1073,41 @@ impl PlaylistView {
             routing_instruments
                 .entry(p.pattern.as_str())
                 .or_insert_with(|| p.routing_instrument(pattern));
-            let length = p.span_ticks(pattern, bar);
-            let end = p
-                .tick
-                .checked_add(length)
-                .context("Clip position overflow")?;
-            view.bounds.insert(id.clone(), [at(p.tick)?, at(end)?]);
-            let win_end = p.offset.saturating_add(length);
-            let mut miniatures = Vec::new();
-            for note in pattern.all_notes() {
-                if note.mute || note.tick < p.offset || note.tick >= win_end {
-                    continue;
-                }
-                let start = p
-                    .tick
-                    .checked_add(note.tick - p.offset)
-                    .context("Event position overflow")?;
-                let stop = start.saturating_add(note.duration).min(end);
-                miniatures.push((at(start)?, at(stop)?, note.pitch));
-            }
-            view.miniatures.insert(id.clone(), miniatures);
-            view.clips.push(MidiClip {
+            let same_span = prior.get(id.as_str()).filter(|old| {
+                old.pattern == p.pattern
+                    && old.offset == p.offset
+                    && old.length_override == p.length
+            });
+            let length = same_span.map_or_else(
+                || {
+                    *spans
+                        .entry((p.pattern.as_str(), p.offset, p.length))
+                        .or_insert_with(|| p.span_ticks(pattern, bar))
+                },
+                |old| old.length,
+            );
+            let clip = MidiClip {
                 tick: p.tick,
                 length,
                 offset: p.offset,
                 length_override: p.length,
                 mute: p.mute,
                 group: p.group.clone(),
-                linked: list.linked(id),
+                linked: placements[p.pattern.as_str()] > 1,
                 ..MidiClip::from_pattern(id, &p.pattern, pattern, &p.track)
-            });
+            };
+            if same_span.is_none_or(|old| old.tick != p.tick) {
+                view.draw(clock, &clip, pattern)?;
+            }
+            view.clips.push(clip);
         }
+        let rows: HashMap<&str, usize> = view
+            .playlist_order
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (id.as_str(), i))
+            .collect();
+        let place = |id: &str| rows.get(id).copied().unwrap_or(usize::MAX);
         view.clips.sort_by(|a, b| {
             (place(&a.track), a.tick, &a.id).cmp(&(place(&b.track), b.tick, &b.id))
         });
@@ -827,9 +1118,12 @@ impl PlaylistView {
                 continue;
             };
             entry.insert(pattern.routing_instrument(&pattern.track));
+            let key = format!("midi/{id}");
             view.unplaced.push(MidiClip {
-                length: pattern.length(bar),
-                ..MidiClip::from_pattern(&format!("midi/{id}"), id, pattern, &pattern.track)
+                length: prior
+                    .get(key.as_str())
+                    .map_or_else(|| pattern.length(bar), |old| old.length),
+                ..MidiClip::from_pattern(&key, id, pattern, &pattern.track)
             });
         }
         for clip in view.clips.iter().chain(&view.unplaced) {
@@ -860,7 +1154,7 @@ impl PlaylistView {
             view.markers.push(Marker {
                 name: name.clone(),
                 tick,
-                frame: at(tick)?,
+                frame: clock.tick_frame(tick)?,
             });
         }
         view.markers
@@ -888,6 +1182,15 @@ impl PlaylistView {
         view.audio.sort_by(|a, b| {
             (place(&a.track), a.start, &a.id).cmp(&(place(&b.track), b.start, &b.id))
         });
+        if let Some(old) = previous {
+            for clip in &view.clips {
+                if !view.bounds.contains_key(&clip.id) {
+                    view.bounds.insert(clip.id.clone(), old.bounds[&clip.id]);
+                    view.miniatures
+                        .insert(clip.id.clone(), old.miniatures.remove(&clip.id).unwrap());
+                }
+            }
+        }
         Ok(view)
     }
 }
@@ -937,6 +1240,23 @@ fn display_matches_source_boundaries_and_reverse() {
         &peaks.cut(&json!({"speed":-1,"offset":2}), 640, 48000)[..4],
         &[1., 0.5, 0.25, 0.]
     );
+}
+
+#[test]
+fn peaks_follow_the_verified_recording_across_repeated_edits_and_replacement() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let file = root.join("hit.wav");
+    let read = || -> Result<Arc<Peaks>> {
+        let pins = json!({"hit.wav":philoop_engine::batch::sha(&file)?});
+        Peaks::pinned(&root, "hit.wav", &pins).context("missing peaks")
+    };
+    fs::write(&file, listen::wav(48000, &[[0.; 2]; 64], false)?)?;
+    let first = read()?;
+    assert!(Arc::ptr_eq(&first, &read()?));
+    fs::write(&file, listen::wav(48000, &[[0.5; 2]; 64], false)?)?;
+    assert_ne!(first.bins, read()?.bins);
+    Ok(())
 }
 
 #[test]
@@ -1022,6 +1342,121 @@ fn routing_projects_every_cable_at_both_ends_and_preserves_disconnected_tracks()
     assert_eq!(row("delay").strip.inputs, ["keys"]);
     assert_eq!(view.master.inputs, ["keys", "room", "delay"]);
     assert!(row("loop").outputs.is_empty());
+    Ok(())
+}
+
+#[test]
+fn changing_the_last_note_of_a_routed_pattern_requires_a_fresh_mixer() -> Result<()> {
+    let mut score = json!({
+        "tempo":[[0,120]],
+        "tracks":{
+            "keys":{"kind":"instrument","name":"Keys","position":0},
+            "bus":{"kind":"bus","name":"Bus","position":1}
+        },
+        "playlist":{
+            "samplers":{"keys":{}},
+            "patterns":{"riff":{"name":"Riff","outputs":{"bus":1.0},
+                "events":{"hit":{"tick":0,"duration":240,"pitch":60,"velocity":90}}}},
+            "placements":{"one":{"pattern":"riff","tick":0,"track":"keys"}}
+        }
+    });
+    let clock = music::Clock::new(48000, u64::MAX, &score)?;
+    let mut view = PlaylistView::new(&clock, &score)?;
+    let mut list = Playlist::read(&score)?;
+    let remove = json!({"path":["playlist","patterns","riff","events","hit"]});
+    let before = score.clone();
+    assert!(view
+        .preview_notes(&clock, &mut score, &mut list, &[remove])?
+        .is_none());
+    assert_eq!(score, before);
+    assert_eq!(list, Playlist::read(&score)?);
+    assert_eq!(view, PlaylistView::new(&clock, &score)?);
+    Ok(())
+}
+
+#[test]
+fn note_previews_match_a_fresh_projection_for_linked_and_trimmed_parts() -> Result<()> {
+    let note = |tick, pitch, velocity| json!({"tick":tick,"duration":240,"pitch":pitch,"velocity":velocity});
+    let mut score = json!({
+        "tempo":[[0,120],[4,240]],
+        "tracks":{
+            "keys":{"kind":"instrument","name":"Keys","position":0},
+            "bass":{"kind":"instrument","name":"Bass","position":1}
+        },
+        "playlist":{
+            "samplers":{"keys":{},"bass":{}},
+            "patterns":{"riff":{
+                "name":"Riff","events":{"hit":note(0,60,90),"end":note(960,61,95)},
+                "parts":{"bass":{"hit":note(480,40,80)}}
+            }},
+            "placements":{
+                "one":{"pattern":"riff","tick":0,"track":"keys"},
+                "two":{"pattern":"riff","tick":3840,"track":"keys","offset":480,"length":360}
+            }
+        }
+    });
+    score["playlist"]["patterns"]["riff"]["events"]["hit"]["pan"] = json!(0);
+    let clock = music::Clock::new(48000, u64::MAX, &score)?;
+    let mut view = PlaylistView::new(&clock, &score)?;
+    let mut list = Playlist::read(&score)?;
+    for cmd in [
+        json!({"op":"notes","clip":"one","set":{"hit":note(0,65,90)}}),
+        json!({"op":"notes","clip":"two","instrument":"bass","set":{"hit":note(480,42,80)}}),
+        json!({"op":"notes","clip":"one","instrument":"bass","set":{"hit":note(480,42,91)}}),
+        json!({"op":"notes","clip":"one","set":{"hit":note(600,65,90)}}),
+        json!({"op":"notes","clip":"one","set":{"hit":note(600,70,90),"end":note(960,72,95)}}),
+        json!({"op":"notes","clip":"one","set":{"more":note(4800,67,80)}}),
+        json!({"op":"notes","clip":"one","set":{"end":{"tick":720,"duration":130,"pitch":72,"velocity":95,"mute":true}},"remove":["more"]}),
+        json!({"op":"notes","clip":"one","instrument":"bass","set":{"more":note(690,52,101)},"remove":["hit"]}),
+    ] {
+        let plan = ArrangementEdit::plan_with_playlist(&score, &clock, &cmd, Some(&list))?;
+        assert_eq!(
+            plan.edits,
+            ArrangementEdit::plan(&score, &clock, &cmd)?.edits
+        );
+        let before = score.clone();
+        let expected = music::project_edits(&before, &plan.edits)?;
+        let inverse = view
+            .preview_notes(&clock, &mut score, &mut list, &plan.edits)?
+            .unwrap();
+        assert_eq!(score, expected);
+        assert_eq!(music::project_edits(&score, &inverse)?, before);
+        assert_eq!(list, Playlist::read(&score)?);
+        assert_eq!(view, PlaylistView::new(&clock, &score)?);
+        let redo = view
+            .preview_notes(&clock, &mut score, &mut list, &inverse)?
+            .unwrap();
+        assert_eq!(score, before);
+        assert_eq!(list, Playlist::read(&score)?);
+        assert_eq!(view, PlaylistView::new(&clock, &score)?);
+        assert!(view
+            .preview_notes(&clock, &mut score, &mut list, &redo)?
+            .is_some());
+        assert_eq!(score, expected);
+    }
+    let before = score.clone();
+    let overflow = json!({
+        "path":["playlist","patterns","riff","events","hit","tick"],
+        "value":u64::MAX - 240
+    });
+    assert!(view
+        .preview_notes(&clock, &mut score, &mut list, &[overflow])
+        .is_err());
+    assert_eq!(score, before);
+    assert_eq!(list, Playlist::read(&score)?);
+    assert_eq!(view, PlaylistView::new(&clock, &score)?);
+    for cmd in [
+        json!({"op":"notes","clip":"one","remove":["hit","end"]}),
+        json!({"op":"notes","clip":"one","instrument":"bass","remove":["more"]}),
+    ] {
+        let plan = ArrangementEdit::plan_with_playlist(&score, &clock, &cmd, Some(&list))?;
+        assert!(view
+            .preview_notes(&clock, &mut score, &mut list, &plan.edits)?
+            .is_none());
+        assert_eq!(score, before);
+        assert_eq!(list, Playlist::read(&score)?);
+        assert_eq!(view, PlaylistView::new(&clock, &score)?);
+    }
     Ok(())
 }
 

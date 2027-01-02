@@ -98,6 +98,7 @@ pub(super) struct Bus {
     pub(super) effect: Option<Box<dyn Effect>>,
     pub(super) meter: bool,
     pub(super) peak: Stereo,
+    received: bool,
     sum: Box<[[f64; 2]; MIX_FRAMES]>,
 }
 
@@ -120,6 +121,7 @@ impl Bus {
             effect: None,
             meter: false,
             peak: [0.; 2],
+            received: false,
             sum: Box::new([[0.; 2]; MIX_FRAMES]),
         }
     }
@@ -131,11 +133,28 @@ impl Bus {
         self.wet_elapsed = self.wet_length;
     }
     pub fn add(&mut self, offset: usize, x: Stereo) {
+        self.received = true;
         self.sum[offset][0] += x[0] as f64;
         self.sum[offset][1] += x[1] as f64;
     }
+    pub fn add_block(&mut self, frames: &[Stereo]) {
+        self.received = true;
+        for (sum, x) in self.sum.iter_mut().zip(frames) {
+            sum[0] += x[0] as f64;
+            sum[1] += x[1] as f64;
+        }
+    }
+    /// Only a bus without pending ramps, inserts or delayed samples can
+    /// skip a silent block. An insert may still generate sound or tails.
+    pub fn idle(&self) -> bool {
+        !self.received
+            && self.effect.is_none()
+            && self.mix_automation.is_none()
+            && self.elapsed == self.length
+            && self.wet_elapsed == self.wet_length
+    }
     pub fn delay_hits(&mut self, delays: &mut latency::Delays, len: usize) {
-        delays.local(&mut self.sum[..len]);
+        delays.local(&mut self.sum[..len], self.received);
     }
     pub fn reset(&mut self) {
         if let Some(patch) = &mut self.mix_automation {
@@ -183,6 +202,7 @@ impl Bus {
         delays: Option<&mut latency::Delays>,
         clock: &latency::Clock,
     ) -> Result<(), (usize, Fault)> {
+        self.received = false;
         // SAFETY: Casting a finite f64 sum to stereo f32 can overflow. An insert
         //   may discard its input entirely, so validate before calling it.
         let mut len = frames.len();
@@ -216,7 +236,20 @@ impl Bus {
         if self.mix_automation.is_some() && self.effect.is_some() && len > 0 {
             self.finish_automated(pos, tail, frames, delays, clock)?;
         } else if self.wet == 1. && self.wet_elapsed == self.wet_length {
-            self.finish(frames, delays, |_, _| 1.)?;
+            if self.elapsed == self.length && self.current == [1.; 2] && !self.meter {
+                if self.effect.is_some() {
+                    if let Some(i) = frames.iter().position(|&v| !finite(v)) {
+                        len = i;
+                        result = Err((i, Fault::NonFinite));
+                    }
+                }
+                if let Some(d) = delays {
+                    d.record_dry(&self.sum[..len]);
+                }
+                self.sum[..len].fill([0.; 2]);
+            } else {
+                self.finish(frames, delays, |_, _| 1.)?;
+            }
         } else {
             self.finish(frames, delays, |bus, _| bus.advance_wet())?;
         }

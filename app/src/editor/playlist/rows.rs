@@ -4,6 +4,9 @@ use super::*;
 /// Drafts and filters never change a clip's default lane.
 #[derive(Default)]
 pub(super) struct Rows {
+    revision: u64,
+    drafts: BTreeMap<String, (u64, u64)>,
+    pub(super) items: Option<CachedItems>,
     pub(super) ids: Vec<String>,
     pub(super) number: BTreeMap<String, u16>,
     pub(super) strips: BTreeMap<String, usize>,
@@ -38,6 +41,13 @@ impl Rows {
     }
 
     pub(super) fn sync(&mut self, d: &Pages, panel: &automation::Panel) {
+        if self.revision == d.revision && self.hidden == panel.hidden && self.drafts == panel.drafts
+        {
+            return;
+        }
+        self.revision = d.revision;
+        self.drafts.clone_from(&panel.drafts);
+        self.items = None;
         self.hidden = panel.hidden;
         self.defaults.clear();
         self.ids.clear();
@@ -89,11 +99,19 @@ pub(super) fn move_card(card: &str, below: Option<&String>) -> Value {
 
 /// The edit that moves an instrument past the next one in its rack.
 pub(super) fn rack_step(d: &Pages, id: &str, down: bool) -> Option<Value> {
-    let instrument = |row: &&String| {
-        let mut tracks = d.view.tracks.iter();
-        tracks.any(|t| t.id == **row && t.kind == Kind::Instrument)
-    };
-    let rack: Vec<_> = d.view.playlist_order.iter().filter(instrument).collect();
+    let instruments: BTreeSet<_> = d
+        .view
+        .tracks
+        .iter()
+        .filter(|track| track.kind == Kind::Instrument)
+        .map(|track| &track.id)
+        .collect();
+    let rack: Vec<_> = d
+        .view
+        .playlist_order
+        .iter()
+        .filter(|row| instruments.contains(*row))
+        .collect();
     let from = rack.iter().position(|row| *row == id)?;
     let to = rack.get(if down { from + 1 } else { from.checked_sub(1)? })?;
     Some(move_instrument(d, id, to))
@@ -112,6 +130,42 @@ pub(super) fn card_step(d: &Pages, card: &str, down: bool) -> Option<Value> {
         from.checked_sub(1)?.checked_sub(1).map(|i| &tab[i])
     };
     Some(move_card(card, below))
+}
+
+#[test]
+fn layout_cache_tracks_drafts_visibility_and_reprojected_audio() -> anyhow::Result<()> {
+    let score = json!({
+        "playlist":{},
+        "tracks":{"loop":{"kind":"audio","name":"Loop","position":0}},
+        "clips":{"sample":{"track":"loop","take":"hit","span":[0,24000]}}
+    });
+    let clock = philoop_music::Clock::new(48000, u64::MAX, &score)?;
+    let view = philoop::PlaylistView::new(&clock, &score)?;
+    let mut pages = Pages::new(score, clock, view)?;
+    let mut rows = Rows::default();
+    let mut panel = automation::Panel::default();
+    let cached = || {
+        Some(CachedItems {
+            selected: Default::default(),
+            items: Default::default(),
+        })
+    };
+    rows.sync(&pages, &panel);
+    rows.items = cached();
+    rows.sync(&pages, &panel);
+    assert!(rows.items.is_some());
+    panel.drafts.insert("loop/gain".to_owned(), (0, 0));
+    rows.sync(&pages, &panel);
+    assert!(rows.items.is_none() && rows.number.contains_key("loop/gain"));
+    rows.items = cached();
+    panel.hidden = true;
+    rows.sync(&pages, &panel);
+    assert!(rows.items.is_none() && !rows.number.contains_key("loop/gain"));
+    rows.items = cached();
+    let (next, _) = pages.project(&[json!({"path":["clips","sample","row"],"value":4})])?;
+    rows.sync(&next, &panel);
+    assert!(rows.items.is_none());
+    Ok(())
 }
 
 impl Studio {

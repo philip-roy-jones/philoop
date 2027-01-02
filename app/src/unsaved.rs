@@ -31,7 +31,9 @@ impl Studio {
         let Some(song) = &self.song else {
             return false;
         };
-        self.pages.saves.active() || self.saved_digest.as_deref() != Some(song.digest.as_str())
+        self.pages.saves.active()
+            || song.checkpoint.is_some()
+            || self.saved_digest.as_deref() != Some(song.digest.as_str())
     }
 
     pub fn new_song(&mut self) {
@@ -123,6 +125,9 @@ impl Studio {
     }
 
     pub(crate) fn save_requested(&mut self) {
+        if self.pages.saves.active() && self.control.as_ref().is_some_and(|c| !c.blocked) {
+            return;
+        }
         if let Some(request) = self.save_request.take() {
             self.save_now(request);
         }
@@ -207,13 +212,18 @@ impl Studio {
     }
 
     fn submit_save(&mut self, song: &Song, path: &Path, overwrite: bool) -> std::io::Result<()> {
-        self.bridge.save(SongSave(json!({
+        let mut request = json!({
             "op": "save_song",
             "path": path,
             "overwrite": overwrite,
-            "digest": song.digest,
             "token": song.token,
-        })))
+        });
+        if let Some(stamp) = song.checkpoint {
+            request["checkpoint"] = json!(stamp);
+        } else {
+            request["digest"] = json!(song.digest);
+        }
+        self.bridge.save(SongSave(request))
     }
 
     #[cfg(test)]

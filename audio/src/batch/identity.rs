@@ -8,52 +8,93 @@ pub fn sha(path: &Path) -> Result<String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 
-fn encode(v: &Value, out: &mut String) -> Result<()> {
+fn fields_json<'a>(
+    entries: impl IntoIterator<Item = (&'a String, &'a Value)>,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    out.push(b'{');
+    for (i, (key, val)) in entries.into_iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        serde_json::to_writer(&mut *out, key)?;
+        out.push(b':');
+        encode(val, out)?;
+    }
+    out.push(b'}');
+    Ok(())
+}
+
+fn encode(v: &Value, out: &mut Vec<u8>) -> Result<()> {
     match v {
         Value::Object(map) => {
-            out.push('{');
             // EXTERNAL: A downstream crate can enable serde_json/preserve_order.
-            //   Object insertion order must never change a project digest.
-            let mut entries: Vec<_> = map.iter().collect();
-            entries.sort_unstable_by_key(|(key, _)| *key);
-            for (i, (key, val)) in entries.into_iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                out.push_str(&serde_json::to_string(key)?);
-                out.push(':');
-                encode(val, out)?;
+            //   Default maps already iterate in canonical order.
+            if map.keys().is_sorted() {
+                fields_json(map, out)?;
+            } else {
+                let mut entries: Vec<_> = map.iter().collect();
+                entries.sort_unstable_by_key(|(key, _)| *key);
+                fields_json(entries, out)?;
             }
-            out.push('}');
         }
         Value::Array(a) => {
-            out.push('[');
+            out.push(b'[');
             for (i, v) in a.iter().enumerate() {
                 if i > 0 {
-                    out.push(',');
+                    out.push(b',');
                 }
                 encode(v, out)?;
             }
-            out.push(']');
+            out.push(b']');
         }
         Value::Number(n) if n.as_str().contains(['.', 'e', 'E']) => {
             let f = n.as_f64().context("expected a finite number")?;
-            out.push_str(&serde_json::to_string(&f)?);
+            serde_json::to_writer(out, &f)?;
         }
-        _ => out.push_str(&v.to_string()),
+        Value::Number(n) => out.extend_from_slice(n.as_str().as_bytes()),
+        _ => serde_json::to_writer(out, v)?,
     }
     Ok(())
 }
 
-pub(super) fn canonical(v: &Value) -> Result<String> {
-    let mut raw = String::new();
-    encode(v, &mut raw)?;
-    Ok(raw)
+fn hash(raw: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(raw))
 }
 
 /// SHA-256 over the canonical Philoop project JSON representation.
 pub fn digest(v: &Value) -> Result<String> {
-    Ok(format!("{:x}", Sha256::digest(canonical(v)?.as_bytes())))
+    let mut raw = Vec::new();
+    encode(v, &mut raw)?;
+    Ok(hash(&raw))
+}
+
+/// Return the review and project digests, encoding their shared graph once.
+/// Timing extends both identities when present. Only the review pins files.
+pub fn project_digests(project: &Value, files: &Value, timing: &Value) -> Result<(String, String)> {
+    let mut raw = Vec::new();
+    raw.extend_from_slice(br#"{"files":"#);
+    encode(files, &mut raw)?;
+    raw.push(b',');
+    let fields = raw.len();
+    raw.extend_from_slice(br#""project":"#);
+    let start = raw.len();
+    encode(project, &mut raw)?;
+    let end = raw.len();
+    if !timing.is_null() {
+        raw.extend_from_slice(br#","timing":"#);
+        encode(timing, &mut raw)?;
+    }
+    raw.push(b'}');
+    let project_hash = if timing.is_null() {
+        hash(&raw[start..end])
+    } else {
+        let mut sha = Sha256::new();
+        sha.update(b"{");
+        sha.update(&raw[fields..]);
+        format!("{:x}", sha.finalize())
+    };
+    Ok((hash(&raw), project_hash))
 }
 
 pub(super) fn current(mut env: Value) -> Value {
@@ -135,4 +176,39 @@ pub(super) fn recipes(
         ]))?);
     }
     Ok(keys)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_bytes_preserve_numbers_escaping_and_key_order() -> Result<()> {
+        let value: Value = serde_json::from_str(
+            r#"{"z":[null,true,false,184467440737095516160,1,1.00,1e2,-0.0,0.10000000000000001],"a\"":{"ä":"a\nb","x":"\\"}}"#,
+        )?;
+        let expected = r#"{"a\"":{"x":"\\","ä":"a\nb"},"z":[null,true,false,184467440737095516160,1,1.0,100.0,-0.0,0.1]}"#;
+        assert_eq!(digest(&value)?, hash(expected.as_bytes()));
+        assert!(digest(&serde_json::from_str("1e999")?).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn shared_encoding_matches_independent_review_and_project_digests() -> Result<()> {
+        let project = json!({"rate":48000,"nodes":{"backing":{"gain":0.75}}});
+        let files = json!({"a.wav":"abcdef"});
+        for timing in [Value::Null, json!("timing-hash")] {
+            let mut review = json!({"files":files,"project":project});
+            let mut single = project.clone();
+            if !timing.is_null() {
+                review["timing"] = timing.clone();
+                single = json!({"project":project,"timing":timing});
+            }
+            assert_eq!(
+                project_digests(&project, &files, &timing)?,
+                (digest(&review)?, digest(&single)?)
+            );
+        }
+        Ok(())
+    }
 }

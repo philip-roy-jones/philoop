@@ -166,6 +166,129 @@ fn check_move(block: usize, lead: usize) -> Result<()> {
 fn move_at_device_write_head() -> Result<()> {
     check_move(4096, 3)
 }
+
+#[test]
+fn unmute_a_stream_past_its_pinned_pages_at_the_device_write_head() -> Result<()> {
+    let mut s = Sink::new(4096)?;
+    s.render();
+    s.consume(None);
+    s.writer.submit_gated(
+        0,
+        1,
+        vec![
+            Edit::Bus {
+                id: 1,
+                parent: None,
+                level: [1.; 2],
+            },
+            clip(0, 113),
+        ],
+        vec![7],
+    )?;
+    s.writer.play(0, vec![[0, 260000]], false)?;
+    for _ in 0..32 {
+        s.render();
+        s.consume(None);
+    }
+    for _ in 0..3 {
+        s.render();
+    }
+    let first = s.render.state.position;
+    assert_eq!(first, s.writer.status().position + 3 * 4096);
+    s.writer.gates(1, 2, vec![])?;
+    s.render();
+    for _ in 0..3 {
+        s.consume(None);
+    }
+    s.consume(Some(first + 113));
+    assert_eq!(s.writer.status().revision, 2);
+    Ok(())
+}
+
+struct Delayed {
+    frames: [Stereo; 1055],
+    seen: usize,
+}
+
+impl Effect for Delayed {
+    fn latency_samples(&self) -> u32 {
+        self.frames.len() as u32
+    }
+    fn tick(&mut self, _: u64, input: Stereo) -> Stereo {
+        let i = self.seen % self.frames.len();
+        let old = std::mem::replace(&mut self.frames[i], input);
+        self.seen += 1;
+        if self.seen > self.frames.len() {
+            old
+        } else {
+            [0.; 2]
+        }
+    }
+    fn reset(&mut self) {
+        self.seen = 0;
+    }
+}
+
+#[test]
+fn preroll_yields_each_input_block_and_accepts_a_seek_before_first_pcm() -> Result<()> {
+    let mut s = Sink::new(128)?;
+    s.writer.submit(
+        0,
+        1,
+        vec![
+            Edit::Bus {
+                id: 2,
+                parent: None,
+                level: [1.; 2],
+            },
+            Edit::Insert {
+                id: 2,
+                effect: Box::new(Delayed {
+                    frames: [[0.; 2]; 1055],
+                    seen: 0,
+                }),
+            },
+            Edit::Bus {
+                id: 1,
+                parent: Some(2),
+                level: [1.; 2],
+            },
+            Edit::Meter { id: 1 },
+            clip(0, 0),
+        ],
+    )?;
+    let mut out = [[0.; 2]; 128];
+    for (at, count) in [(96000, 4), (48000, 9)] {
+        s.writer.play(0, vec![[at, 100000]], false)?;
+        for step in 1..=count {
+            crate::callback_tests::assert_no_alloc(|| {
+                assert_eq!(s.render.device_block(&mut out, 2048), DeviceStep::Preroll);
+            });
+            assert_eq!(
+                s.render.buses[1].peak,
+                [(at + (128 * step).min(1055)) as f32; 2]
+            );
+            assert_eq!((s.render.state.clock, s.render.state.position), (0, at));
+            assert_eq!(s.render.input().position, at + (128 * step).min(1055));
+        }
+    }
+    crate::callback_tests::assert_no_alloc(|| {
+        assert_eq!(s.render.device_block(&mut out, 2048), DeviceStep::Output);
+    });
+    assert_eq!(out, std::array::from_fn(|i| [48001. + i as f32; 2]));
+    assert_eq!(
+        (s.render.state.clock, s.render.state.position),
+        (128, 48128)
+    );
+    s.writer.play(0, vec![[0, 100000]], false)?;
+    assert_eq!(s.render.device_block(&mut out, 2048), DeviceStep::Preroll);
+    s.writer.stop.stop();
+    assert_eq!(s.render.device_block(&mut out, 2048), DeviceStep::Output);
+    assert_eq!(out, [[0.; 2]; 128]);
+    assert!(!s.render.state.playing);
+    Ok(())
+}
+
 #[test]
 fn small_blocks_with_short_and_long_lead() -> Result<()> {
     check_move(128, 3)?;
@@ -203,13 +326,16 @@ fn unaligned_ring_refill_includes_the_retained_tail() -> Result<()> {
     s.writer.play_from(0, vec![[0, 50000]], false, 0, 4095)?;
     let mut block = vec![[0.; 2]; 3000];
     for n in 0..6 {
-        assert!(s.render.device_block(&mut block, burst));
+        assert_eq!(s.render.device_block(&mut block, burst), DeviceStep::Output);
         for (i, x) in block.iter().enumerate() {
             let age = 4095 + 3000 * n + i;
             assert_eq!(*x, [4096. + age as f32 * 3.5; 2]);
         }
     }
-    assert!(!s.render.device_block(&mut block, burst));
+    assert_eq!(
+        s.render.device_block(&mut block, burst),
+        DeviceStep::Waiting
+    );
     assert_eq!(s.render.state.position, 4095 + 18000);
     Ok(())
 }

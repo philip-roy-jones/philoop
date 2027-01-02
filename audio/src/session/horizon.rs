@@ -13,6 +13,7 @@ const _: () = assert!(QUEUE <= COUNT as usize);
 pub(super) struct Horizon {
     gate: AtomicU64,
     position: AtomicU64,
+    audible: AtomicU64,
     serial: AtomicU64,
 }
 
@@ -33,21 +34,28 @@ impl Horizon {
         (visits, wrap): (&[[u64; 2]], Option<u64>),
         started: u64,
         frames: usize,
+        audible: Option<u64>,
     ) {
         let mut projected = *state;
         projected.advance_by(visits, wrap, frames as u64);
         self.position.store(projected.position, SeqCst);
+        self.audible
+            .store(audible.unwrap_or(projected.position), SeqCst);
         self.serial.store(started, SeqCst);
         self.gate.fetch_add(UPDATING, SeqCst);
     }
 
-    pub(super) fn read(&self, serial: u64, requested: u64) -> Result<(u64, u64)> {
+    pub(super) fn read(&self, serial: u64, requested: u64, audible: bool) -> Result<(u64, u64)> {
         let start = std::time::Instant::now();
         loop {
             let stamp = self.gate.load(SeqCst);
             if stamp & UPDATING == 0 {
                 let frame = if self.serial.load(SeqCst) == serial {
-                    self.position.load(SeqCst)
+                    if audible {
+                        self.audible.load(SeqCst)
+                    } else {
+                        self.position.load(SeqCst)
+                    }
                 } else {
                     requested
                 };
@@ -70,10 +78,11 @@ impl Horizon {
         &self,
         serial: u64,
         requested: u64,
+        audible: bool,
         mut stage: impl FnMut(u64) -> Result<T>,
     ) -> Result<T> {
         for _ in 0..16 {
-            let (stamp, frame) = self.read(serial, requested)?;
+            let (stamp, frame) = self.read(serial, requested, audible)?;
             let pins = stage(frame)?;
             if self
                 .gate
@@ -156,7 +165,7 @@ fn advancing_during_preparation_requires_a_fresh_head() -> Result<()> {
     let h = Horizon::default();
     h.publish();
     let mut observed = Vec::new();
-    let installed = h.prepare(1, 49983, |frame| {
+    let installed = h.prepare(1, 49983, false, |frame| {
         observed.push(frame);
         if observed.len() == 1 {
             assert_eq!(h.claim(), 1);
@@ -169,6 +178,7 @@ fn advancing_during_preparation_requires_a_fresh_head() -> Result<()> {
                 (&[[0, 50000], [100000, 150000]], None),
                 1,
                 128,
+                None,
             );
         }
         Ok(frame)
@@ -551,7 +561,7 @@ fn a_route_rings_out_with_nothing_new_after_its_end() -> Result<()> {
 fn sustained_race_cannot_publish_a_stale_head() {
     let h = Horizon::default();
     let mut position = 0;
-    let result = h.prepare(0, 0, |frame| {
+    let result = h.prepare(0, 0, false, |frame| {
         assert_eq!(position, frame);
         assert_eq!(h.claim(), 0);
         let s = Status {
@@ -559,7 +569,7 @@ fn sustained_race_cannot_publish_a_stale_head() {
             playing: true,
             ..Status::default()
         };
-        h.open(&s, (&[[0, 100000]], None), 0, 128);
+        h.open(&s, (&[[0, 100000]], None), 0, 128, None);
         position += 128;
         Ok(frame)
     });

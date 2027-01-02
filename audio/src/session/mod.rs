@@ -21,6 +21,8 @@ mod dsp;
 mod horizon;
 mod latency;
 mod media;
+#[cfg(feature = "devices")]
+mod preroll;
 mod timeline;
 pub use driver::Timing;
 use dsp::{Bus, Change};
@@ -34,7 +36,10 @@ pub const MAX_BUSES: usize = 2048;
 /// Maximum number of frames the mixer may have to render before Play.
 pub const MAX_PLUGIN_LATENCY: usize = 65536;
 pub(crate) const MIX_FRAMES: usize = 128;
-const MAX_EVENTS: usize = 1_000_000;
+pub const MAX_EVENTS: usize = 1_000_000;
+pub const MAX_SIMULTANEOUS_EVENTS: i32 = 512;
+pub const MAX_STREAMS: usize = 1024;
+pub const MAX_SIMULTANEOUS_STREAMS: usize = 128;
 const QUEUE: usize = 128;
 type Stereo = [f32; 2];
 
@@ -232,6 +237,15 @@ pub enum Edit {
         info: Box<crate::pact::spec::TrackInfo>,
     },
     Put(Hit),
+    /// Reschedule an existing sound without changing its source or offset.
+    /// As in [`Hit`], stop includes the release. Replace the hit instead if
+    /// a voice needs a different envelope or its own timing changes.
+    Retime {
+        id: u64,
+        start: u64,
+        stop: u64,
+        release: u64,
+    },
     Remove(u64),
 }
 
@@ -308,8 +322,8 @@ pub struct Status {
     pub max_process_ns: u64,
     pub capture_dropped: u64,
     pub started_at: u64,
-    /// Device output only. The render thread runs with real-time priority
-    /// and the device thread reported no refusal.
+    /// The wall-clock render thread obtained real-time priority. Device
+    /// output also requires that the device thread reported no refusal.
     pub realtime: bool,
 }
 
@@ -326,7 +340,39 @@ struct Event {
     resampled: bool,
 }
 
-impl Event {
+/// A revision owns timing independently of its immutable audio source.
+/// Only streams need a new read head when they move.
+#[derive(Clone)]
+struct Scheduled<E = Arc<Event>> {
+    event: E,
+    start: u64,
+    stop: u64,
+    release: u64,
+}
+
+impl From<Arc<Event>> for Scheduled {
+    fn from(event: Arc<Event>) -> Self {
+        Self {
+            start: event.start,
+            stop: event.stop,
+            release: event.release,
+            event,
+        }
+    }
+}
+
+impl<E> Scheduled<E> {
+    fn with_event<T>(&self, event: T) -> Scheduled<T> {
+        Scheduled {
+            event,
+            start: self.start,
+            stop: self.stop,
+            release: self.release,
+        }
+    }
+}
+
+impl Scheduled<&Event> {
     /// How loud this sound carries on `age` frames after a pass that
     /// ended at `c.end`. A note that had ended keeps releasing. A held note
     /// fades out over `declick` frames, unless it sounds again where the
@@ -334,7 +380,7 @@ impl Event {
     /// pages follow the playhead.
     fn carried(&self, c: &Carry, declick: u64) -> Option<f32> {
         let age = c.at - c.end;
-        if self.start >= c.end || matches!(self.sound, Sound::Stream(_)) {
+        if self.start >= c.end || matches!(self.event.sound, Sound::Stream(_)) {
             None
         } else if self.stop - self.release <= c.end {
             Some(1.)
@@ -342,13 +388,17 @@ impl Event {
             let again = c
                 .restart
                 .is_some_and(|r| (self.start..self.stop).contains(&r));
-            (matches!(self.sound, Sound::Voice(_)) && age < declick && !again)
+            (matches!(self.event.sound, Sound::Voice(_)) && age < declick && !again)
                 .then(|| (declick - age) as f32 / (declick + 1) as f32)
         }
     }
     fn sample(&self, frame: u64) -> Option<Stereo> {
-        let age = frame - self.start;
-        let left = self.stop - frame - 1;
+        self.event.sample(frame - self.start, self.stop - frame - 1)
+    }
+}
+
+impl Event {
+    fn sample(&self, age: u64, left: u64) -> Option<Stereo> {
         let sample = self.sound.sample(age, self.offset)?;
         if self.resampled {
             return Some(std::array::from_fn(|i| {
@@ -429,6 +479,21 @@ struct Carry {
     restart: Option<u64>,
 }
 
+/// A replacement clock for the current route. The writer maps the next
+/// audible frame and prepares any streams before publishing the revision.
+pub struct Tempo<'a> {
+    pub visits: Arc<[[u64; 2]]>,
+    pub wrap: Option<u64>,
+    pub frame: &'a dyn Fn(u64) -> Result<u64>,
+}
+
+struct TempoChange {
+    serial: u64,
+    visits: Arc<[[u64; 2]]>,
+    wrap: Option<u64>,
+    frame: Arc<AtomicU64>,
+}
+
 enum Command {
     Revision {
         revision: u64,
@@ -436,6 +501,7 @@ enum Command {
         changes: Vec<Change>,
         alignment: Option<Box<Alignment>>,
         preparation: Option<Preparation>,
+        tempo: Option<Box<TempoChange>>,
         /// The empty buses a whole new graph builds on. The running ones
         /// travel back in their place.
         layout: Option<Vec<Bus>>,
@@ -463,6 +529,14 @@ struct Preparation {
     canceled: Arc<AtomicBool>,
 }
 
+#[cfg(feature = "devices")]
+#[derive(Debug, PartialEq, Eq)]
+enum DeviceStep {
+    Waiting,
+    Preroll,
+    Output,
+}
+
 struct Engine {
     horizon: Arc<horizon::Horizon>,
     declick: u64,
@@ -480,6 +554,8 @@ struct Engine {
     /// output plays it at once and skips the audio queued before it.
     #[cfg(feature = "devices")]
     cut: Option<u64>,
+    #[cfg(feature = "devices")]
+    preroll: preroll::Pool,
 }
 
 impl Engine {
@@ -505,6 +581,7 @@ impl Engine {
                     changes,
                     alignment,
                     preparation,
+                    tempo,
                     layout,
                 } => {
                     if !preparation
@@ -512,19 +589,33 @@ impl Engine {
                         .is_some_and(|p| p.canceled.load(SeqCst))
                     {
                         std::mem::swap(&mut self.timeline, timeline);
+                        let mut relocated = false;
+                        if let Some(next) = tempo {
+                            self.started = next.serial;
+                            if s.playing && self.route.solo.is_none() {
+                                std::mem::swap(&mut self.route.visits, &mut next.visits);
+                                self.route.wrap = next.wrap;
+                                self.route.carry = Default::default();
+                                let [a, b] = self.route.visits[s.visit];
+                                s.position = next.frame.load(SeqCst).clamp(a, b - 1);
+                                relocated = true;
+                            }
+                        }
                         if let Some(buses) = layout.as_mut() {
                             std::mem::swap(&mut self.buses, buses);
                             self.route.carry = Default::default();
                         }
                         if let Some(plan) = alignment {
                             std::mem::swap(&mut self.alignment, plan);
+                        }
+                        if alignment.is_some() || relocated {
                             self.alignment.restart(*s, self.route.solo.is_some());
                         }
                         for change in changes.iter_mut() {
                             change.carry(&mut self.buses);
                         }
                         for change in changes {
-                            if s.playing && layout.is_none() && alignment.is_none() {
+                            if s.playing && layout.is_none() && alignment.is_none() && !relocated {
                                 if let Change::Insert(i, Some(next), None) = change {
                                     let head = self.alignment.ahead.as_ref().unwrap_or(s);
                                     if head.ended_at.is_some() {
@@ -538,8 +629,11 @@ impl Engine {
                             }
                             change.apply(&mut self.buses);
                         }
-                        if (layout.is_some() || alignment.is_some()) && s.playing {
+                        if (layout.is_some() || alignment.is_some() || relocated) && s.playing {
                             for bus in &mut self.buses {
+                                if relocated {
+                                    bus.settle_level();
+                                }
                                 if layout.is_none() {
                                     bus.reset();
                                 }
@@ -601,6 +695,13 @@ impl Engine {
                             #[cfg(feature = "devices")]
                             {
                                 self.cut = Some(s.clock);
+                                if self.alignment.ahead.is_some()
+                                    && self.stop.0.link.get().is_some()
+                                {
+                                    for bus in &mut self.buses {
+                                        bus.peak = [0.; 2];
+                                    }
+                                }
                             }
                         }
                         if running && self.alignment.buses.is_empty() {
@@ -662,11 +763,19 @@ impl Engine {
         }
     }
     fn project(&self, frames: usize) {
+        let audible = self.alignment.ahead.as_ref().map(|_| {
+            let mut head = self.state;
+            if self.alignment.warm == 0 {
+                head.advance_by(&self.route.visits, self.route.wrap, frames as u64);
+            }
+            head.position
+        });
         self.horizon.open(
             self.input(),
             (&self.route.visits, self.route.wrap),
             self.started,
             frames,
+            audible,
         );
     }
     fn boundary(&mut self, frames: usize) {
@@ -678,29 +787,29 @@ impl Engine {
         self.boundary(0);
     }
     #[cfg(feature = "devices")]
-    fn device_block(&mut self, out: &mut [Stereo], burst: usize) -> bool {
-        loop {
-            self.claim();
-            if self.state.playing {
-                let pos = self.input().position;
-                let (end, _) = self.input().turn(&self.route.visits, self.route.wrap);
-                let span = (end - pos).min(out.len() as u64);
-                let mut ready = true;
-                let mut check = |event: &Event| ready &= event.device_ready(pos, span, burst);
-                if let Some(solo) = &self.route.solo {
-                    check(solo);
-                } else if self.input().ended_at.is_none() {
-                    self.timeline.active(pos, &mut check);
-                }
-                if !ready {
-                    self.project(0);
-                    return false;
-                }
+    fn device_block(&mut self, out: &mut [Stereo], burst: usize) -> DeviceStep {
+        self.claim();
+        if self.state.playing {
+            let pos = self.input().position;
+            let (end, _) = self.input().turn(&self.route.visits, self.route.wrap);
+            let span = (end - pos).min(out.len() as u64);
+            let mut ready = true;
+            let mut check = |event: &Event| ready &= event.device_ready(pos, span, burst);
+            if let Some(solo) = &self.route.solo {
+                check(solo);
+            } else if self.input().ended_at.is_none() {
+                self.timeline.active(pos, &mut |e| check(e.event));
             }
-            self.project(self.next_span(out.len()));
-            if self.render(out) {
-                return true;
+            if !ready {
+                self.project(0);
+                return DeviceStep::Waiting;
             }
+        }
+        self.project(self.next_span(out.len()));
+        if self.render(out) {
+            DeviceStep::Output
+        } else {
+            DeviceStep::Preroll
         }
     }
     fn next_span(&self, len: usize) -> usize {
@@ -716,45 +825,66 @@ impl Engine {
     fn input(&self) -> &Status {
         self.alignment.ahead.as_ref().unwrap_or(&self.state)
     }
-    fn gather(&mut self, offset: usize) -> Result<(), Fault> {
+    /// Walk the schedule once per block. Keep the earliest failed frame
+    /// across hits, including a later hit failing before an earlier one.
+    fn gather(&mut self, mut len: usize) -> (usize, Fault) {
         let input = self.alignment.ahead.as_ref().unwrap_or(&self.state);
-        let mut result = Ok(());
-        let mut add = |e: &Event, frame: u64, gain: f32| {
-            if result.is_ok() {
-                match e.sample(frame) {
-                    Some(x) if finite(x) => self.buses[e.bus].add(offset, x.map(|v| v * gain)),
-                    Some(_) => result = Err(Fault::NonFinite),
-                    None => result = Err(Fault::MissingPage),
-                }
-            }
-        };
+        let mut fault = Fault::NonFinite;
         if input.ended_at.is_none() {
-            let pos = input.position + offset as u64;
-            self.timeline.active(pos, &mut |e| add(e, pos, 1.));
+            let pos = input.position;
+            self.timeline.overlapping(pos, pos + len as u64, &mut |e| {
+                let bus = &mut self.buses[e.event.bus];
+                for frame in e.start.max(pos)..e.stop.min(pos + len as u64) {
+                    let offset = (frame - pos) as usize;
+                    match e.sample(frame) {
+                        Some(x) if finite(x) => bus.add(offset, x),
+                        bad => {
+                            len = offset;
+                            fault = if bad.is_some() {
+                                Fault::NonFinite
+                            } else {
+                                Fault::MissingPage
+                            };
+                            break;
+                        }
+                    }
+                }
+            });
         }
         for slot in &mut self.route.carry {
             let Some(c) = slot else { continue };
-            let mut ringing = false;
-            self.timeline.active(c.at, &mut |e| {
-                if let Some(gain) = e.carried(c, self.declick) {
-                    ringing = true;
-                    add(e, c.at, gain);
+            let mut offset = 0;
+            while offset < len {
+                let mut ringing = false;
+                self.timeline.active(c.at, &mut |e| {
+                    if let Some(gain) = e.carried(c, self.declick) {
+                        ringing = true;
+                        if let Some(x) = e.sample(c.at).filter(|x| finite(*x)) {
+                            self.buses[e.event.bus].add(offset, x.map(|v| v * gain));
+                        } else {
+                            len = offset;
+                            fault = Fault::NonFinite;
+                        }
+                    }
+                });
+                c.at += 1;
+                if !ringing {
+                    *slot = None;
+                    break;
                 }
-            });
-            c.at += 1;
-            if !ringing {
-                *slot = None;
+                offset += 1;
             }
         }
-        result
+        (len, fault)
     }
     /// Each stage may shorten the playable prefix. Even if a later input
     /// failed, earlier frames must still pass through every downstream bus.
     fn mix(&mut self, out: &mut [Stereo]) -> Result<(), (usize, Fault)> {
         if let Some(event) = &self.route.solo {
             for (i, frame) in out.iter_mut().enumerate() {
+                let at = self.state.position + i as u64;
                 *frame = event
-                    .sample(self.state.position + i as u64)
+                    .sample(at - event.start, event.stop - at - 1)
                     .ok_or((i, Fault::MissingPage))?;
                 if !finite(*frame) {
                     return Err((i, Fault::NonFinite));
@@ -762,15 +892,7 @@ impl Engine {
             }
             return Ok(());
         }
-        let mut len = out.len();
-        let mut fault = Fault::NonFinite;
-        for i in 0..out.len() {
-            if let Err(cause) = self.gather(i) {
-                len = i;
-                fault = cause;
-                break;
-            }
-        }
+        let (mut len, mut fault) = self.gather(out.len());
         let mut total = [[0.0f64; 2]; MIX_FRAMES];
         let tail = self.input().ended_at;
         let pos = tail.map_or(self.input().position, |end| end - 1);
@@ -780,38 +902,65 @@ impl Engine {
                 bus.delay_hits(delays, len);
             }
         }
-        for i in (0..self.buses.len()).rev() {
-            let (targets, rest) = self.buses.split_at_mut(i);
-            let bus = &mut rest[0];
-            let aligned = !self.alignment.buses.is_empty();
-            let mut delays = self.alignment.buses.get_mut(i);
-            if let Err((valid, cause)) = bus.process(
+        #[cfg(feature = "devices")]
+        if self.alignment.warm != 0 {
+            self.preroll.run(
+                &mut self.buses,
+                &mut self.alignment,
                 pos,
                 tail.is_some(),
-                &mut out[..len],
-                delays.as_deref_mut(),
-                &self.alignment.clock,
-            ) {
+                len,
+            )?;
+        }
+        let mut i = self.buses.len();
+        while i != 0 {
+            i -= 1;
+            #[cfg(feature = "devices")]
+            let processed = self.preroll.next(&mut i, &mut out[..len]);
+            #[cfg(not(feature = "devices"))]
+            let processed = None;
+            let (targets, rest) = self.buses.split_at_mut(i);
+            let bus = &mut rest[0];
+            let mut delays = self.alignment.buses.get_mut(i);
+            if processed.is_none() && bus.idle() && delays.as_ref().is_none_or(|d| !d.pending()) {
+                continue;
+            }
+            let result = match processed {
+                Some(result) => result,
+                None => bus.process(
+                    pos,
+                    tail.is_some(),
+                    &mut out[..len],
+                    delays.as_deref_mut(),
+                    &self.alignment.clock,
+                ),
+            };
+            if let Err((valid, cause)) = result {
                 len = valid;
                 fault = cause;
             }
             let frames = &out[..len];
-            let mut routed = |edge, x| delays.as_mut().map_or(x, |d| d.route(edge, x));
             if let Some(sends) = &bus.sends {
                 for (edge, &(target, gain)) in sends.iter().enumerate() {
-                    if gain != 0.0 || aligned {
+                    if gain != 0.0 || delays.is_some() {
                         for (j, &x) in frames.iter().enumerate() {
-                            targets[target].add(j, routed(edge, x).map(|v| v * gain));
+                            let x = delays.as_mut().map_or(x, |d| d.route(edge, x));
+                            targets[target].add(j, x.map(|v| v * gain));
                         }
                     }
                 }
             } else if let Some(parent) = bus.parent {
-                for (j, &x) in frames.iter().enumerate() {
-                    targets[parent].add(j, routed(0, x));
+                let target = &mut targets[parent];
+                if let Some(d) = delays.filter(|d| d.routed_delay(0)) {
+                    for (j, &x) in frames.iter().enumerate() {
+                        target.add(j, d.route(0, x));
+                    }
+                } else {
+                    target.add_block(frames);
                 }
             } else {
                 for (sum, &frame) in total.iter_mut().zip(frames) {
-                    let x = routed(0, frame);
+                    let x = delays.as_mut().map_or(frame, |d| d.route(0, frame));
                     sum[0] += x[0] as f64;
                     sum[1] += x[1] as f64;
                 }
@@ -958,6 +1107,51 @@ fn carry(slots: &mut [Option<Carry>; CARRIES], end: u64, restart: Option<u64>) {
     }
 }
 
+type EventChanges = BTreeMap<u64, Option<Arc<Event>>>;
+
+type Move = (u64, u64, u64, u64);
+
+enum ScheduleUpdate {
+    Ordinary,
+    Retime(Vec<Move>),
+    Gates(Vec<u64>),
+}
+
+/// Merge an ordered batch with the writer's hit index in one pass. Only
+/// moving streams need independent read heads and a staged media change.
+fn dense_retime(
+    events: &BTreeMap<u64, Scheduled>,
+    moves: &[Move],
+    streams: &mut EventChanges,
+    tempo: bool,
+) -> Result<Vec<(u64, Scheduled<()>)>> {
+    let mut hits = Vec::with_capacity(events.len());
+    let mut edits = moves.iter().copied().peekable();
+    for (&id, prior) in events {
+        let edit = edits.next_if(|m| m.0 == id);
+        let (_, start, stop, release) =
+            edit.unwrap_or((id, prior.start, prior.stop, prior.release));
+        if (edit.is_some() || tempo) && matches!(prior.event.sound, Sound::Stream(_)) {
+            streams.insert(id, Some(prior.event.retime(start, stop, release)?));
+        } else if edit.is_some() {
+            prior.event.check_time(start, stop, release)?;
+        }
+        hits.push((
+            id,
+            Scheduled {
+                event: (),
+                start,
+                stop,
+                release,
+            },
+        ));
+    }
+    if let Some((id, ..)) = edits.next() {
+        anyhow::bail!("unknown hit {id}");
+    }
+    Ok(hits)
+}
+
 /// Single scheduling owner. Clone only the independent stop handle.
 pub struct Session {
     horizon: Arc<horizon::Horizon>,
@@ -968,7 +1162,7 @@ pub struct Session {
     requested: u64,
     requested_frame: u64,
     timeline: Timeline,
-    events: BTreeMap<u64, Arc<Event>>,
+    events: BTreeMap<u64, Scheduled>,
     buses: BTreeMap<u64, usize>,
     routing: Routing,
     metered: BTreeMap<u64, usize>,
@@ -1021,6 +1215,8 @@ impl Session {
             played_epoch: None,
             #[cfg(feature = "devices")]
             cut: None,
+            #[cfg(feature = "devices")]
+            preroll: preroll::Pool::default(),
         };
         engine.state.epoch = stop.epoch();
         feedback.publish(&engine);
@@ -1150,7 +1346,122 @@ impl Session {
     /// `revision` must exceed `base`. Rejection leaves the base unchanged.
     /// [`Status::revision`] reports the latest edit applied at an output boundary.
     pub fn submit(&mut self, base: u64, revision: u64, edits: Vec<Edit>) -> Result<()> {
-        self.revise(base, revision, edits, false)
+        self.revise(base, revision, edits, false, None)
+    }
+    /// Install the first hits and their lane gates in one revision. No block
+    /// can play the hits before their gates are in effect.
+    pub fn submit_gated(
+        &mut self,
+        base: u64,
+        revision: u64,
+        edits: Vec<Edit>,
+        ids: Vec<u64>,
+    ) -> Result<()> {
+        ensure!(self.events.is_empty(), "expected an empty schedule");
+        self.apply_revision(
+            base,
+            revision,
+            edits,
+            false,
+            None,
+            ScheduleUpdate::Gates(ids),
+        )
+    }
+
+    /// Replace the set of silent hit IDs atomically at the next block.
+    /// Silent hits stay scheduled and count toward the polyphony limit.
+    /// Replacing a hit retains its gate. Removing it or replacing the graph
+    /// releases the gate along with the old schedule.
+    pub fn gates(&mut self, base: u64, revision: u64, mut ids: Vec<u64>) -> Result<()> {
+        self.ready()?;
+        ensure!(
+            base == self.revision && revision > base,
+            "stale or non-increasing revision"
+        );
+        ids.sort_unstable();
+        ids.dedup();
+        if self.bulk(ids.len()) {
+            let mut keys = self.events.keys();
+            for id in &ids {
+                ensure!(keys.any(|key| key == id), "unknown hit {id}");
+            }
+        } else {
+            for id in &ids {
+                ensure!(self.events.contains_key(id), "unknown hit {id}");
+            }
+        }
+        let reopening = self.media.reopening(&self.timeline, &ids);
+        if !reopening.is_empty() {
+            return self.apply_revision(
+                base,
+                revision,
+                reopening,
+                false,
+                None,
+                ScheduleUpdate::Gates(ids),
+            );
+        }
+        let mut timeline = self.timeline.clone();
+        timeline.silence(ids);
+        self.queue(Command::Revision {
+            revision,
+            timeline: timeline.clone(),
+            changes: Vec::new(),
+            alignment: None,
+            preparation: None,
+            tempo: None,
+            layout: None,
+        })?;
+        self.timeline = timeline;
+        self.revision = revision;
+        Ok(())
+    }
+
+    /// Move existing hits as one revision. Each tuple gives the hit ID,
+    /// start, stop including release, and release length in session frames.
+    pub fn retime(
+        &mut self,
+        base: u64,
+        revision: u64,
+        mut edits: Vec<(u64, u64, u64, u64)>,
+        tempo: Option<Tempo<'_>>,
+    ) -> Result<()> {
+        if self.bulk(edits.len()) {
+            if !edits.is_sorted_by_key(|m| m.0) {
+                edits.sort_by_key(|m| m.0);
+            }
+            if edits.windows(2).all(|pair| pair[0].0 != pair[1].0) {
+                return self.apply_revision(
+                    base,
+                    revision,
+                    vec![],
+                    false,
+                    tempo,
+                    ScheduleUpdate::Retime(edits),
+                );
+            }
+        }
+        let edits = edits
+            .into_iter()
+            .map(|(id, start, stop, release)| Edit::Retime {
+                id,
+                start,
+                stop,
+                release,
+            })
+            .collect();
+        self.apply_revision(
+            base,
+            revision,
+            edits,
+            false,
+            tempo,
+            ScheduleUpdate::Ordinary,
+        )
+    }
+
+    fn bulk(&self, count: usize) -> bool {
+        count >= 64 && count >= self.events.len().div_ceil(4)
     }
     /// Replace the whole graph at the next block, built from `edits` as a
     /// first `submit` builds one: every bus, insert, control, meter and
@@ -1159,10 +1470,70 @@ impl Session {
     /// notes that sound there and effects start fresh. The running graph
     /// travels back to the writer whole. A replacement can keep the same revision.
     pub fn replace(&mut self, base: u64, revision: u64, edits: Vec<Edit>) -> Result<()> {
-        self.revise(base, revision, edits, true)
+        self.revise(base, revision, edits, true, None)
     }
-    fn revise(&mut self, base: u64, revision: u64, edits: Vec<Edit>, fresh: bool) -> Result<()> {
+    /// Apply edits or a fresh graph with an optional simultaneous clock change.
+    /// A new clock must preserve the number and order of the playing visits.
+    pub fn revise(
+        &mut self,
+        base: u64,
+        revision: u64,
+        edits: Vec<Edit>,
+        fresh: bool,
+        tempo: Option<Tempo<'_>>,
+    ) -> Result<()> {
+        if !fresh
+            && self.bulk(edits.len())
+            && edits.iter().all(|e| matches!(e, Edit::Retime { .. }))
+        {
+            let moves = edits
+                .into_iter()
+                .map(|e| match e {
+                    Edit::Retime {
+                        id,
+                        start,
+                        stop,
+                        release,
+                    } => (id, start, stop, release),
+                    _ => unreachable!(),
+                })
+                .collect();
+            return self.retime(base, revision, moves, tempo);
+        }
+        self.apply_revision(
+            base,
+            revision,
+            edits,
+            fresh,
+            tempo,
+            ScheduleUpdate::Ordinary,
+        )
+    }
+
+    fn apply_revision(
+        &mut self,
+        base: u64,
+        revision: u64,
+        edits: Vec<Edit>,
+        fresh: bool,
+        tempo: Option<Tempo<'_>>,
+        update: ScheduleUpdate,
+    ) -> Result<()> {
         self.ready()?;
+        let (moves, gates) = match update {
+            ScheduleUpdate::Ordinary => (None, None),
+            ScheduleUpdate::Retime(moves) => (Some(moves), None),
+            ScheduleUpdate::Gates(ids) => (None, Some(ids)),
+        };
+        if let Some(next) = &tempo {
+            ensure!(
+                !next.visits.is_empty()
+                    && next.visits.len() == self.visits.len()
+                    && next.visits.iter().all(|[a, b]| a < b)
+                    && next.wrap.is_none_or(|w| w > 0 && w <= next.visits[0][1]),
+                "invalid tempo route"
+            );
+        }
         ensure!(
             base == self.revision && (revision > base || fresh && revision == base),
             "stale or non-increasing revision"
@@ -1173,12 +1544,7 @@ impl Session {
         } else {
             (&self.buses, &self.controls)
         };
-        let mut tree = if fresh {
-            Timeline::default()
-        } else {
-            self.timeline.clone()
-        };
-        let mut delta: BTreeMap<u64, Option<Arc<Event>>> = if fresh {
+        let mut delta: EventChanges = if fresh {
             self.events.keys().map(|&id| (id, None)).collect()
         } else {
             BTreeMap::new()
@@ -1292,64 +1658,128 @@ impl Session {
                     changes.push(Change::Meter(bus));
                 }
                 Edit::Track { id, info } => changes.push(Change::Track(index(&id)?, info)),
+                Edit::Retime {
+                    id,
+                    start,
+                    stop,
+                    release,
+                } => {
+                    let slot = delta
+                        .entry(id)
+                        .or_insert_with(|| self.events.get(&id).map(|e| e.event.clone()));
+                    let prior = slot.as_ref().with_context(|| format!("unknown hit {id}"))?;
+                    *slot = Some(prior.retime(start, stop, release)?);
+                }
                 hit => {
                     let (id, new) = match hit {
                         Edit::Put(h) => (h.id, Some(self.media.resolve(index(&h.bus)?, h)?)),
                         Edit::Remove(id) => (id, None),
                         _ => unreachable!(),
                     };
-                    let old = delta
-                        .insert(id, new.clone())
-                        .unwrap_or_else(|| self.events.get(&id).cloned());
-                    if let Some(old) = old {
-                        tree.remove(id, &old);
-                        count -= 1;
-                    } else {
-                        ensure!(new.is_some(), "unknown hit {id}");
-                    }
-                    if let Some(e) = new {
-                        tree.put(id, e);
-                        count += 1;
-                    }
+                    let present = new.is_some();
+                    let existed = delta
+                        .insert(id, new)
+                        .map_or_else(|| self.events.contains_key(&id), |old| old.is_some());
+                    ensure!(present || existed, "unknown hit {id}");
+                    count = count - usize::from(existed) + usize::from(present);
                 }
             }
         }
+        ensure!(count <= MAX_EVENTS, "event or polyphony budget exceeded");
+        let mut tree = if let Some(moves) = &moves {
+            let hits = dense_retime(&self.events, moves, &mut delta, tempo.is_some())?;
+            self.timeline.retimed(hits, &self.events, &delta)
+        } else {
+            if tempo.is_some() {
+                self.media.retime_streams(&mut delta)?;
+            }
+            self.timeline.revised(&self.events, &delta, count)
+        };
+        if let Some(mut ids) = gates {
+            if self.events.is_empty() {
+                ids.sort_unstable();
+                ids.dedup();
+                let mut hits = delta.iter();
+                for id in &ids {
+                    ensure!(
+                        hits.any(|(key, hit)| key == id && hit.is_some()),
+                        "unknown hit {id}"
+                    );
+                }
+            }
+            tree.silence(ids);
+        } else {
+            tree.inherit_gates(&self.timeline, &delta, fresh);
+        }
         ensure!(
-            count <= MAX_EVENTS && tree.peak() <= 512,
+            tree.peak() <= MAX_SIMULTANEOUS_EVENTS,
             "event or polyphony budget exceeded"
         );
         ensure!(changes.len() <= 4096, "too many bus changes");
         let (routing, alignment) = self.routing.prepare(&changes, fresh)?;
         let streams = self.media.stage(&delta)?;
-        let preparation = streams.as_ref().map(|_| Preparation {
+        let preparation = (streams.is_some() || tempo.is_some()).then(|| Preparation {
             _previous: self.media.leases(),
             canceled: Arc::default(),
         });
         let canceled = preparation.as_ref().map(|p| p.canceled.clone());
+        let target = tempo.as_ref().map(|_| Arc::new(AtomicU64::new(0)));
         let command = Command::Revision {
             revision,
             timeline: tree.clone(),
             changes,
             alignment,
             preparation,
+            tempo: tempo.as_ref().zip(target.as_ref()).map(|(next, frame)| {
+                Box::new(TempoChange {
+                    serial: self.serial + 1,
+                    frame: frame.clone(),
+                    visits: next.visits.clone(),
+                    wrap: next.wrap,
+                })
+            }),
             layout: fresh.then(|| Vec::with_capacity(MAX_BUSES)),
         };
-        if let (Some(streams), Some(canceled)) = (streams, canceled) {
+        if let Some(canceled) = canceled {
             let mut pending = Some(command);
             let mut queued = false;
             let horizon = self.horizon.clone();
-            let result = horizon.prepare(self.serial, self.requested_frame, |frame| {
-                let pins =
-                    self.media
-                        .prepare(&streams, &delta, &self.visits, frame, self.burst())?;
-                if let Some(cmd) = pending.take() {
-                    self.enqueue(cmd)?;
-                    queued = true;
-                }
-                Ok(pins)
-            });
+            let result = horizon.prepare(
+                self.serial,
+                self.requested_frame,
+                tempo.is_some(),
+                |frame| {
+                    let (visits, frame) =
+                        if let Some((next, target)) = tempo.as_ref().zip(target.as_ref()) {
+                            let frame = (next.frame)(frame)?;
+                            target.store(frame, SeqCst);
+                            (&next.visits, frame)
+                        } else {
+                            (&self.visits, frame)
+                        };
+                    let pins = streams
+                        .as_ref()
+                        .map(|streams| {
+                            self.media
+                                .prepare(streams, &delta, visits, frame, self.burst())
+                        })
+                        .transpose()?;
+                    if let Some(cmd) = pending.take() {
+                        self.enqueue(cmd)?;
+                        queued = true;
+                    }
+                    Ok(pins)
+                },
+            );
             match result {
-                Ok(pins) => self.media.commit(Some(streams), Some(pins)),
+                Ok(pins) => {
+                    self.media.commit(streams, pins);
+                    if let Some((next, frame)) = tempo.zip(target) {
+                        self.serial += 1;
+                        self.visits = next.visits;
+                        self.requested_frame = frame.load(SeqCst);
+                    }
+                }
                 Err(err) => {
                     if queued {
                         canceled.store(true, SeqCst);
@@ -1375,9 +1805,16 @@ impl Session {
             self.metered.extend(meters);
             self.controls.extend(controls);
         }
+        if let Some(moves) = moves {
+            let mut prior = self.events.iter_mut();
+            for (id, start, stop, release) in moves {
+                let (_, slot) = prior.find(|&(&key, _)| key == id).unwrap();
+                (slot.start, slot.stop, slot.release) = (start, stop, release);
+            }
+        }
         for (id, event) in delta {
             if let Some(e) = event {
-                self.events.insert(id, e);
+                self.events.insert(id, e.into());
             } else {
                 self.events.remove(&id);
             }
@@ -1532,7 +1969,9 @@ impl Session {
             !visits.is_empty() && visits.iter().all(|[a, b]| a < b),
             "invalid route or start"
         );
-        let (_, at) = self.horizon.read(self.serial, self.requested_frame)?;
+        let (_, at) = self
+            .horizon
+            .read(self.serial, self.requested_frame, false)?;
         let (visit, frame) = place(at, &visits);
         self.play_route(
             epoch,

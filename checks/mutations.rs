@@ -34,9 +34,9 @@ const CASES: &[Mutation] = &[
     },
     Mutation {
         file: "app/src/pages/saves.rs",
-        original: "saves.commands.iter().all(PendingEdit::previewable)",
-        replacement: "saves.commands.front().is_none_or(PendingEdit::previewable)",
-        test: "tests::sync::a_new_bus_and_its_send_are_queued_together_without_previewing_either",
+        original: "self.commands.back().is_none_or(PendingEdit::previewable)",
+        replacement: "self.commands.front().is_none_or(PendingEdit::previewable)",
+        test: "pages::saves::tests::a_burst_cannot_preview_past_any_unconfirmed_file_operation",
         assertion: "a preview must wait for every queued file edit",
     },
 ];

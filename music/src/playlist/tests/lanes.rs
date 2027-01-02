@@ -291,6 +291,7 @@ fn lights_and_lane_changes_update_only_the_clips_they_reach() -> Result<()> {
     assert!(keys.is_empty());
 
     for edit in [
+        json!({"path":["tracks","keys","position"],"value":2}),
         json!({"path":["playlist","placements","one","row"],"value":9}),
         json!({"path":["playlist","order"],"value":["sub","keys","kick","loop","drums/gain","/1"]}),
     ] {

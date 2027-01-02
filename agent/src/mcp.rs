@@ -58,6 +58,20 @@ pub(crate) fn describe_request(cmd: &Value) -> Result<Value> {
     if op == "notes" {
         entry["note_fields"] = guide["playlist"]["note_fields"].take();
     }
+    if crate::PLANNED.contains(&op)
+        || matches!(
+            op,
+            "undo"
+                | "redo"
+                | "add_track"
+                | "add_effect"
+                | "replace_effect"
+                | "sampler"
+                | "link_automation"
+        )
+    {
+        entry["desktop_preview"] = json!("The desktop can display and play queued edits in memory while they save, including undo and redo when their changes are available. The saved token and durable history advance only after each commit. Unavailable media and processors require verification first.");
+    }
     if op == "sequence" {
         entry["sequence_operations"] = guide["playlist"]["sequence_operations"].take();
     }
@@ -204,8 +218,47 @@ pub fn describe() -> Value {
         map.insert(k.into(), json!(v));
     }
     playlist["sequence_operations"] = json!([crate::PLANNED, crate::FILED, &["edit"]].concat());
+    let examples = [
+        json!({"op":"import","token":"T","path":"hit.wav"}),
+        json!({"op":"audio_source","token":"T","track":"hit","gain":0.8,"reverse":true}),
+        json!({"op":"place_audio","token":"T","track":"hit","start":48000,"row":2}),
+        json!({"op":"add_track","token":"T","kind":"instrument","file":"kick.wav"}),
+        json!({"op":"connect","token":"T","track":"midi/kick.1","new_insert":"Insert"}),
+        json!({"op":"graph_position","token":"T","track":"master","x":420,"y":100}),
+        json!({"op":"lane","token":"T","row":3,"name":"Drums","color":"#51c090"}),
+        json!({"op":"list_presets","track":"warm-sub","query":"bass soft"}),
+        json!({"op":"preview_preset","token":"T","track":"warm-sub","id":"factory:round","start":0,"stop":24000}),
+        json!({"op":"load_preset","token":"T","track":"warm-sub","id":"factory:round"}),
+        json!({"op":"save_preset","token":"T","track":"warm-sub","name":"Velvet","bank":"Bass","tags":["soft"]}),
+        json!({"op":"add_pattern","token":"T","id":"riff","name":"Riff"}),
+        json!({"op":"place_pattern","token":"T","pattern":"riff","tick":3840,"row":2}),
+        json!({"op":"delete_pattern","token":"T","pattern":"riff"}),
+        json!({"op":"add_clip","token":"T","tick":0}),
+        json!({"op":"notes","token":"T","clip":"midi.1","instrument":"snare","set":{"hit":playlist["note"]}}),
+        json!({"op":"add_automation","token":"T"}),
+        json!({"op":"automation_curve","token":"T","id":"1","lane":{"points":[[0,0.15],[3840,0.75]]}}),
+        json!({"op":"automation_clip","token":"T","track":"/1","edit":{"action":"add","id":"1","tick":0,"length":3840,"source":{"points":[[0,0.25],[3840,1]],"bends":{"0":0.5}}}}),
+        json!({"op":"link_automation","token":"T","id":"1","track":"master","parameter":"gain"}),
+        json!({"op":"automation","token":"T","track":"master","parameter":"gain","lane":{"points":[[0,0],[3840,1]],"bends":{"0":0.5},"mode":"linear"}}),
+        json!({"op":"move_playlist_track","token":"T","track":"snare","to":0}),
+        json!({"op":"move_card","token":"T","card":"automation:/1","below":"automation:backing/gain"}),
+        json!({"op":"arrange","token":"T","edits":[{"path":["tempo"],"value":[[0,120],[16,140]]}]}),
+        json!({"op":"sequence","token":"T","operations":[{"op":"tempo","bpm":120},{"op":"swing","swing":0.25}]}),
+        json!({"op":"pact_pack","wasm_file":"/work/lead.wasm","editor_dir":"/work/ui","out":"/work/lead.pact"}),
+        json!({"op":"plugin_view","token":"T","effect":"gain","view":{"title":"Level","controls":[{"param":"gain","label":"Output","group":"Mix"}]}}),
+        json!({"op":"reverse_edit","token":"T","target":"R"}),
+    ]
+    .into_iter()
+    .map(|example| (example["op"].as_str().unwrap().to_owned(), example))
+    .collect::<serde_json::Map<_, _>>();
     json!({
         "commands":commands(),
+        "playback_limits":{
+            "events":philoop_engine::session::MAX_EVENTS,
+            "simultaneous_events":philoop_engine::session::MAX_SIMULTANEOUS_EVENTS,
+            "streamed_intervals":philoop_engine::session::MAX_STREAMS,
+            "simultaneous_streamed_intervals":philoop_engine::session::MAX_SIMULTANEOUS_STREAMS
+        },
         "usage":{
             "discovery":"Find each operation in commands or playlist. Send describe with operation for one entry. Examples use T for the latest reviewed token, S for an earlier token, R for a reversal target and D for a reviewed preview_revert digest. Replace paths and IDs with approved ones.",
             "transport":"Keep philoop-agent open. Send one UTF-8 JSON object per line. Errors have an error string. For full local MCP use --mcp, initialize, tools/list, then tools/call with name philoop and the same object as arguments. Read JSON from content[0].text, except listen returns content directly. Check isError. The desktop listening lease cannot author songs.",
@@ -217,40 +270,11 @@ pub fn describe() -> Value {
             "trust":"Full authoring has local file access. Use fresh output names. Only preview or render trusted projects and plugins. Never infer permission to launch a harness, use a device or share recordings.",
             "rust":"Use philoop_agent::Desk::default() and desk.request(&command, false) for one trusted caller. Use harness::verify_request with an independently approved workspace path for a handoff."
         },
-        "examples":{
-            "import":{"op":"import","token":"T","path":"hit.wav"},
-            "audio_source":{"op":"audio_source","token":"T","track":"hit","gain":0.8,"reverse":true},
-            "place_audio":{"op":"place_audio","token":"T","track":"hit","start":48000,"row":2},
-            "add_track":{"op":"add_track","token":"T","kind":"instrument","file":"kick.wav"},
-            "connect":{"op":"connect","token":"T","track":"midi/kick.1","new_insert":"Insert"},
-            "graph_position":{"op":"graph_position","token":"T","track":"master","x":420,"y":100},
-            "lane":{"op":"lane","token":"T","row":3,"name":"Drums","color":"#51c090"},
-            "list_presets":{"op":"list_presets","track":"warm-sub","query":"bass soft"},
-            "preview_preset":{"op":"preview_preset","token":"T","track":"warm-sub","id":"factory:round","start":0,"stop":24000},
-            "load_preset":{"op":"load_preset","token":"T","track":"warm-sub","id":"factory:round"},
-            "save_preset":{"op":"save_preset","token":"T","track":"warm-sub","name":"Velvet","bank":"Bass","tags":["soft"]},
-            "add_pattern":{"op":"add_pattern","token":"T","id":"riff","name":"Riff"},
-            "place_pattern":{"op":"place_pattern","token":"T","pattern":"riff","tick":3840,"row":2},
-            "delete_pattern":{"op":"delete_pattern","token":"T","pattern":"riff"},
-            "add_clip":{"op":"add_clip","token":"T","tick":0},
-            "notes":{"op":"notes","token":"T","clip":"midi.1","instrument":"snare","set":{"hit":playlist["note"]}},
-            "add_automation":{"op":"add_automation","token":"T"},
-            "automation_curve":{"op":"automation_curve","token":"T","id":"1","lane":{"points":[[0,0.15],[3840,0.75]]}},
-            "automation_clip":{"op":"automation_clip","token":"T","track":"/1","edit":{"action":"add","id":"1","tick":0,"length":3840,"source":{"points":[[0,0.25],[3840,1]],"bends":{"0":0.5}}}},
-            "link_automation":{"op":"link_automation","token":"T","id":"1","track":"master","parameter":"gain"},
-            "automation":{"op":"automation","token":"T","track":"master","parameter":"gain","lane":{"points":[[0,0],[3840,1]],"bends":{"0":0.5},"mode":"linear"}},
-            "move_playlist_track":{"op":"move_playlist_track","token":"T","track":"snare","to":0},
-            "move_card":{"op":"move_card","token":"T","card":"automation:/1","below":"automation:backing/gain"},
-            "arrange":{"op":"arrange","token":"T","edits":[{"path":["tempo"],"value":[[0,120],[16,140]]}]},
-            "sequence":{"op":"sequence","token":"T","operations":[{"op":"tempo","bpm":120},{"op":"swing","swing":0.25}]},
-            "pact_pack":{"op":"pact_pack","wasm_file":"/work/lead.wasm","editor_dir":"/work/ui","out":"/work/lead.pact"},
-            "plugin_view":{"op":"plugin_view","token":"T","effect":"gain","view":{"title":"Level","controls":[{"param":"gain","label":"Output","group":"Mix"}]}},
-            "reverse_edit":{"op":"reverse_edit","token":"T","target":"R"}
-        },
+        "examples":examples,
         "formats":{"workspace":"philoop.workspace/1","graph":"philoop.graph/1","pact":philoop_engine::pact::spec::bundle::BUNDLE_FORMAT,"preset":philoop_engine::pact::spec::PRESET_FORMAT},
         "session":"New starts a Playlist song at 140 BPM with only Master in the Mixer and no instruments or clips. Add an instrument with + in the piano roll rack or use add_track with kind instrument. Supply bpm (10 to 522, up to three decimals) for another tempo. Use playlist:false for an empty plain score with the direct timeline or open with path. Several agent sessions can share this song. Inspect before writing. Use the token you reviewed. Independent Playlist changes merge. Review activity and listen before resolving conflicts.",
         "length":"A song has no length setting. frames is the first bar line after the end of its last MIDI clip, audio clip, note, region, marker or patch control event. Mixer automation alone does not extend the song. A Sampler's sample, releases and echoes ring on past it, like a tail. Edits past the end lengthen it and removals shorten it, up to 24 hours. listen, preview and export ranges can reach past the end into the tail and the silence after it. export of the whole song or of regions takes tail keep (default: render after the end until the output stays below -90 dBFS for 2 s, at most 30 s, like Leave remainder in FL Studio; after a passage nothing new starts while its releases and echoes finish), cut (stop exactly at the end) or wrap (one pass as Repeat plays it, so the echoes from the end sound over the start, for loops). Repeat keeps reverb, echoes and releases ringing into the next pass, like FL Studio. WAVs past 4 GiB are RF64.",
-        "operations":[
+        "operations":&[
             "describe","new","open","inspect","refresh","changes","activity","edit",
             "add_track","track","connect","graph_position","lane","solo","delete_track","clone_track","move_track","move_playlist_track","move_card","group_tracks","parameters","automation","add_automation","automation_curve","automation_clip","link_automation","track_eq",
             "instrument","load_sample","sampler",
@@ -262,7 +286,7 @@ pub fn describe() -> Value {
             "sequence","reverse_edit","edit_history","undo","redo","preview_revert","revert",
             "start_monitor","release","monitor_status","audition","pull","cancel","commit","stop_monitor","preview","render","play_graph","listen",
             "export","handoff"
-        ],
+        ][..],
         "monitor":"start_monitor with token, visits and optional repeat. audition with gesture and edits, pull with frames, commit or cancel with gesture. For repeated gestures use release with a unique gesture to enqueue a write and monitor_status for receipts. All monitor requests require token. Each response carries levels.tracks: the loudest sample on each side of each track and of Master (backing) since the last response, as linear gain, as the meters on the track headers and Mixer strips show them. Manual output only.",
         "handoff":"token, path (new request JSON), text and optional focus: frames or regions, a selection {clip, instrument?, events?} of a MIDI clip or event IDs for one instrument (defaults to the primary instrument), or track (a track's ID, or backing for Master) with notes or clips on it. For an unplaced pattern use midi/<pattern> in selection.clip without a frame range. Optional audio_notes lists 1 to 16 WAV paths in order. Philoop saves each beside the request as <name>.note-1.wav, <name>.note-2.wav and so on, mono 16-bit at 48 kHz or less and up to 2 minutes each, and records each file, sha256 and seconds. With notes, text may be empty. References the open workspace directly. Never runs a harness.",
         "pact": {

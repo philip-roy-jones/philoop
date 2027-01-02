@@ -18,6 +18,7 @@ pub(super) struct Rack {
     pub(super) armed: Option<String>,
     pub(super) midi: Option<String>,
     midi_order: Vec<String>,
+    listing: Option<std::sync::Arc<picker::Listing>>,
     /// A card to scroll to once it's in the list.
     pub(super) reveal: Option<String>,
     top: Option<picker::Top>,
@@ -58,12 +59,8 @@ impl Rack {
             .take_if(|id| !d.playlist.patterns.contains_key(id));
         self.armed
             .take_if(|id| !d.view.playlist_order.contains(id) && !panel.drafts.contains_key(id));
-        self.audio.retain(|track, id| {
-            d.view
-                .audio
-                .iter()
-                .any(|a| a.id == *id && a.track == *track)
-        });
+        self.audio
+            .retain(|track, id| d.score["clips"][id.as_str()]["track"] == track.as_str());
     }
 
     pub(super) fn audio_clip<'a>(&'a self, d: &'a Pages, source: &str) -> Option<&'a str> {
@@ -204,7 +201,7 @@ impl Studio {
         let instruments = self.editor.playlist.instruments(d);
         let timeline = midi.map(|clip| preview::Timeline {
             clip,
-            pattern: &d.playlist.patterns[&clip.pattern],
+            pages: d,
             meter,
             position: (self.playing() && d.playlist.placements.contains_key(&clip.id))
                 .then(|| self.position_tick(d)),
@@ -332,7 +329,7 @@ impl Studio {
             width,
             title.height() - 12.,
         );
-        let preview = timeline.and_then(|t| t.part(roll, id, color));
+        let preview = timeline.and_then(|t| t.part(&p, roll, id, color));
         let used = midi.is_none() || preview.is_some();
         let label = ui
             .interact(title, ui.id().with("name"), Sense::click_and_drag())

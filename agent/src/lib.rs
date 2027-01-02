@@ -8,8 +8,8 @@ use collaboration::Submission;
 mod display;
 mod monitor;
 pub use display::{
-    AudioClip, ConnectionView, FxSlotView, InstrumentView, Marker, MidiClip, PlaylistView, Strip,
-    TrackView,
+    display_bpm, room, AudioClip, ConnectionView, Drawing, FxSlotView, InstrumentView, Marker,
+    MidiClip, PlaylistView, Strip, TrackView,
 };
 pub mod harness;
 pub mod listen;
@@ -387,17 +387,29 @@ impl SaveTarget {
         }
     }
 
-    fn save(&mut self, requested: &Path) -> Result<Value> {
+    fn save(&mut self, requested: &Path, cmd: &Value) -> Result<Value> {
         let Self::Verified(song) = self else {
             bail!("Use Save As for a new song");
         };
         ensure!(song.path() == requested, "Use Save As for another song");
-        untitled::save(song)
+        untitled::save(song, cmd)
     }
 }
 
+struct DesktopOpen {
+    editor: music::ProjectEditor,
+    view: Arc<Value>,
+    history: Option<[Vec<String>; 2]>,
+}
+
+type PreparePlayback = Box<dyn Fn(Option<(&Path, &str)>) + Send>;
+
 #[derive(Default)]
 pub struct Desk {
+    prepare_playback: Option<PreparePlayback>,
+    drawing: Option<Drawing>,
+    saved_state: Option<Arc<Value>>,
+    editor: music::ProjectEditor,
     agent: collaboration::Agent,
     seen: Option<String>,
     monitor: Option<monitor::Monitor>,
@@ -408,6 +420,108 @@ pub struct Desk {
 }
 
 impl Desk {
+    /// The in-process host can start its independent reader as soon as
+    /// admission succeeds. A failed projection cancels that reader.
+    pub fn native_open(&mut self, prepare: impl Fn(Option<(&Path, &str)>) + Send + 'static) {
+        self.prepare_playback = Some(Box::new(prepare));
+    }
+
+    pub fn take_drawing(&mut self) -> Option<Drawing> {
+        self.drawing.take()
+    }
+
+    fn remember_saved(&mut self, mut view: Value) {
+        view.as_object_mut()
+            .unwrap()
+            .retain(|k, _| matches!(k.as_str(), "score" | "files" | "digest"));
+        self.saved_state = Some(Arc::new(view));
+    }
+
+    /// Desktop only. The bridge already has the projected score, so confirm
+    /// an exact local proposal with its journal checkpoint and inverse.
+    pub fn commit_projected(
+        &self,
+        command: &Value,
+        before_write: &mut dyn FnMut(),
+    ) -> Result<Option<Value>> {
+        if command["direct"] != true
+            || !matches!(
+                command["op"].as_str(),
+                Some(
+                    "notes"
+                        | "tempo"
+                        | "track"
+                        | "lane"
+                        | "move_card"
+                        | "solo"
+                        | "arrange"
+                        | "move_clip"
+                        | "trim_clip"
+                        | "mute_clip"
+                        | "slip_clip"
+                        | "delete_clip"
+                        | "place_pattern"
+                        | "undo"
+                        | "redo"
+                )
+            )
+            || command.get("operation_id").is_none()
+            || ["strict", "watch", "preview_origin", "verify_delivery"]
+                .iter()
+                .any(|k| command.get(*k).is_some())
+        {
+            return Ok(None);
+        }
+        let (cmd, _) = collaboration::options(command, true)?;
+        let op = field(&cmd, "op")?;
+        if matches!(op, "undo" | "redo")
+            && cmd
+                .as_object()
+                .unwrap()
+                .keys()
+                .any(|k| !matches!(k.as_str(), "op" | "token" | "direct"))
+        {
+            return Ok(None);
+        }
+        if arrangement::fields(op).is_some_and(|fields| {
+            cmd.as_object().unwrap().keys().any(|k| {
+                !matches!(k.as_str(), "op" | "token" | "direct") && !fields.contains(&k.as_str())
+            })
+        }) {
+            return Ok(None);
+        }
+        let base = field(&cmd, "token")?;
+        let operation = field(command, "operation_id")?;
+        let path = self.path()?;
+        let Some(mut delta) = self.editor.commit_delta_after(
+            path,
+            command,
+            "musician",
+            self.saved_state.as_deref(),
+            before_write,
+            |score, rate| {
+                let clock = music::Clock::new(rate, u64::MAX, score)?;
+                let plan = ArrangementEdit::plan_verified(score, &clock, &cmd, None)?;
+                Ok(if plan.playable { vec![] } else { plan.edits })
+            },
+        )?
+        else {
+            return Ok(None);
+        };
+        let mut reply = json!({"receipt":{
+            "op":op, "base":base, "token":delta["token"], "operation_id":operation,
+            "reversible":true, "path":path, "frames":delta["frames"],"target":delta["target"]
+        }});
+        reply["receipt"]["proposal"] = delta["proposal"].take();
+        reply["receipt"]["inverse"] = delta["inverse"].take();
+        if delta["restored"] == true {
+            reply["digest"] = self.saved_state.as_ref().unwrap()["digest"].clone();
+        } else {
+            reply["checkpoint"] = delta["checkpoint"].take();
+        }
+        Ok(Some(reply))
+    }
+
     pub fn path(&self) -> Result<&Path> {
         self.path.as_deref().context("Open a workspace first.")
     }
@@ -429,20 +543,23 @@ impl Desk {
         saved: SaveTarget,
         title: Option<String>,
         cmd: &Value,
-        desktop: bool,
+        desktop: Option<DesktopOpen>,
     ) -> Result<Value> {
-        let (mut view, history) = if desktop {
-            music::inspect_history(&path, Some("musician"))?
-        } else {
-            (inspect_as(&path, None, &self.agent.0)?, None)
-        };
-        ensure!(
-            !desktop || view["score"].get("playlist").is_some(),
-            NO_PLAYLIST
-        );
-        view["workspace"] = json!(path);
-        let mut response = if desktop {
-            let mut song = display::song(&path, &view)?;
+        let (mut response, editor) = if let Some(DesktopOpen {
+            editor,
+            view,
+            history,
+        }) = desktop
+        {
+            ensure!(view["score"].get("playlist").is_some(), NO_PLAYLIST);
+            let mut song = if let Some(prepare) = &self.prepare_playback {
+                prepare(Some((&path, field(&view, "token")?)));
+                display::project_song(&path, &view, Some(&mut self.drawing))
+                    .inspect_err(|_| prepare(None))?
+            } else {
+                display::song(&path, &view)?
+            };
+            song["inverses"] = json!(editor.take_inverses());
             if let Some(title) = title {
                 song["title"] = json!(title);
             }
@@ -452,12 +569,26 @@ impl Desk {
             if let Some(history) = history {
                 song["history"] = json!(history);
             }
-            json!({"song":song,"opened":true,"load_id":cmd["load_id"],"status":"Song opened"})
+            self.saved_state = Some(editor.unchanged_base(&view).unwrap_or_else(|| {
+                let mut saved_state = json!({});
+                for field in ["score", "files", "digest"] {
+                    saved_state[field] = view[field].clone();
+                }
+                Arc::new(saved_state)
+            }));
+            let mut response =
+                json!({"opened":true,"load_id":cmd["load_id"],"status":"Song opened"});
+            response["song"] = song;
+            (response, editor)
         } else {
-            view
+            let mut view = inspect_as(&path, None, &self.agent.0)?;
+            self.saved_state = None;
+            view["workspace"] = json!(path);
+            (view, music::ProjectEditor::default())
         };
         self.retire_monitor(&mut response);
         self.path = Some(path);
+        self.editor = editor;
         self.seen = None;
         self.saved = saved;
         self.listener = None;
@@ -538,12 +669,19 @@ impl Desk {
                     let mut work = untitled::Working::create(&work_root)?;
                     let ws = untitled::workspace(work.dir());
                     template::create(&ws, cmd)?;
+                    let editor = music::ProjectEditor::default();
+                    let (view, history) = editor.open_workspace(&ws, "musician")?;
+                    work.journal = Some(editor.start_working_journal(&ws)?);
                     let reply = self.open(
                         ws,
                         SaveTarget::Untitled,
                         Some(untitled::NAME.into()),
                         cmd,
-                        true,
+                        Some(DesktopOpen {
+                            editor,
+                            view,
+                            history,
+                        }),
                     )?;
                     let _ = work.describe(untitled::NAME, reply["song"]["digest"].as_str(), None);
                     self.working = Some(work);
@@ -560,8 +698,6 @@ impl Desk {
                     ensure!(is_song_path(&path), "Open a Philoop song (.{EXTENSION}).");
                 }
                 if desktop {
-                    let checked = snapshot(&path, None)?;
-                    ensure!(checked["score"].get("playlist").is_some(), NO_PLAYLIST);
                     let mut work = untitled::Working::create(&work_root)?;
                     let file_name = path.file_name().context("Missing song filename")?;
                     let title = path
@@ -570,7 +706,9 @@ impl Desk {
                         .to_string_lossy()
                         .into_owned();
                     let ws = work.dir().join(file_name);
-                    let opened = music::SavedSong::open(&path, &ws)?;
+                    let editor = music::ProjectEditor::default();
+                    let (opened, view, history) = editor.open_saved(&path, &ws, "musician")?;
+                    work.journal = Some(editor.start_working_journal(&ws)?);
                     let revert = cmd.get("revert").filter(|_| op == "open");
                     let recovering = revert.is_some() || untitled::is_backup(&path);
                     let (title, saved) = match revert {
@@ -581,11 +719,22 @@ impl Desk {
                         None if recovering => (title, SaveTarget::Untitled),
                         None => (title, SaveTarget::Verified(opened)),
                     };
-                    let mut reply = self.open(ws, saved, Some(title.clone()), cmd, true)?;
+                    let mut reply = self.open(
+                        ws,
+                        saved,
+                        Some(title.clone()),
+                        cmd,
+                        Some(DesktopOpen {
+                            editor,
+                            view,
+                            history,
+                        }),
+                    )?;
                     let digest = reply["song"]["digest"].as_str();
                     let digest = digest.filter(|_| !recovering);
                     let _ = work.describe(&title, digest, self.saved.path());
                     if recovering {
+                        self.saved_state = None;
                         reply["reverted"] = json!(true);
                         if self.saved.path().is_none() {
                             reply["untitled_backup"] = json!(path);
@@ -594,19 +743,10 @@ impl Desk {
                     self.working = Some(work);
                     return Ok(reply);
                 }
-                return self.open(path, SaveTarget::Untitled, None, cmd, false);
+                return self.open(path, SaveTarget::Untitled, None, cmd, None);
             }
             "save_song" if desktop => {
                 let overwrite = cmd["overwrite"] == true;
-                if let Some(expected) = cmd["digest"].as_str() {
-                    let current = snapshot(self.path()?, None)?;
-                    ensure!(
-                        current["digest"] == expected,
-                        "The workspace changed. Review the latest edit and try again."
-                    );
-                } else {
-                    let _ = self.view(cmd)?;
-                }
                 let requested = Path::new(field(cmd, "path")?);
                 let made = if overwrite {
                     None
@@ -615,9 +755,10 @@ impl Desk {
                 };
                 let saved = target().and_then(|dest| {
                     let view = if overwrite {
-                        self.saved.save(&dest)?
+                        self.saved.save(&dest, cmd)?
                     } else {
-                        let (view, song) = untitled::save_as(self.path()?, &dest)?;
+                        let (view, song) =
+                            untitled::save_as_revision(self.path()?, &dest, Some(cmd))?;
                         self.saved = SaveTarget::Verified(song);
                         view
                     };
@@ -632,12 +773,15 @@ impl Desk {
                     .context("Missing song name")?
                     .to_string_lossy()
                     .into_owned();
-                return Ok(json!({
+                let response = json!({
                     "saved_song": dest,
                     "saved_digest": saved["digest"],
+                    "saved_token": saved["token"],
                     "title": title,
                     "status": format!("Saved {}", dest.display()),
-                }));
+                });
+                self.remember_saved(saved);
+                return Ok(response);
             }
             "start_monitor" | "audition" | "release" | "monitor_status" | "cancel" | "pull"
             | "commit" | "stop_monitor"
@@ -730,12 +874,15 @@ impl Desk {
             }
             "refresh" => {
                 let path = self.path()?;
-                let (v, history) = music::inspect_history(path, Some("musician"))?;
+                let (v, history) = self.editor.open_workspace(path, "musician")?;
                 let mut song = display::song(path, &v)?;
+                song["inverses"] = json!(self.editor.take_inverses());
                 if let Some(history) = history {
                     song["history"] = json!(history);
                 }
-                return Ok(json!({"song":song,"status":"Shared edit received"}));
+                let mut reply = json!({"status":"Shared edit received"});
+                reply["song"] = song;
+                return Ok(reply);
             }
             _ => {}
         }
@@ -759,33 +906,33 @@ impl Desk {
         }
         let actor = if desktop { "musician" } else { &self.agent.0 };
         let mut view = if op == "preview_revert" && cmd.get("target").is_some() {
-            music::project(
+            Arc::new(music::project(
                 &path,
                 json!({"op":"preview_revert","expected":field(cmd,"token")?,"target":field(cmd,"target")?}),
-            )?
+            )?)
         } else if options.merge {
-            music::edit_base(&path, field(cmd, "token")?, actor)?
+            self.editor.edit_base(&path, field(cmd, "token")?, actor)?
         } else {
-            self.view(cmd)?
+            Arc::new(self.view(cmd)?)
         };
         if let Some((origin, score)) = options.chain.and_then(|chain| chain.before.as_ref()) {
             ensure!(
                 view["score"]["playlist"].is_object(),
                 "The Playlist was replaced"
             );
-            view["token"] = origin.clone();
-            view["score"] = score.clone();
+            Arc::make_mut(&mut view)["token"] = origin.clone();
+            Arc::make_mut(&mut view)["score"] = score.clone();
         }
         let token = field(&view, "token")?;
         let root = path.parent().context("Missing folder")?;
         options.validate_inputs(&view["score"])?;
-        let submission = Submission::new(&path, &view, cmd, actor, options);
+        let submission = Submission::new(&self.editor, &path, &view, cmd, actor, options);
         let run = |req| submission.run(req);
         match op {
             _ if PLANNED.contains(&op) || FILED.contains(&op) => self.arrangement(&submission),
             "preview_revert" => {
                 field(cmd, "target")?;
-                Ok(view)
+                Ok(Arc::unwrap_or_clone(view))
             }
             "revert" => run(
                 json!({"op":"revert","target":field(cmd,"target")?,"checked":field(cmd,"checked")?}),

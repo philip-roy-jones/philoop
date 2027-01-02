@@ -44,6 +44,26 @@ fn signal(n: usize) -> Vec<[f32; 2]> {
 }
 
 #[test]
+fn tempo_follows_audible_position_through_plugin_lookahead() -> Result<()> {
+    let mut s = Session::new(48000, 128, Output::Manual)?;
+    let input = signal(1024);
+    s.pcm(1, input.clone())?;
+    let graph = || Ok::<_, anyhow::Error>(vec![bus(1, None), delayed(1, false)?, hit(1, 1024)]);
+    s.submit(0, 1, graph()?)?;
+    s.play(0, vec![[0, 1024]], false)?;
+    assert_eq!(s.pull(100)?, input[..100]);
+    let tempo = philoop_engine::session::Tempo {
+        visits: std::sync::Arc::from([[0, 1024]]),
+        wrap: None,
+        frame: &|f| Ok(f * 2),
+    };
+    s.revise(1, 2, graph()?, true, Some(tempo))?;
+    assert_eq!(s.pull(100)?, input[200..300]);
+    assert_eq!((s.status().clock, s.status().position), (200, 300));
+    Ok(())
+}
+
+#[test]
 fn dry_wet_and_parallel_paths_are_aligned_from_the_first_through_last_sample() -> Result<()> {
     for (block, mix) in [(1, 0.), (37, 0.5), (128, 1.), (512, 0.25)] {
         let mut s = Session::new(48000, block, Output::Manual)?;
@@ -76,6 +96,32 @@ fn dry_wet_and_parallel_paths_are_aligned_from_the_first_through_last_sample() -
         assert_eq!(s.pull(1)?, [[0.; 2]]);
         s.play(0, vec![[10, 20]], false)?;
         assert_eq!(s.pull(10)?, expected[10..20]);
+    }
+    Ok(())
+}
+
+#[test]
+fn switching_a_fully_wet_insert_to_dry_preserves_the_delayed_input() -> Result<()> {
+    let input = signal(2048);
+    for block in [37, 128] {
+        let mut s = Session::new(48000, block, Output::Manual)?;
+        s.pcm(1, input.clone())?;
+        s.submit(0, 1, vec![bus(1, None), delayed(1, false)?, hit(1, 2048)])?;
+        s.play(0, vec![[0, 2048]], false)?;
+        assert_eq!(s.pull(301)?, input[..301]);
+        for (rev, mix) in [(1, 0.), (2, 1.), (3, 0.5)] {
+            s.submit(
+                rev,
+                rev + 1,
+                vec![Edit::Mix {
+                    id: 1,
+                    mix,
+                    ramp: 0,
+                }],
+            )?;
+            let start = 301 * rev as usize;
+            assert_eq!(s.pull(301)?, input[start..start + 301]);
+        }
     }
     Ok(())
 }
