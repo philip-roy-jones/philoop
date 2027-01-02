@@ -52,7 +52,6 @@ impl Curve {
             .or_else(|| clips.first().map(|c| &c.source));
         Lane {
             mode: self.lane.mode,
-            bypass: self.lane.bypass,
             points: source.map(|s| s.points.clone()).unwrap_or_default(),
             bends: source.map(|s| s.bends.clone()).unwrap_or_default(),
             ..Lane::default()
@@ -136,7 +135,6 @@ impl Playlist {
         };
         let lane = Lane {
             mode: source.mode,
-            bypass: source.bypass,
             ..Lane::default()
         };
         let mut clips = curve.lane.clips(bar).into_owned();
@@ -350,7 +348,8 @@ impl Playlist {
         Ok(lanes)
     }
 
-    pub(crate) fn resolve_curves(&mut self, score: &Value) -> Result<()> {
+    /// Add the linked lanes to `automation`, for playing and reading controls.
+    pub fn resolve_curves(&mut self, score: &Value) -> Result<()> {
         for (owner, lanes) in self.linked_lanes(score)? {
             self.automation.entry(owner).or_default().extend(lanes);
         }

@@ -16,7 +16,13 @@ mod connections;
 pub use connections::{connect_edits, ConnectionChange};
 mod curves;
 pub use curves::{Curve, CurveLink};
+mod lanes;
+pub(crate) use lanes::lanes_switched;
+pub use lanes::{lane_name, Lanes, Row, RowChange};
 mod parts;
+mod picker;
+pub use picker::Picker;
+pub(crate) use picker::{is_card, number_cards};
 mod positions;
 mod rows;
 mod sources;
@@ -139,6 +145,10 @@ pub struct Playlist {
         deserialize_with = "deserialize_some"
     )]
     pub order: Option<Vec<String>>,
+    /// The picker's order by card, highest on top. Cards without a number sit
+    /// below the numbered ones in their original order.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub picker: BTreeMap<String, u64>,
     /// Node coordinates in the routing graph by track ID, including Master as `backing`.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub graph_positions: BTreeMap<String, [f32; 2]>,
@@ -159,6 +169,9 @@ pub struct Playlist {
     pub patterns: BTreeMap<String, Pattern>,
     /// MIDI clips.
     pub placements: BTreeMap<String, Placement>,
+    /// Names, colors and lights of Playlist lanes by number. Every new song
+    /// saves the map, so first edits to different lanes stay independent.
+    pub rows: BTreeMap<u16, Row>,
     /// Ticks, so a marker stays on its bar when the tempo changes.
     pub markers: BTreeMap<String, u64>,
     /// Mixer and PACT curves keyed by track (including `backing`), then by
@@ -2779,6 +2792,12 @@ impl Playlist {
                     }
                     Some(row.to_owned())
                 }));
+                edits.extend(dest.keys().map(|parameter| {
+                    self.rename_card(
+                        &format!("{owner}/{parameter}"),
+                        &format!("{track}/{parameter}"),
+                    )
+                }));
                 dest.extend(self.automation.get(track).into_iter().flatten());
                 edits.push(put_map(
                     json!(["playlist", "automation", owner]),
@@ -3050,6 +3069,7 @@ impl Playlist {
             "A song holds at most {TRACKS} tracks"
         );
         self.validate_rows(&tracks)?;
+        self.validate_lanes(score)?;
         positions::validate(self, &tracks)?;
         let bus = |id: &str| tracks.get(id).is_some_and(|t| t.kind == Kind::Bus);
         let mut positions = BTreeMap::new();
@@ -3457,7 +3477,7 @@ pub(crate) fn expand(
     clock: &Clock,
     frames: u64,
     sampler_notes: &mut SamplerNotes,
-) -> Result<(BTreeSet<String>, crate::score::Automation)> {
+) -> Result<(Lanes, BTreeSet<String>, crate::score::Automation)> {
     if raw.get("playlist").is_none() {
         return Ok(Default::default());
     }
@@ -3467,13 +3487,15 @@ pub(crate) fn expand(
             "Reserved clip event ID in {kind}"
         );
     }
-    let mut list = Playlist::read(raw)?;
+    let list = Playlist::read(raw)?;
     list.validate(raw)?;
+    let lanes = list.lanes(raw)?;
+    let mut list = list.heard(&lanes);
     list.resolve_curves(raw)?;
     let bar = Meter::read(raw)?.bar();
     let tracks = track_rows(raw)?;
     let muted = crate::arrange::rows(raw, "clips")?
-        .filter(|(_, clip)| clip["mute"] == true)
+        .filter(|(_, clip)| clip["mute"] == true || lanes.silences_audio(clip))
         .map(|(id, _)| id.clone())
         .collect();
     let voiced: BTreeSet<String> = tracks
@@ -3665,6 +3687,7 @@ pub(crate) fn expand(
         }
     }
     Ok((
+        lanes,
         muted,
         crate::score::automation_frames(list.automation, clock)?,
     ))

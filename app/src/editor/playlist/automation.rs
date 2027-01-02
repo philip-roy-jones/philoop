@@ -212,17 +212,13 @@ impl Target<'_> {
             && !app.pages.needs_refresh
         {
             match cmd {
-                Some(Shortcut::Bypass | Shortcut::ToggleMode) if present => {
+                Some(Shortcut::ToggleMode) if present => {
                     let mut next = lane.clone();
-                    if cmd == Some(Shortcut::Bypass) {
-                        next.bypass = !next.bypass;
+                    next.set_mode(if next.mode == Mode::Step {
+                        Mode::Linear
                     } else {
-                        next.set_mode(if next.mode == Mode::Step {
-                            Mode::Linear
-                        } else {
-                            Mode::Step
-                        });
-                    }
+                        Mode::Step
+                    });
                     self.save(app, &next);
                 }
                 Some(Shortcut::Paste) if self.compatible(app) => {
@@ -241,9 +237,11 @@ impl Target<'_> {
                         Some((self.control.clone(), lane.clone()));
                     app.status = "Automation copied".into();
                     if cmd == Some(Shortcut::Cut) {
-                        if !self.track.is_empty() {
+                        if let Some(d) = s.pages.as_ref().filter(|_| !self.track.is_empty()) {
                             let row_id = format!("{}/{}", self.track, self.parameter);
-                            app.editor.playlist.automation.drafts.insert(row_id);
+                            let card = d.playlist.card_number(&format!("automation:{row_id}"));
+                            let drafts = &mut app.editor.playlist.automation.drafts;
+                            drafts.insert(row_id, (card, 0));
                         }
                         self.save(
                             app,
@@ -301,13 +299,15 @@ enum Shortcut {
     Delete,
     Clear,
     ToggleMode,
-    Bypass,
 }
 
 #[derive(Default)]
 pub(super) struct Panel {
     pub(super) hidden: bool,
-    pub(super) drafts: BTreeSet<String>,
+    /// Automation without a point yet and its place in the picker: right above
+    /// the card with the first number, the latest highest. Cut automation has 0
+    /// and stays where its card was.
+    pub(super) drafts: BTreeMap<String, (u64, u64)>,
     targets: BTreeMap<String, std::sync::Arc<ControlTarget>>,
     target: Option<(String, String)>,
     added: Option<String>,
@@ -331,7 +331,7 @@ impl Panel {
         }
         self.displayed_digest.clone_from(&s.digest);
         self.targets.clear();
-        self.drafts.retain(|row| {
+        self.drafts.retain(|row, _| {
             row.split_once('/').is_some_and(|(id, parameter)| {
                 (id == "backing" || d.score["tracks"].get(id).is_some())
                     && d.playlist.linked_curve(id, parameter).is_none()
@@ -342,6 +342,17 @@ impl Panel {
                         .is_some_and(|m| m.contains_key(parameter))
             })
         });
+    }
+
+    /// Add a draft on top of the picker, unless the row already is one.
+    fn draft(&mut self, d: &Pages, row: &str) -> bool {
+        let new = !self.drafts.contains_key(row);
+        if new {
+            let top = d.playlist.picker.values().copied().max().unwrap_or(0);
+            let last = self.drafts.values().map(|place| place.1).max().unwrap_or(0);
+            self.drafts.insert(row.into(), (top, last + 1));
+        }
+        new
     }
 
     fn dismiss(&mut self, track: &str, parameter: &str) {
@@ -411,6 +422,7 @@ impl Studio {
         );
         let graph = Graph {
             local: true,
+            silent: false,
             clip: None,
             lane,
             bounds: [0, view.tick(grid.right()).round() as u64],
@@ -450,12 +462,12 @@ impl Studio {
         if let Some(id) = panel.added.take_if(|id| d.playlist.curves.contains_key(id)) {
             panel.reveal("", &id);
             st.rack.arm_curve(Some(format!("/{id}")));
-            st.rack.reveal_source = Some(format!("/{id}"));
+            st.rack.reveal = Some(format!("automation:/{id}"));
             st.tool = Tool::Draw;
         }
         if panel
             .target_row()
-            .is_some_and(|row| !panel.drafts.contains(&row) && ac::row_lane(d, &row).is_none())
+            .is_some_and(|row| !panel.drafts.contains_key(&row) && ac::row_lane(d, &row).is_none())
         {
             panel.armed = false;
             panel.unfocus();
@@ -483,7 +495,8 @@ impl Studio {
         if self.editor.track != track {
             self.select_track(&track);
         }
-        let panel = &mut self.editor.playlist.automation;
+        let st = &mut self.editor.playlist;
+        let panel = &mut st.automation;
         let pages = self.song.as_ref().and_then(|s| s.pages.as_ref());
         if let Some(id) = pages.and_then(|d| d.playlist.linked_curve(&track, &parameter)) {
             panel.reveal("", id);
@@ -492,13 +505,14 @@ impl Studio {
                 d.playlist.stored_parameter(&track, &parameter)
             });
             let row = format!("{track}/{parameter}");
-            if !pages.is_some_and(|d| d.view.playlist_order.contains(&row)) {
-                panel.drafts.insert(row);
+            if pages.is_some_and(|d| !d.view.playlist_order.contains(&row) && panel.draft(d, &row))
+            {
+                st.rack.reveal = Some(format!("automation:{row}"));
             }
             panel.reveal(&track, parameter);
         }
-        self.editor.playlist.rack.arm_curve(panel.target_row());
-        self.editor.playlist.tool = Tool::Draw;
+        st.rack.arm_curve(panel.target_row());
+        st.tool = Tool::Draw;
         self.ctx.request_repaint();
     }
 
@@ -538,7 +552,7 @@ impl Studio {
             .and_then(|lanes| lanes.keys().next())
             .cloned()
             .or_else(|| {
-                panel.drafts.iter().find_map(|row| {
+                panel.drafts.keys().find_map(|row| {
                     let (id, key) = row.split_once('/')?;
                     (id == track).then(|| key.to_owned())
                 })
@@ -704,10 +718,6 @@ impl Studio {
         });
     }
 
-    pub(super) fn rack_automation_bypass(&mut self, s: &Song, d: &Pages, row: &str) {
-        self.automation_action(s, d, row, |_, _, _, _| Some(Shortcut::Bypass));
-    }
-
     fn automation_action(
         &mut self,
         s: &Song,
@@ -844,7 +854,7 @@ impl Studio {
             let panel = &self.editor.playlist.automation;
             let rows = &self.editor.playlist.rows;
             let target = panel.target_row();
-            for row in panel.drafts.iter().chain(&target) {
+            for row in panel.drafts.keys().chain(&target) {
                 if let Some(n) = rows
                     .position(row, None)
                     .or_else(|| rows.number.get(row).copied())
@@ -895,8 +905,6 @@ impl Studio {
             let lane = preview.as_ref().unwrap_or(stored);
             let color = if preview.is_some() {
                 controls::RED
-            } else if lane.bypass {
-                QUIET
             } else {
                 blend(ac::color(d, &row), WHITE, 0.14)
             };
@@ -904,6 +912,7 @@ impl Studio {
                 grid,
                 curve_input: inline.is_some_and(|(at, source)| *at == n && source == &row),
                 number: n,
+                silent: !d.lanes.heard(n),
                 default: self.editor.playlist.rows.position(&row, None).unwrap_or(n),
                 area,
                 view: v,
@@ -942,6 +951,7 @@ struct Band<'a> {
     grid: &'a Response,
     curve_input: bool,
     number: u16,
+    silent: bool,
     default: u16,
     area: Rect,
     view: &'a View,
@@ -1020,19 +1030,20 @@ impl Band<'_> {
             if !visible.is_positive() {
                 continue;
             }
+            let silent = clip.mute || self.silent;
             let graph = Graph {
                 local: false,
+                silent,
                 view: v,
                 area: visible,
                 key,
-                color: if clip.mute { QUIET } else { color },
+                color: if silent { QUIET } else { color },
                 base: key.control.base,
                 clip: Some(clip),
                 bounds,
                 lane,
             };
-            let mut part = clip.visible_lane(lane.mode);
-            part.bypass = clip.mute || lane.bypass;
+            let part = clip.visible_lane(lane.mode);
             graph.show(
                 app,
                 ui,
@@ -1050,6 +1061,7 @@ impl Band<'_> {
             visible.max.x = visible.max.x.min(v.x(gap[1] as f64));
             let graph = Graph {
                 local: false,
+                silent: self.silent,
                 view: v,
                 area: visible,
                 key,
@@ -1076,6 +1088,7 @@ impl Band<'_> {
 
 struct Graph<'a> {
     local: bool,
+    silent: bool,
     clip: Option<&'a AutomationClip>,
     lane: &'a Lane,
     bounds: [u64; 2],
@@ -1497,7 +1510,7 @@ impl Graph<'_> {
             ));
             return;
         }
-        let color = if lane.bypass { QUIET } else { self.color };
+        let color = self.color;
         let first = lane.points.partition_point(|p| p.0 < start);
         let last = lane.points.partition_point(|p| p.0 <= end);
         let visible = &lane.points[first..last];
@@ -1518,7 +1531,7 @@ impl Graph<'_> {
             line.push(at);
             t = point.0;
         }
-        if !lane.bypass {
+        if !self.silent {
             let base = if self.key.parameter == "pan" {
                 self.key.y(self.plot(), 0.)
             } else {

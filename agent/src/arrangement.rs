@@ -1,7 +1,9 @@
 use super::*;
-use music::automation::ClipEdit;
-use music::playlist::{self, EqChange, Instrument, NewTrack, Note, Playlist, Sampler, TrackChange};
-use std::collections::{BTreeMap, BTreeSet};
+use music::automation::{ClipEdit, Lane};
+use music::playlist::{
+    self, EqChange, Instrument, NewTrack, Note, Playlist, RowChange, Sampler, TrackChange,
+};
+use std::collections::BTreeMap;
 
 pub(crate) const SLOTS: usize = playlist::FX_SLOTS;
 pub(crate) const EFFECTS: [&str; 2] = ["gain", "lowpass"];
@@ -117,12 +119,30 @@ pub(crate) fn instrument_arg(cmd: &Value) -> Result<Option<&str>> {
         .transpose()
 }
 
-fn playlist_row_arg(cmd: &Value) -> Result<String> {
-    let row = track_arg(cmd, "track")?;
-    Ok(match row.strip_prefix("master/") {
+/// A lane copied from an older song may say bypass:false. Nothing can turn one off.
+fn automation_lane(value: &Value) -> Result<Lane> {
+    ensure!(
+        value.get("bypass").is_none_or(|v| v == false),
+        "Automation is always on. Mute its clips instead of using bypass"
+    );
+    Ok(serde_json::from_value(value.clone())?)
+}
+
+/// Master's automation is saved under its score ID.
+fn automation_row(row: &str) -> String {
+    match row.strip_prefix("master/") {
         Some(parameter) => format!("backing/{parameter}"),
         None => row.to_owned(),
-    })
+    }
+}
+
+/// A picker card by its ID in `song.pages.picker`.
+fn card_arg(cmd: &Value, key: &str) -> Result<Option<String>> {
+    let card = opt::<String>(cmd, key)?;
+    Ok(card.map(|card| match card.strip_prefix("automation:") {
+        Some(row) => format!("automation:{}", automation_row(row)),
+        None => card,
+    }))
 }
 
 /// A fixed FX slot, 1 to 25 in a request and 0-based in the score.
@@ -171,11 +191,12 @@ pub(crate) fn effect(kind: &str, stereo: bool) -> Result<Value> {
 impl ArrangementEdit {
     /// Check that a derived operation (such as copying the notes of a clip)
     /// still describes the result the editor intended. Notes and raw edits
-    /// carry complete old values, so only their individual changes apply.
+    /// carry complete old values, so only their individual changes apply. A
+    /// moved card keeps the place it was given among any newer ones.
     pub(super) fn check_rebased(current: &Value, command: &Value, merged: &[Value]) -> Result<()> {
         let op = field(command, "op")?;
         if !(PLANNED.contains(&op) || (op == "add_track" && command["kind"] == "bus"))
-            || matches!(op, "notes" | "arrange")
+            || matches!(op, "notes" | "arrange" | "move_card")
             || (op == "automation" && command["parameter"] == "sampler/normalize")
         {
             return Ok(());
@@ -435,11 +456,33 @@ impl ArrangementEdit {
                     routed && sound,
                 ))
             }
-            "solo" => {
-                let tracks: BTreeSet<String> = opt(cmd, "tracks")?
-                    .context("Supply tracks, the soloed set ([] clears every solo)")?;
-                Ok(Self::edit(playlist::solo_edits(score, &tracks)?, false))
+            "lane" => {
+                let row = opt(cmd, "row")?.context("Choose a lane with row, 1 to 500")?;
+                let change = RowChange {
+                    name: opt_nullable(cmd, "name")?.map(Option::unwrap_or_default),
+                    color: opt_nullable(cmd, "color")?,
+                    mute: opt(cmd, "mute")?,
+                    solo: opt(cmd, "solo")?,
+                };
+                ensure!(
+                    change != RowChange::default(),
+                    "Supply a name, color, mute or solo for the lane"
+                );
+                let switched = change.mute.is_some() || change.solo.is_some();
+                Ok(Self::edit(
+                    list()?.row_edits(row, &change)?,
+                    switched && sound,
+                ))
             }
+            "solo" => match (opt(cmd, "tracks")?, opt(cmd, "rows")?) {
+                (Some(tracks), None) => {
+                    Ok(Self::edit(playlist::solo_edits(score, &tracks)?, false))
+                }
+                (None, Some(rows)) => Ok(Self::edit(list()?.solo_row_edits(&rows)?, sound)),
+                _ => bail!(
+                    "Supply either tracks or rows, the whole soloed set ([] clears every solo)"
+                ),
+            },
             "delete_track" => Ok(Self::edit(
                 list()?.delete_track_edits(score, track_arg(cmd, "track")?)?,
                 sound,
@@ -453,16 +496,22 @@ impl ArrangementEdit {
                     .as_u64()
                     .context("Choose the 0-based row to move it to")?;
                 let to = usize::try_from(to).unwrap_or(usize::MAX);
+                let track = track_arg(cmd, "track")?;
                 if op == "move_playlist_track" {
-                    let edits =
-                        list()?.move_playlist_track_edits(score, &playlist_row_arg(cmd)?, to)?;
+                    let edits = list()?.move_playlist_track_edits(score, track, to)?;
                     Ok(Self::edit(edits, false))
                 } else {
                     Ok(Self::edit(
-                        playlist::move_track_edits(score, track_arg(cmd, "track")?, to)?,
+                        playlist::move_track_edits(score, track, to)?,
                         sound,
                     ))
                 }
+            }
+            "move_card" => {
+                let card = card_arg(cmd, "card")?.context("Choose a card in song.pages.picker")?;
+                let below = card_arg(cmd, "below")?;
+                let edits = list()?.move_card_edits(score, clock, &card, below.as_deref())?;
+                Ok(Self::edit(edits, false))
             }
             "group_tracks" => {
                 let tracks: Vec<String> =
@@ -482,7 +531,7 @@ impl ArrangementEdit {
             }
             "automation_clip" => {
                 let list = list()?;
-                let row = playlist_row_arg(cmd)?;
+                let row = automation_row(track_arg(cmd, "track")?);
                 let (owner, key) = row
                     .split_once('/')
                     .context("Choose an automation row such as /1 or master/gain")?;
@@ -532,8 +581,7 @@ impl ArrangementEdit {
                         op == "automation_curve" && !remove && cmd.get("lane").is_none(),
                         "Supply only the local curve source"
                     );
-                    let lane = serde_json::from_value(source.clone())
-                        .context("Invalid automation source")?;
+                    let lane = automation_lane(source).context("Invalid automation source")?;
                     return Ok(Self::edit(
                         list()?.curve_source_edits(field(cmd, "id")?, bar()?, lane)?,
                         false,
@@ -546,7 +594,7 @@ impl ArrangementEdit {
                 let lane = if remove {
                     None
                 } else {
-                    Some(serde_json::from_value(cmd["lane"].clone()).context("Invalid lane")?)
+                    Some(automation_lane(&cmd["lane"]).context("Invalid lane")?)
                 };
                 let list = list()?;
                 let edits = if op == "automation_curve" {
@@ -828,11 +876,13 @@ pub const PLANNED: &[&str] = &[
     "track",
     "connect",
     "graph_position",
+    "lane",
     "solo",
     "delete_track",
     "clone_track",
     "move_track",
     "move_playlist_track",
+    "move_card",
     "group_tracks",
     "automation",
     "add_automation",
@@ -920,10 +970,12 @@ pub(crate) fn fields(op: &str) -> Option<&'static [&'static str]> {
         ],
         "connect" => &["track", "to", "new_insert", "from", "gain", "pre", "remove"],
         "graph_position" => &["track", "x", "y"],
-        "solo" => &["tracks"],
+        "lane" => &["row", "name", "color", "mute", "solo"],
+        "solo" => &["tracks", "rows"],
         "delete_track" => &["track"],
         "clone_track" => &["track", "id", "name"],
         "move_track" | "move_playlist_track" => &["track", "to"],
+        "move_card" => &["card", "below"],
         "group_tracks" => &["tracks", "name", "id"],
         "automation" => &["track", "parameter", "lane", "remove"],
         "add_automation" => &["id"],

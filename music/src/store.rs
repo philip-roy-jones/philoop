@@ -163,6 +163,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 struct Db {
     playlist: bool,
+    silent_lanes: bool,
     routed_backing: bool,
     path: PathBuf,
     actor: String,
@@ -325,6 +326,7 @@ impl Db {
     fn new(path: &Path, actor: &str) -> Self {
         Self {
             playlist: false,
+            silent_lanes: false,
             routed_backing: false,
             path: path.to_owned(),
             actor: actor.to_string(),
@@ -378,6 +380,7 @@ impl Db {
             history(&tx, &self.actor, imported)?
         };
         self.playlist = playlist;
+        self.silent_lanes = crate::playlist::lanes_switched(&data["score"]);
         self.identity = identity;
         self.seq = imported;
         let backing = &data["score"]["tracks"]["backing"];
@@ -509,6 +512,7 @@ impl Db {
             let batch: Vec<Value> = serde_json::from_str(&row.get::<_, String>(1)?)?;
             if batch.iter().any(|e| {
                 (!crate::score::supported(e) && !crate::score::visual(e))
+                    || (self.silent_lanes && crate::score::changes_lane(e))
                     || (self.routed_backing
                         && e["path"][0] == "tracks"
                         && e["path"].get(2).is_none())

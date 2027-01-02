@@ -559,7 +559,9 @@ fn mixer_automation_preserves_manual_switches_and_mutes_pre_sends() -> Result<()
         &db,
         &v,
         json!([
-            {"path":["playlist","automation","lead","slot/zero/bypass","bypass"],"value":true}
+            {"path":["playlist","automation","lead","slot/zero/bypass"],"value":{"mode":"step","clips":[
+                {"id":"1","tick":0,"length":8,"mute":true,"source":{"points":[[0,0],[6,1],[8,0]]}}
+            ]}}
         ]),
     )?;
     follow(&mut live, &next)?;
@@ -629,7 +631,9 @@ fn batch_reproduces_faders_and_sends_at_the_original_song_position() -> Result<(
             "pan":{"points":[[0,-1.],[960,1.]]},
             "send:verb":{"points":[[0,1.],[960,0.]]}
         },
-        "keys":{"pan":{"bypass":true,"points":[[0,-1.]]}},
+        "keys":{"pan":{"clips":[
+            {"id":"1","tick":0,"length":960,"mute":true,"source":{"points":[[0,-1.]]}}
+        ]}},
         "bass":{"send:verb":{"mode":"step","points":[[0,0.],[100,0.8]]}},
         "backing":{"gain":{"points":[[0,0.3],[9000,1.]]}}
     });
@@ -1041,6 +1045,83 @@ fn a_muted_audio_track_or_clip_is_silent_and_follows_while_playing() -> Result<(
     assert_ne!(playing[48000..52800], expected[48000..52800]);
     assert_eq!(next["frames"], SONG);
     assert_eq!(next["score"]["clips"], v["score"]["clips"]);
+    Ok(())
+}
+
+#[test]
+fn lane_lights_and_clips_changing_lanes_follow_while_playing() -> Result<()> {
+    let _render = RENDERS.shared();
+    let dir = tempfile::tempdir()?;
+    let mut song = studio(dir.path())?;
+    song["score"]["tracks"]["loop"] = track("audio", "Loop", 4);
+    song["score"]["clips"] =
+        json!({"loop":{"take":"Kick","track":"loop","span":[120000,124800],"row":5}});
+    song["score"]["playlist"]["rows"] = json!({});
+    let db = dir.path().join("song.phlp");
+    let mut v = create(&db, &song)?;
+    let open = hear(&db, &v)?;
+    let mut s = Session::open_native(&db, "musician", Stop::default())?;
+    s.prepare(128, Output::Manual, Registry::default())?;
+    s.command(json!({"op":"play","epoch":0}))?;
+    assert_eq!(s.pull(12000)?, open[..12000]);
+    let lane = |n: &str, row: Value| json!([{"path":["playlist","rows",n],"value":row}]);
+    let clip = |id: &str| json!(["playlist", "placements", id, "row"]);
+    let steps = [
+        (lane("1", json!({"mute":true})), vec!["keys.1"], vec![]),
+        (
+            lane("5", json!({"solo":true})),
+            vec!["keys.1", "kick.1", "kick.2", "hat.1", "hat.2", "bass.1"],
+            vec![],
+        ),
+        (lane("5", json!({})), vec!["keys.1"], vec![]),
+        (
+            json!([{"path":clip("hat.2"),"value":1}]),
+            vec!["keys.1", "hat.2"],
+            vec![],
+        ),
+        (
+            json!([{"path":["clips","loop","row"],"value":1}]),
+            vec!["keys.1", "hat.2"],
+            vec!["loop"],
+        ),
+        (
+            lane("1", json!({"name":"Out","mute":true})),
+            vec!["keys.1", "hat.2"],
+            vec!["loop"],
+        ),
+    ];
+    for (i, (edits, midi, audio)) in steps.into_iter().enumerate() {
+        v = edit(&db, &v, edits)?;
+        follow(&mut s, &v)?;
+        assert!(s.prepared() && s.status()["playing"] == true, "step {i}");
+        let expected = hear(&db, &v)?;
+        let muted = midi
+            .iter()
+            .map(|id| json!({"path":["playlist","placements",id,"mute"],"value":true}))
+            .chain(
+                audio
+                    .iter()
+                    .map(|id| json!({"path":["clips",id,"mute"],"value":true})),
+            )
+            .collect();
+        let clips = variant(
+            dir.path(),
+            &song,
+            &format!("clips-{i}"),
+            Value::Array(muted),
+        )?;
+        assert_eq!(expected, clips, "step {i}");
+        assert_ne!(expected, open, "step {i}");
+        let frame = s.status()["frame"].as_u64().unwrap() as usize;
+        let heard = s.pull(12000)?;
+        assert_eq!(heard, expected[frame..frame + 12000], "step {i}");
+    }
+    let frame = s.status()["frame"].as_u64().unwrap() as usize;
+    let rest = s.pull(SONG as usize - frame)?;
+    assert_eq!(rest, hear(&db, &v)?[frame..]);
+    for (id, place) in v["score"]["playlist"]["placements"].as_object().unwrap() {
+        assert!(place.get("mute").is_none(), "{id}");
+    }
     Ok(())
 }
 

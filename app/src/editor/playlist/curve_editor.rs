@@ -61,12 +61,6 @@ impl Studio {
                 self.edit(json!({"op":"automation_curve","id":id,"source":source}));
             }
         }
-        tools.separator();
-        let bypass = tools.selectable_label(source.bypass, "Bypass");
-        if bypass.clicked() {
-            source.bypass = !source.bypass;
-            self.edit(json!({"op":"automation_curve","id":id,"source":source}));
-        }
         let min_bars = curve.source_length(meter.bar()) / meter.bar();
         let key = ui.id().with(("curve-bars", id));
         let mut bars = ui

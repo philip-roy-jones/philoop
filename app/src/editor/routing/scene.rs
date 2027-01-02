@@ -496,13 +496,13 @@ impl Studio {
                     if level > 1. { ACCENT } else { METER },
                 );
             }
+        }
+        if t.is_none_or(|t| t.kind == Kind::Bus) {
             if s > 0.32 {
                 let button =
                     Rect::from_center_size(at(146., 17.), Vec2::splat((20. * s).clamp(14., 23.)));
                 self.track_light(ui, d, t, button, &format!("routing-mute-{id}"));
             }
-        }
-        if t.is_none_or(|t| t.kind == Kind::Bus) {
             p.circle_filled(r.left_center(), 6. * s, BG);
             p.circle_stroke(r.left_center(), 5. * s, Stroke::new(1.7_f32, WHITE));
             self.pages

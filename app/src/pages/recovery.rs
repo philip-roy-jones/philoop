@@ -1,4 +1,5 @@
 use super::*;
+use philoop_music::playlist::lane_name;
 
 fn summary(command: &Value, song: Option<&Song>) -> String {
     let op = command["op"].as_str().unwrap_or("edit");
@@ -8,9 +9,37 @@ fn summary(command: &Value, song: Option<&Song>) -> String {
         .map(name)
         .find(|s| !s.is_empty())
         .unwrap_or_default();
+    let list = song
+        .and_then(|s| s.pages.as_ref())
+        .map(|pages| &pages.playlist);
+    let lane = |n: &Value| {
+        let n = n.as_u64().and_then(|n| n.try_into().ok()).unwrap_or(1);
+        list.map_or_else(|| lane_name(n), |list| list.lane_label(n))
+    };
     match op {
         "notes" => format!("Edit notes in {subject}"),
+        "lane" => {
+            let fields: Vec<_> = ["name", "color", "mute", "solo"]
+                .into_iter()
+                .filter(|field| command.get(field).is_some())
+                .collect();
+            format!("Edit {} of {}", fields.join(" and "), lane(&command["row"]))
+        }
+        "solo" if command["rows"].is_array() => {
+            let lanes: Vec<_> = command["rows"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(lane)
+                .collect();
+            if lanes.is_empty() {
+                "End the lane solo".into()
+            } else {
+                format!("Solo {}", lanes.join(" and "))
+            }
+        }
         "tempo" => format!("Set the tempo to {} BPM", command["bpm"]),
+        "move_card" => "Reorder the picker".into(),
         "arrange" => {
             let first = &command["edits"][0];
             let path = &first["path"];
@@ -20,16 +49,16 @@ fn summary(command: &Value, song: Option<&Song>) -> String {
                     .as_str()
                     .or_else(|| path[2].as_str())
                     .unwrap_or("clip");
-                let clip = song
-                    .and_then(|s| s.pages.as_ref())
-                    .and_then(|p| p.playlist.patterns.get(clip))
+                let clip = list
+                    .and_then(|list| list.patterns.get(clip))
                     .map_or(clip, |p| p.name.as_str());
-                match (value["row"].as_u64(), value["tick"].as_u64()) {
-                    (Some(lane), Some(tick)) => {
+                match value["tick"].as_u64() {
+                    Some(tick) if value["row"].is_u64() => {
                         let meter = song.map(|s| s.meter).unwrap_or_default();
                         let bar = tick / meter.bar() + 1;
                         let beat = tick % meter.bar() / meter.pulse() + 1;
-                        format!("Place {clip} on Lane {lane}, bar {bar}, beat {beat}")
+                        let lane = lane(&value["row"]);
+                        format!("Place {clip} on {lane}, bar {bar}, beat {beat}")
                     }
                     _ => format!("Edit placement of {clip}"),
                 }
@@ -163,6 +192,24 @@ impl Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lane_recovery_names_the_lane_and_what_changes() {
+        for (edit, text) in [
+            (
+                json!({"op":"lane","row":3,"name":"Drums","color":null}),
+                "Edit name and color of Lane 3",
+            ),
+            (
+                json!({"op":"lane","row":12,"mute":true}),
+                "Edit mute of Lane 12",
+            ),
+            (json!({"op":"solo","rows":[2,5]}), "Solo Lane 2 and Lane 5"),
+            (json!({"op":"solo","rows":[]}), "End the lane solo"),
+        ] {
+            assert_eq!(summary(&edit, None), text);
+        }
+    }
 
     #[test]
     fn placement_recovery_is_readable_without_edit_json() {

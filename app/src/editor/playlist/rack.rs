@@ -18,19 +18,33 @@ pub(super) struct Rack {
     pub(super) armed: Option<String>,
     pub(super) midi: Option<String>,
     midi_order: Vec<String>,
-    reveal_midi: Option<String>,
-    pub(super) reveal_source: Option<String>,
+    /// A card to scroll to once it's in the list.
+    pub(super) reveal: Option<String>,
+    top: Option<picker::Top>,
     pub(super) pending_audio: Option<String>,
     audio: HashMap<String, String>,
     instruments: Vec<(Rect, String)>,
     cards: Vec<(Rect, String)>,
     clicked: Option<(Id, f64)>,
-    pub(super) drag: Option<String>,
+    /// The dragged card and what to call it over the Playlist.
+    pub(super) drag: Option<(String, String)>,
 }
 
 impl Rack {
     pub(super) fn midi_tab(&self) -> bool {
         self.tab == Tab::Midi
+    }
+
+    /// The selected audio or automation card.
+    pub(super) fn armed_card(&self) -> Option<String> {
+        let source = self.armed.as_deref()?;
+        Some(if source.contains('/') {
+            format!("automation:{source}")
+        } else if let Some(clip) = self.audio.get(source) {
+            format!("clip:{clip}")
+        } else {
+            format!("audio:{source}")
+        })
     }
 
     pub(super) fn arm_curve(&mut self, row: Option<String>) {
@@ -43,7 +57,7 @@ impl Rack {
         self.midi
             .take_if(|id| !d.playlist.patterns.contains_key(id));
         self.armed
-            .take_if(|id| !d.view.playlist_order.contains(id) && !panel.drafts.contains(id));
+            .take_if(|id| !d.view.playlist_order.contains(id) && !panel.drafts.contains_key(id));
         self.audio.retain(|track, id| {
             d.view
                 .audio
@@ -243,20 +257,24 @@ impl Studio {
                     }
                 }
             });
-        if let Some(id) = reorder {
-            let channels: Vec<_> = instruments.iter().map(|t| t.id.as_str()).collect();
-            self.drag_order(ui, d, id, &channels, &scroll, ROW);
+        if let Some(from) = reorder.and_then(|id| instruments.iter().position(|t| t.id == id)) {
+            self.drag_order(ui, d, &scroll, ROW, instruments.len(), |gap| {
+                let to = if gap > from { gap - 1 } else { gap };
+                (to != from).then(|| move_instrument(d, &instruments[from].id, &instruments[to].id))
+            });
         }
     }
 
+    /// Mark the gap a dragged entry would fall into, and make that move on
+    /// release. Nothing shows where it would stay in place.
     fn drag_order(
         &mut self,
         ui: &Ui,
         d: &Pages,
-        id: &str,
-        channels: &[&str],
         scroll: &ScrollAreaOutput<()>,
         height: f32,
+        entries: usize,
+        place: impl FnOnce(usize) -> Option<Value>,
     ) {
         let list = scroll.inner_rect;
         let (at, released, cancel) = ui.input(|i| {
@@ -274,21 +292,8 @@ impl Studio {
             return;
         };
         let top = list.top() - scroll.state.offset.y;
-        let gap = (((at.y - top) / height).round() as usize).min(channels.len());
-        let order = &d.view.playlist_order;
-        let Some(from) = channels.iter().position(|row| *row == id) else {
-            return;
-        };
-        if !order.iter().any(|row| row == id) || gap == from || gap == from + 1 {
-            return;
-        }
-        let index = |n: usize| order.iter().position(|row| row == channels[n] && row != id);
-        let to = if gap < from {
-            (gap..from).find_map(index)
-        } else {
-            (from + 1..gap).rev().find_map(index)
-        };
-        let Some(to) = to else { return };
+        let gap = (((at.y - top) / height).round() as usize).min(entries);
+        let Some(edit) = place(gap) else { return };
         let y = top + gap as f32 * height;
         ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
         ui.painter().with_clip_rect(list).line_segment(
@@ -297,7 +302,7 @@ impl Studio {
         );
         self.hint("Drag to reorder");
         if released && !self.editing_paused() {
-            self.playlist_reorder(d, id, to);
+            self.playlist_send(d, vec![edit]);
         }
     }
 
@@ -383,7 +388,7 @@ impl Studio {
                 if midi.is_none() {
                     self.playlist_pick_track(d, id, Modifiers::NONE);
                 }
-                self.playlist_move_track(d, id, delta < 0.);
+                self.playlist_step(d, rack_step(d, id, delta < 0.));
             }
         }
         if label.clicked() || (label.secondary_clicked() && !selected) {
@@ -408,7 +413,8 @@ impl Studio {
                 self.open_instrument(id);
                 ui.close_menu();
             }
-            self.playlist_track_menu(ui, d, t)
+            self.playlist_track_menu(ui, d, t);
+            self.playlist_row_menu(ui, d, |down| rack_step(d, id, down));
         });
         if midi.is_none() && label.drag_started_by(PointerButton::Primary) {
             self.playlist_pick_track(d, id, Modifiers::NONE);

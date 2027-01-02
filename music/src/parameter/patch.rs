@@ -152,7 +152,7 @@ mod tests {
     fn lowering_the_manual_setting_keeps_the_whole_custom_lane_reachable() {
         let mut score = json!({"tracks":{"keys":{}},"instruments":{"keys":{"op":"patch","graph":{
             "nodes":{"Space":{"op":"control","value":10}}
-        }}},"playlist":{"automation":{"keys":{"instrument/Space":{"bypass":true,"points":[[0,8]]}}}}});
+        }}},"playlist":{"automation":{"keys":{"instrument/Space":{"points":[[0,8]]}}}}});
         let control = |score: &Value| {
             crate::parameter::resolve(score, "keys", "instrument/Space")
                 .unwrap()

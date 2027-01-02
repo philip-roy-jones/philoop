@@ -198,7 +198,8 @@ impl Playlist {
         Ok(edits)
     }
 
-    /// Move one channel without changing Playlist placement or Mixer routing.
+    /// Move one instrument in the rack without changing Playlist placement or
+    /// Mixer routing. The picker's cards have an order of their own.
     pub fn move_playlist_track_edits(
         &self,
         score: &Value,
@@ -206,12 +207,16 @@ impl Playlist {
         to: usize,
     ) -> Result<Vec<Value>> {
         let tree = track_tree(score)?;
+        ensure!(
+            tree.iter()
+                .any(|row| row.id == id && row.track.kind == Kind::Instrument),
+            "Choose an instrument ({id}). Use move_card for audio and automation"
+        );
         let order = self.playlist_order(&tree);
-        let from = order.iter().position(|row| row == id).with_context(|| {
-            format!(
-                "Choose an instrument or audio track or an automation row in the Playlist ({id})"
-            )
-        })?;
+        let from = order
+            .iter()
+            .position(|row| row == id)
+            .context("Missing instrument in the Playlist order")?;
         let to = to.min(order.len() - 1);
         if from == to {
             return Ok(vec![]);

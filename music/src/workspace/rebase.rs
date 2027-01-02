@@ -1,4 +1,4 @@
-use super::{admission, apply_edits, difference, read_state, store, string, Access};
+use super::{admission, difference, read_state, requested, store, string, Access};
 use crate::score::same;
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
@@ -295,12 +295,14 @@ impl Rebase<'_> {
             "Missing score"
         );
         self.reads(command)?;
-        let proposed = apply_edits(self.base, edits)?;
+        let proposed = requested(self.base, edits)?;
         let changes = difference(self.base, &proposed);
         for edit in &changes {
             let path = edit["path"].as_array().context("Missing edit path")?;
             let keys = path.iter().map(|k| k.as_str().unwrap()).collect::<Vec<_>>();
-            self.present(&keys[..keys.len() - 1])?;
+            if !crate::playlist::is_card(path) {
+                self.present(&keys[..keys.len() - 1])?;
+            }
             if edit.get("value").is_none() {
                 self.check_descendants(&keys)?;
             }
@@ -376,6 +378,7 @@ impl Intervening {
             ["tracks", _, "gain" | "pan" | "mute" | "solo" | "stereo_sep" | "swing_mix" | "invert_phase"
             | "swap_stereo" | "fx_enabled"]
             | ["playlist", "placements", _, "row" | "tick" | "length" | "offset" | "mute"]
+            | ["playlist", "rows", _, "mute" | "solo"]
             | ["playlist", "patterns", _, "events", _, _]
             | ["playlist", "patterns", _, "parts", _, _, _] => values
                 .into_iter()
@@ -402,14 +405,17 @@ fn collection(path: &[&str]) -> bool {
                 "playlist",
                 "placements"
                     | "patterns"
+                    | "rows"
                     | "markers"
                     | "panels"
+                    | "picker"
                     | "samplers"
                     | "fx"
                     | "automation"
                     | "audio_sources"
                     | "graph_positions"
             ]
+            | ["playlist", "rows", _]
             | ["playlist", "patterns", _, "parts" | "events"]
             | ["playlist", "patterns", _, "parts", _]
             | ["instruments" | "effects", _, "params"]
@@ -427,7 +433,10 @@ fn merge<'a>(
     if same(proposed, base) {
         return Ok(current.cloned());
     }
-    if same(current, base) || later.yields_to_musician(path, [base, proposed, current]) {
+    if same(current, base)
+        || matches!(path.as_slice(), ["playlist", "picker", _])
+        || later.yields_to_musician(path, [base, proposed, current])
+    {
         return Ok(proposed.cloned());
     }
     if base.is_none()

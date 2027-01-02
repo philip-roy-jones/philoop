@@ -180,7 +180,7 @@ fn moving_a_cable_to_a_named_node_keeps_its_level_tap_and_automation() -> Result
         next["playlist"]["automation"]["keys"],
         json!({"output:wide-room":lane})
     );
-    assert_eq!(applied(&next, &crate::difference(&next, &song))?, song);
+    assert_eq!(undone(&next, &song)?, song);
     Ok(())
 }
 

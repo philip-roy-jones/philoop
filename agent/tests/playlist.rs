@@ -944,7 +944,7 @@ fn invalid_clip_notes_are_atomic() -> Result<()> {
 }
 
 #[test]
-fn mixer_automation_is_audible_bypassable_and_reversible() -> Result<()> {
+fn mixer_automation_is_audible_mutable_and_reversible() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (mut desk, v) = song(dir.path())?;
     let guide = desk.request(&json!({"op":"describe","operation":"automation"}), false)?;
@@ -960,22 +960,27 @@ fn mixer_automation_is_audible_bypassable_and_reversible() -> Result<()> {
         &v,
     )?;
     let original = bars(&desk, &manual, 1)?;
-    let mut write = json!({"op":"automation","track":"master","parameter":"gain",
+    let write = json!({"op":"automation","track":"master","parameter":"gain",
         "lane":{"points":[[240,0.0],[1920,1.0],[40000,0.5]],"mode":"step"}});
     let automated = act(&mut desk, write.clone(), &manual)?;
     assert_eq!(automated["score"]["tracks"], manual["score"]["tracks"]);
     assert_eq!(automated["frames"], manual["frames"]);
-    let lane = &automated["score"]["playlist"]["automation"]["backing"]["gain"];
-    assert_eq!(lane["bypass"], false);
-    assert_eq!(lane["points"], write["lane"]["points"]);
+    assert_eq!(
+        automated["score"]["playlist"]["automation"]["backing"]["gain"],
+        write["lane"]
+    );
     let mix = bars(&desk, &automated, 1)?;
     assert!(silent(&mix[..BAR / 2]));
     assert!(loud(&mix[BAR / 2..]));
     assert!(close(&mix[BAR / 2..], &unity[BAR / 2..]));
-    write["lane"]["bypass"] = json!(true);
-    let bypass = act(&mut desk, write, &automated)?;
-    assert!(close(&bars(&desk, &bypass, 1)?, &original));
-    let restored = reverse(&mut desk, &bypass, &bypass)?;
+    let muted = act(
+        &mut desk,
+        json!({"op":"automation_clip","track":"master/gain",
+            "edit":{"action":"mute","id":"1","mute":true}}),
+        &automated,
+    )?;
+    assert!(close(&bars(&desk, &muted, 1)?, &original));
+    let restored = reverse(&mut desk, &muted, &muted)?;
     assert_eq!(restored["digest"], automated["digest"]);
     let removed = act(
         &mut desk,
@@ -983,6 +988,48 @@ fn mixer_automation_is_audible_bypassable_and_reversible() -> Result<()> {
         &restored,
     )?;
     assert_eq!(removed["digest"], manual["digest"]);
+    Ok(())
+}
+
+#[test]
+fn automation_is_always_on_even_where_an_older_song_saved_a_bypass() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut desk, v) = song(dir.path())?;
+    let song = act(&mut desk, json!({"op":"add_automation","id":"1"}), &v)?;
+    let bypassed = json!({"points":[[0,0.0]],"mode":"linear","bypass":true});
+    for cmd in [
+        json!({"op":"automation","track":"master","parameter":"gain","lane":bypassed}),
+        json!({"op":"automation_curve","id":"1","lane":bypassed}),
+        json!({"op":"automation_curve","id":"1","source":bypassed}),
+    ] {
+        let error = act(&mut desk, cmd.clone(), &song).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("Mute its clips"),
+            "{cmd} {error:#}"
+        );
+    }
+    assert!(loud(&bars(&desk, &song, 1)?));
+    let old = act(
+        &mut desk,
+        json!({"op":"arrange","edits":[
+            {"path":["playlist","automation"],"value":{"backing":{"gain":bypassed}}}
+        ]}),
+        &song,
+    )?;
+    let mut lane = old["score"]["playlist"]["automation"]["backing"]["gain"].clone();
+    assert_eq!(lane["bypass"], true);
+    assert!(silent(&bars(&desk, &old, 1)?));
+    lane["points"] = json!([[0, 1.0]]);
+    lane["bypass"] = json!(false);
+    let next = act(
+        &mut desk,
+        json!({"op":"automation","track":"master","parameter":"gain","lane":lane}),
+        &old,
+    )?;
+    assert_eq!(
+        next["score"]["playlist"]["automation"]["backing"]["gain"],
+        json!({"points":[[0,1.0]],"mode":"linear"})
+    );
     Ok(())
 }
 
@@ -1166,18 +1213,261 @@ fn patch_and_slot_lanes_clone_and_disappear_with_their_own_device() -> Result<()
 }
 
 #[test]
-fn tempo_automation_drives_song_length_and_grid_and_bypass_restores_the_map() -> Result<()> {
+fn tempo_automation_drives_song_length_and_grid_and_muting_restores_the_map() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (mut desk, original) = song(dir.path())?;
-    let mut op = json!({"op":"automation","track":"master","parameter":"tempo","lane":{"mode":"step","points":[[0,120],[960,60]]}});
-    let changed = act(&mut desk, op.clone(), &original)?;
+    let op = json!({"op":"automation","track":"master","parameter":"tempo","lane":{"mode":"step","points":[[0,120],[960,60]]}});
+    let changed = act(&mut desk, op, &original)?;
     let clock = philoop_music::Clock::new(48000, u64::MAX, &changed["score"])?;
     assert_eq!(clock.position(&json!({"beat":2}))?, 72000);
     assert_eq!(original["score"]["tempo"], changed["score"]["tempo"]);
     assert!(changed["frames"].as_u64() > original["frames"].as_u64());
-    op["lane"]["bypass"] = json!(true);
-    let restored = act(&mut desk, op, &changed)?;
-    assert_eq!(restored["frames"], original["frames"]);
+    let muted = act(
+        &mut desk,
+        json!({"op":"automation_clip","track":"master/tempo",
+            "edit":{"action":"mute","id":"1","mute":true}}),
+        &changed,
+    )?;
+    assert_eq!(muted["frames"], original["frames"]);
+    Ok(())
+}
+
+#[test]
+fn lanes_take_names_colors_and_lights_without_touching_clips_or_the_mixer() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut desk, v) = song(dir.path())?;
+    let rows = |v: &Value| v["score"]["playlist"]["rows"].clone();
+    let all = bars(&desk, &v, 1)?;
+    let named = act(
+        &mut desk,
+        json!({"op":"lane","row":1,"name":" Drums ","color":"#51c090"}),
+        &v,
+    )?;
+    assert_eq!(
+        rows(&named),
+        json!({"1":{"name":"Drums","color":"#51c090"}})
+    );
+    assert_eq!(bars(&desk, &named, 1)?, all);
+
+    let muted = act(&mut desk, json!({"op":"lane","row":1,"mute":true}), &named)?;
+    let quiet = bars(&desk, &muted, 1)?;
+    assert_ne!(quiet, all);
+    assert_eq!(muted["score"]["tracks"], v["score"]["tracks"]);
+    assert_eq!(
+        muted["score"]["playlist"]["placements"],
+        v["score"]["playlist"]["placements"]
+    );
+    let back = reverse(&mut desk, &muted, &muted)?;
+    assert_eq!(back["score"], named["score"]);
+    let clip = act(
+        &mut desk,
+        json!({"op":"mute_clip","clip":"kick.1","mute":true}),
+        &back,
+    )?;
+    assert_eq!(bars(&desk, &clip, 1)?, quiet);
+    let back = reverse(&mut desk, &clip, &clip)?;
+
+    let solo = act(&mut desk, json!({"op":"solo","rows":[1,3]}), &back)?;
+    assert_eq!(
+        rows(&solo),
+        json!({"1":{"name":"Drums","color":"#51c090","solo":true},"3":{"solo":true}})
+    );
+    let alone = act(
+        &mut desk,
+        json!({"op":"lane","row":1,"solo":false,"mute":true}),
+        &solo,
+    )?;
+    let without = act(&mut desk, json!({"op":"solo","rows":[]}), &alone)?;
+    assert_eq!(bars(&desk, &without, 1)?, quiet);
+    let plain = act(
+        &mut desk,
+        json!({"op":"lane","row":1,"name":null,"color":null,"mute":false}),
+        &without,
+    )?;
+    assert_eq!(rows(&plain), json!({"1":{},"3":{}}));
+    assert_eq!(bars(&desk, &plain, 1)?, all);
+
+    for (cmd, reason) in [
+        (json!({"op":"lane","name":"Bass"}), "with row, 1 to 500"),
+        (
+            json!({"op":"lane","row":0,"mute":true}),
+            "between 1 and 500",
+        ),
+        (
+            json!({"op":"lane","row":501,"name":"X"}),
+            "between 1 and 500",
+        ),
+        (json!({"op":"lane","row":2}), "Supply a name"),
+        (json!({"op":"lane","row":2,"color":"red"}), "#RRGGBB"),
+        (json!({"op":"lane","row":2,"mute":"yes"}), "Invalid mute"),
+        (
+            json!({"op":"lane","row":2,"track":"kick","mute":true}),
+            "Unexpected field track",
+        ),
+        (json!({"op":"solo"}), "either tracks or rows"),
+        (
+            json!({"op":"solo","tracks":["kick"],"rows":[1]}),
+            "either tracks or rows",
+        ),
+        (json!({"op":"solo","rows":[0]}), "between 1 and 500"),
+        (json!({"op":"solo","rows":["kick"]}), "Invalid rows"),
+    ] {
+        let error = format!("{:#}", act(&mut desk, cmd.clone(), &plain).unwrap_err());
+        assert!(error.contains(reason), "{cmd}: {error}");
+    }
+    let now = desk.request(&json!({"op":"inspect"}), false)?;
+    assert_eq!(now["token"], plain["token"]);
+    Ok(())
+}
+
+#[test]
+fn a_musician_and_an_agent_change_lanes_at_once_and_each_undoes_their_own() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut musician, start) = song(dir.path())?;
+    let mut agent = Desk::default();
+    agent.request(
+        &json!({"op":"open","path":dir.path().join("song.phlp")}),
+        false,
+    )?;
+    let rows = |v: &Value| v["score"]["playlist"]["rows"].clone();
+    let muted = act(
+        &mut musician,
+        json!({"op":"lane","row":3,"mute":true}),
+        &start,
+    )?;
+    let named = act(
+        &mut agent,
+        json!({"op":"lane","row":5,"name":"Pads"}),
+        &start,
+    )?;
+    assert_eq!(named["rebased_from"], start["token"]);
+    assert_eq!(rows(&named), json!({"3":{"mute":true},"5":{"name":"Pads"}}));
+    let seen = agent.request(
+        &json!({"op":"activity","since":start["token"],"include_self":true}),
+        false,
+    )?;
+    assert_eq!(
+        seen["changes"][0]["summary"],
+        json!(["playlist / rows / 3 (mute true)"])
+    );
+    let unmuted = reverse(&mut musician, &named, &muted)?;
+    assert_eq!(rows(&unmuted), json!({"5":{"name":"Pads"}}));
+
+    let blue = act(
+        &mut agent,
+        json!({"op":"lane","row":5,"color":"#5882ba"}),
+        &unmuted,
+    )?;
+    let muted = act(
+        &mut musician,
+        json!({"op":"lane","row":5,"mute":true}),
+        &unmuted,
+    )?;
+    assert_eq!(
+        rows(&muted),
+        json!({"5":{"name":"Pads","color":"#5882ba","mute":true}})
+    );
+    let plain = reverse(&mut agent, &muted, &blue)?;
+    assert_eq!(rows(&plain), json!({"5":{"name":"Pads","mute":true}}));
+
+    let solo = act(&mut musician, json!({"op":"solo","rows":[2]}), &plain)?;
+    let error = act(&mut agent, json!({"op":"solo","rows":[4]}), &plain).unwrap_err();
+    assert!(format!("{error:#}").contains("conflict"), "{error:#}");
+    let now = agent.request(&json!({"op":"inspect"}), false)?;
+    assert_eq!(now["token"], solo["token"]);
+    Ok(())
+}
+
+#[test]
+fn clips_from_a_musician_and_an_agent_go_on_top_and_survive_reopening() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut musician, start) = song(dir.path())?;
+    let path = dir.path().join("song.phlp");
+    let mut agent = Desk::default();
+    agent.request(&json!({"op":"open","path":path}), false)?;
+    let picker = |desk: &mut Desk| -> Result<Value> {
+        let view = desk.request(&json!({"op":"refresh"}), false)?;
+        Ok(view["song"]["pages"]["picker"].clone())
+    };
+    let first = picker(&mut musician)?;
+    assert!(start["score"]["playlist"].get("picker").is_none());
+    let on_top = |cards: &[&str], tab: &str| {
+        let mut all: Vec<_> = cards.iter().map(|card| json!(card)).collect();
+        all.extend(first[tab].as_array().unwrap().iter().cloned());
+        json!(all)
+    };
+    let mine = act(
+        &mut musician,
+        json!({"op":"add_pattern","id":"mine","name":"Mine"}),
+        &start,
+    )?;
+    let theirs = act(
+        &mut agent,
+        json!({"op":"add_pattern","id":"theirs","name":"Theirs"}),
+        &start,
+    )?;
+    assert_eq!(theirs["applied_to"], mine["token"]);
+    assert_eq!(
+        picker(&mut musician)?["midi"],
+        on_top(&["midi:theirs", "midi:mine"], "midi")
+    );
+
+    let hit = sound(dir.path(), "air.wav", "Kick")?;
+    let air = act(
+        &mut agent,
+        json!({"op":"import","path":hit,"source":true}),
+        &theirs,
+    )?;
+    let vox = act(
+        &mut musician,
+        json!({"op":"add_track","kind":"audio","name":"Vox"}),
+        &air,
+    )?;
+    let curve = act(&mut musician, json!({"op":"add_automation"}), &vox)?;
+    let gain = act(
+        &mut musician,
+        json!({"op":"automation","track":"master","parameter":"gain","lane":{"points":[[0,1.0]]}}),
+        &curve,
+    )?;
+    let air_last = act(
+        &mut agent,
+        json!({"op":"move_card","card":"audio:air","below":"audio:vox"}),
+        &gain,
+    )?;
+    let new = act(&mut musician, json!({"op":"add_automation"}), &air_last)?;
+    let moved = act(
+        &mut agent,
+        json!({"op":"move_card","card":"automation:/1"}),
+        &air_last,
+    )?;
+    assert_eq!(moved["applied_to"], new["token"]);
+    let activity = musician.request(
+        &json!({"op":"activity","since":vox["token"],"include_self":true}),
+        false,
+    )?;
+    let said: Vec<_> = activity["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|change| change["summary"].to_string())
+        .collect();
+    assert_eq!(said.iter().filter(|s| s.contains("picker")).count(), 1);
+    assert_eq!(said.last().unwrap(), r#"["Reordered the picker"]"#);
+
+    let shown = picker(&mut agent)?;
+    assert_eq!(shown["audio"], on_top(&["audio:vox", "audio:air"], "audio"));
+    let cards = shown["automation"].as_array().unwrap();
+    assert_eq!(
+        cards.len(),
+        first["automation"].as_array().unwrap().len() + 3
+    );
+    assert!(cards[..2].contains(&json!("automation:/1")), "{cards:?}");
+    assert!(cards[..2].contains(&json!("automation:/2")), "{cards:?}");
+    assert_eq!(cards[2], "automation:backing/gain");
+    drop((musician, agent));
+    let mut reopened = Desk::default();
+    reopened.request(&json!({"op":"open","path":path}), false)?;
+    assert_eq!(picker(&mut reopened)?, shown);
     Ok(())
 }
 

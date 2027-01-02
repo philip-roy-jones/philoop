@@ -58,7 +58,8 @@ impl Rows {
         let order = if panel.hidden || panel.drafts.is_empty() {
             saved
         } else {
-            expanded = list.playlist_order_with_drafts(saved, &panel.drafts);
+            let drafts = panel.drafts.keys().cloned().collect();
+            expanded = list.playlist_order_with_drafts(saved, &drafts);
             &expanded
         };
 
@@ -76,55 +77,69 @@ impl Rows {
     }
 }
 
-impl State {
-    fn rack_step(&self, d: &Pages, id: &str, down: bool) -> Option<usize> {
-        let order = &d.view.playlist_order;
-        let from = order.iter().position(|row| row == id)?;
-        let kind = |i: usize| {
-            self.rows
-                .strips
-                .get(&order[i])
-                .map(|&index| d.view.tracks[index].kind)
-        };
-        let visible = |&i: &usize| kind(i) == kind(from);
-        if down {
-            (from + 1..order.len()).find(visible)
-        } else {
-            (0..from).rev().find(visible)
-        }
-    }
+pub(super) fn move_instrument(d: &Pages, id: &str, to: &str) -> Value {
+    let to = d.view.playlist_order.iter().position(|row| row == to);
+    json!({"op":"move_playlist_track","track":id,"to":to})
+}
+
+/// Put a card right below another one, or on top of its tab.
+pub(super) fn move_card(card: &str, below: Option<&String>) -> Value {
+    json!({"op":"move_card","card":card,"below":below})
+}
+
+/// The edit that moves an instrument past the next one in its rack.
+pub(super) fn rack_step(d: &Pages, id: &str, down: bool) -> Option<Value> {
+    let instrument = |row: &&String| {
+        let mut tracks = d.view.tracks.iter();
+        tracks.any(|t| t.id == **row && t.kind == Kind::Instrument)
+    };
+    let rack: Vec<_> = d.view.playlist_order.iter().filter(instrument).collect();
+    let from = rack.iter().position(|row| *row == id)?;
+    let to = rack.get(if down { from + 1 } else { from.checked_sub(1)? })?;
+    Some(move_instrument(d, id, to))
+}
+
+/// The edit that moves an audio or automation card past the next one in its
+/// tab. Automation without a point yet isn't in the song to move.
+pub(super) fn card_step(d: &Pages, card: &str, down: bool) -> Option<Value> {
+    let picker = &d.view.picker;
+    let (tab, from) = [&picker.audio, &picker.automation]
+        .into_iter()
+        .find_map(|tab| Some((tab, tab.iter().position(|id| id == card)?)))?;
+    let below = if down {
+        Some(tab.get(from + 1)?)
+    } else {
+        from.checked_sub(1)?.checked_sub(1).map(|i| &tab[i])
+    };
+    Some(move_card(card, below))
 }
 
 impl Studio {
-    pub(super) fn playlist_row_menu(&mut self, ui: &mut Ui, d: &Pages, id: &str) {
-        let st = &self.editor.playlist;
-        let up = st.rack_step(d, id, false);
-        let down = st.rack_step(d, id, true);
+    pub(super) fn playlist_row_menu(
+        &mut self,
+        ui: &mut Ui,
+        d: &Pages,
+        step: impl Fn(bool) -> Option<Value>,
+    ) {
         ui.separator();
-        for (key, label, shortcut, to) in [
-            ("up", "Move up", "Alt+Up", up),
-            ("down", "Move down", "Alt+Down", down),
+        for (key, label, shortcut, down) in [
+            ("up", "Move up", "Alt+Up", false),
+            ("down", "Move down", "Alt+Down", true),
         ] {
-            let b = ui.add_enabled(to.is_some(), Button::new(label).shortcut_text(shortcut));
+            let edit = step(down);
+            let b = ui.add_enabled(edit.is_some(), Button::new(label).shortcut_text(shortcut));
             self.pages
                 .probe(&format!("track-menu-{key}"), b.rect.center());
-            if let Some(to) = to.filter(|_| b.clicked()) {
-                self.playlist_reorder(d, id, to);
+            if b.clicked() {
+                self.playlist_step(d, edit);
                 ui.close_menu();
             }
         }
     }
 
-    pub(super) fn playlist_reorder(&mut self, d: &Pages, id: &str, to: usize) {
-        self.playlist_send(
-            d,
-            vec![json!({"op":"move_playlist_track","track":id,"to":to})],
-        );
-    }
-
-    pub(super) fn playlist_move_track(&mut self, d: &Pages, id: &str, down: bool) {
-        if let Some(to) = self.editor.playlist.rack_step(d, id, down) {
-            self.playlist_reorder(d, id, to);
+    pub(super) fn playlist_step(&mut self, d: &Pages, edit: Option<Value>) {
+        if let Some(edit) = edit {
+            self.playlist_send(d, vec![edit]);
         }
     }
 }

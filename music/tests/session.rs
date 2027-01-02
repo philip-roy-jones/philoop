@@ -436,6 +436,40 @@ fn a_change_the_running_graph_cannot_take_plays_on_where_the_song_is() -> Result
     Ok(())
 }
 
+#[test]
+fn a_clip_saved_from_a_live_trial_goes_on_top_of_the_picker() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let files = json!({"tone.wav":wav(dir.path(), "tone.wav", vec![0.5; 4800])?});
+    let path = dir.path().join("song.phlp");
+    philoop_music::project(
+        &path,
+        json!({"op":"create","files":files,"score":{
+            "tempo":[[0,120]],
+            "tracks":{
+                "loop":{"kind":"audio","name":"Loop","position":0},
+                "air":{"kind":"audio","name":"Air","position":1}
+            },
+            "takes":{"Tone":"tone.wav"},
+            "clips":{"old":{"take":"Tone","track":"loop","span":[0,4800]}},
+            "playlist":{"samplers":{},"patterns":{},"placements":{}}
+        }}),
+    )?;
+    let clip = json!({"take":"Tone","track":"air","span":[4800,9600]});
+    let mut s = Session::open_native(&path, "agent", Stop::default())?;
+    s.prepare(128, Output::Manual, Registry::default())?;
+    let version = s.status()["version"].clone();
+    s.command(json!({"op":"commit","version":version,"gesture":"trial",
+        "edits":[{"path":["clips","new"],"value":clip}]}))?;
+    drop(s);
+    let saved = philoop_music::project(&path, json!({"op":"inspect"}))?;
+    let score = &saved["score"];
+    assert_eq!(score["clips"]["new"], clip);
+    let clock = philoop_music::Clock::new(48000, u64::MAX, score)?;
+    let list = philoop_music::playlist::Playlist::read(score)?;
+    assert_eq!(list.picker(score, &clock)?.audio, ["clip:new", "clip:old"]);
+    Ok(())
+}
+
 fn beat(dir: &std::path::Path) -> Result<std::path::PathBuf> {
     let files = json!({"hit.wav":wav(dir, "hit.wav", vec![0.5; 4800])?});
     let path = dir.join("song.phlp");

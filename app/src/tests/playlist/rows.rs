@@ -7,12 +7,9 @@ fn picker(d: &mut Desktop, tab: &str) {
 }
 
 fn curves(d: &Desktop) -> Vec<&str> {
-    data(d)
-        .view
-        .playlist_order
-        .iter()
-        .filter(|id| id.contains('/'))
-        .map(String::as_str)
+    let cards = data(d).view.picker.automation.iter();
+    cards
+        .map(|card| card.strip_prefix("automation:").unwrap())
         .collect()
 }
 
@@ -23,10 +20,9 @@ fn instruments_and_picker_cards_stay_aligned_while_zooming_the_playlist() {
     for op in [
         json!({"op":"automation","track":"kick","parameter":"gain","lane":{"points":[[0,0.8]]}}),
         json!({"op":"add_track","id":"vox","name":"Vocals","kind":"audio"}),
-        json!({"op":"move_playlist_track","track":"vox","to":2}),
         json!({"op":"add_automation","id":"1"}),
         json!({"op":"automation_curve","id":"1","lane":{"points":[[0,0.5]]}}),
-        json!({"op":"move_playlist_track","track":"/1","to":3}),
+        json!({"op":"move_card","card":"automation:/1","below":"automation:kick/gain"}),
         json!({"op":"link_automation","id":"1","track":"master","parameter":"pan"}),
     ] {
         let old = token(&d);
@@ -47,15 +43,15 @@ fn instruments_and_picker_cards_stay_aligned_while_zooming_the_playlist() {
     d.pause();
     picker(&mut d, "Audio");
     assert_eq!(at(&d, "picker-empty-vox").y, midi.y);
-    assert_eq!(at(&d, "rack-mute-vox").y, at(&d, "rack-name-vox").y);
+    assert_eq!(at(&d, "rack-preview-vox").y, at(&d, "rack-name-vox").y);
     assert!(!d.app.pages.probes.contains_key("picker-midi-kick.1"));
     picker(&mut d, "Automation");
     assert_eq!(at(&d, "picker-automation-kick/gain").y, midi.y);
     assert!(!d.app.pages.probes.contains_key("rack-name-vox"));
-    let gain = at(&d, "rack-bypass-kick/gain");
-    let free = at(&d, "rack-bypass-/1");
+    let gain = at(&d, "rack-name-kick/gain");
+    let free = at(&d, "rack-name-/1");
     assert!(free.y > gain.y);
-    assert_eq!(gain.y, at(&d, "rack-name-kick/gain").y);
+    assert_eq!(gain.y, at(&d, "rack-owner-kick/gain").y);
     assert_eq!(free.y, at(&d, "curve-links-1").y);
     pages::motion::Film("rack-rows", 0).snap(&mut d, "");
 
@@ -63,8 +59,8 @@ fn instruments_and_picker_cards_stay_aligned_while_zooming_the_playlist() {
     d.sweep(spot(&d, 1, TICKS), spot(&d, 3, 3. * TICKS), Modifiers::NONE);
     d.frame(vec![]);
     assert!(spot(&d, 2, 0.).y - spot(&d, 1, 0.).y > lane_height);
-    assert_eq!(at(&d, "rack-bypass-kick/gain"), gain);
-    assert_eq!(at(&d, "rack-bypass-/1"), free);
+    assert_eq!(at(&d, "rack-name-kick/gain"), gain);
+    assert_eq!(at(&d, "rack-name-/1"), free);
     pages::show_rack(&mut d);
     assert_eq!(at(&d, "rack-name-kick"), kick);
     assert_eq!(at(&d, "rack-name-snare"), snare);
@@ -85,16 +81,16 @@ fn instrument_and_automation_orders_reopen_without_touching_the_mixer_or_lanes()
     let tracks = data(&d).view.tracks.clone();
     let envelopes = data(&d).playlist.automation.clone();
     picker(&mut d, "Automation");
-    assert_eq!(curves(&d), ["kit/pan", "backing/gain"]);
+    assert_eq!(curves(&d), ["backing/gain", "kit/pan"]);
     let pan = at(&d, "automation-grid-kit-pan");
-    let from = at(&d, "rack-name-backing/gain");
+    let from = at(&d, "rack-name-kit/pan");
     d.sweep(
         from,
-        at(&d, "rack-name-kit/pan") - vec2(0., 4.),
+        at(&d, "rack-name-backing/gain") - vec2(0., 4.),
         Modifiers::NONE,
     );
     pages::saved(&mut d);
-    assert_eq!(curves(&d), ["backing/gain", "kit/pan"]);
+    assert_eq!(curves(&d), ["kit/pan", "backing/gain"]);
     assert_eq!(&data(&d).view.playlist_order[..3], ["kick", "snare", "hat"]);
     assert_eq!(at(&d, "automation-grid-kit-pan"), pan);
     pages::show_rack(&mut d);
@@ -112,7 +108,7 @@ fn instrument_and_automation_orders_reopen_without_touching_the_mixer_or_lanes()
         &data(&d).view.playlist_order[..4],
         ["snare", "hat", "kick", "keys"]
     );
-    assert_eq!(curves(&d), ["backing/gain", "kit/pan"]);
+    assert_eq!(curves(&d), ["kit/pan", "backing/gain"]);
     assert_eq!(data(&d).view.tracks, tracks);
     for (track, lanes) in &envelopes {
         for (key, lane) in lanes {
@@ -124,32 +120,22 @@ fn instrument_and_automation_orders_reopen_without_touching_the_mixer_or_lanes()
     }
     let pinned = data(&d).playlist.automation.clone();
     assert_eq!(hear(&mut d), original);
-    d.save_song();
-    let Desktop { app, dir } = d;
-    drop(app);
-    let app = Studio::start(
-        &Context::default(),
-        json!({"op":"open","path":dir.path().join("test.phlp"),"work_root":dir.path().join("Working")}),
-        Output::Manual,
-    ).unwrap();
-    let mut d = Desktop { app, dir };
-    d.wait(|s| !s.opening() && s.song.is_some());
-    front(&mut d);
+    let mut d = reopen(d);
     visible_automation(&mut d, &["kit/pan", "backing/gain"]);
-    assert_eq!(curves(&d), ["backing/gain", "kit/pan"]);
+    assert_eq!(curves(&d), ["kit/pan", "backing/gain"]);
     assert_eq!(at(&d, "automation-grid-kit-pan"), pan);
     assert_eq!(
         &data(&d).view.playlist_order[..4],
         ["snare", "hat", "kick", "keys"]
     );
     let old = token(&d);
-    d.right_click(at(&d, "rack-name-backing/gain"));
+    d.right_click(at(&d, "rack-name-kit/pan"));
     assert!(!d.app.pages.probes.contains_key("track-menu-group"));
     click(&mut d, "track-menu-down");
     settle(&mut d, &old);
-    assert_eq!(curves(&d), ["kit/pan", "backing/gain"]);
-    undo(&mut d);
     assert_eq!(curves(&d), ["backing/gain", "kit/pan"]);
+    undo(&mut d);
+    assert_eq!(curves(&d), ["kit/pan", "backing/gain"]);
     assert_eq!(data(&d).playlist.automation, pinned);
     assert_eq!(data(&d).view.tracks, tracks);
     assert_eq!(hear(&mut d), original);
@@ -161,7 +147,6 @@ fn automation_picker_refuses_files_and_keyboard_reorders_only_automation() {
     for op in [
         json!({"op":"automation","track":"kick","parameter":"gain","lane":{"points":[[0,0.8],[7680,0.2]]}}),
         json!({"op":"add_track","id":"vox","kind":"audio"}),
-        json!({"op":"move_playlist_track","track":"vox","to":2}),
         json!({"op":"add_automation","id":"1"}),
     ] {
         let old = token(&d);
@@ -172,12 +157,12 @@ fn automation_picker_refuses_files_and_keyboard_reorders_only_automation() {
     wav(&path, 4800, 0.125);
     picker(&mut d, "Automation");
     let old = token(&d);
-    let row = at(&d, "rack-name-kick/gain");
-    d.sweep(spot(&d, 1, TICKS / 2.), row, Modifiers::NONE);
+    let row = at(&d, "rack-name-/1");
+    d.sweep(spot(&d, 8, TICKS / 2.), row, Modifiers::NONE);
     d.files(Some(row), std::slice::from_ref(&path), true);
     pages::saved(&mut d);
     assert_eq!(token(&d), old);
-    assert_eq!(data(&d).playlist.placements["kick.1"].track, "kick");
+    assert_eq!(data(&d).playlist.placements["hat.1"].track, "hat");
     assert!(data(&d).view.audio.is_empty());
     picker(&mut d, "Audio");
     d.files(
@@ -189,16 +174,16 @@ fn automation_picker_refuses_files_and_keyboard_reorders_only_automation() {
     assert!(data(&d).view.audio.is_empty());
     assert_eq!(data(&d).playlist.audio_sources["vox"].take, "take");
     picker(&mut d, "Automation");
-    click(&mut d, "rack-name-kick/gain");
+    click(&mut d, "rack-name-/1");
     let old = token(&d);
     d.key(Key::ArrowUp, Modifiers::ALT);
     pages::saved(&mut d);
     assert_eq!(token(&d), old);
-    assert_eq!(curves(&d), ["kick/gain", "/1"]);
-    click(&mut d, "rack-name-/1");
+    assert_eq!(curves(&d), ["/1", "kick/gain"]);
+    click(&mut d, "rack-name-kick/gain");
     d.key(Key::ArrowUp, Modifiers::ALT);
     settle(&mut d, &old);
-    assert_eq!(curves(&d), ["/1", "kick/gain"]);
+    assert_eq!(curves(&d), ["kick/gain", "/1"]);
     assert_eq!(data(&d).view.playlist_order[0], "kick");
     assert!(data(&d).view.audio.is_empty());
     assert_eq!(data(&d).playlist.audio_sources["vox"].take, "take");

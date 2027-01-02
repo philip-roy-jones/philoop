@@ -17,7 +17,7 @@ fn song() -> Value {
         "playlist":{
             "samplers":{"keys":{"frames":48000}},
             "bypassed":{"echo":["keys",1]},
-            "automation":{"keys":{"effect/filter/free":{"bypass":true,"points":[[0,15]]}}}
+            "automation":{"keys":{"effect/filter/free":{"points":[[0,15]]}}}
         }
     })
 }

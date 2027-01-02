@@ -34,7 +34,7 @@ pub struct AutomationClip {
     pub source: ClipSource,
 }
 
-/// A source is always a flat lane. The outer lane supplies interpolation and bypass.
+/// A source is always a flat lane. The outer lane supplies interpolation.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ClipEdit {
@@ -106,7 +106,7 @@ impl Serialize for Lane {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let legacy = self.clips.is_empty();
         let bends = legacy && !self.bends.is_empty();
-        let mut state = serializer.serialize_struct("Lane", 3 + usize::from(bends))?;
+        let mut state = serializer.serialize_struct("Lane", 2 + usize::from(bends))?;
         if legacy {
             state.serialize_field("points", &self.points)?;
             if bends {
@@ -116,7 +116,6 @@ impl Serialize for Lane {
             state.serialize_field("clips", &self.clips)?;
         }
         state.serialize_field("mode", &self.mode)?;
-        state.serialize_field("bypass", &self.bypass)?;
         state.end()
     }
 }
@@ -131,13 +130,12 @@ impl<'de> Deserialize<'de> for Lane {
             clips: Option<Vec<AutomationClip>>,
             #[serde(default)]
             mode: Mode,
-            #[serde(default)]
-            bypass: bool,
+            #[serde(default, rename = "bypass")]
+            _legacy_bypass: de::IgnoredAny,
         }
         let saved = Saved::deserialize(deserializer)?;
         let mut lane = Self {
             mode: saved.mode,
-            bypass: saved.bypass,
             ..Self::default()
         };
         match (saved.points, saved.clips) {
@@ -332,7 +330,6 @@ impl Lane {
             points: self.points.clone(),
             bends: self.bends.clone(),
             mode: self.mode,
-            bypass: self.bypass,
             clips: vec![],
         }
     }
@@ -513,7 +510,23 @@ impl Lane {
     }
 
     pub fn active(&self) -> bool {
-        !self.bypass && !self.points.is_empty()
+        !self.points.is_empty()
+    }
+
+    /// Mute the clips `silent` picks by their own Playlist lane. A curve
+    /// without clips follows its source and passes `None`.
+    pub(crate) fn silence(&mut self, silent: impl Fn(Option<u16>) -> bool) {
+        if self.clips.is_empty() {
+            if silent(None) {
+                self.points.clear();
+                self.bends.clear();
+            }
+            return;
+        }
+        for clip in &mut self.clips {
+            clip.mute |= silent(clip.row);
+        }
+        self.resolve_clips();
     }
 
     pub(crate) fn commit_clips(&self, mut clips: Vec<AutomationClip>) -> Result<Self> {
@@ -532,7 +545,6 @@ impl Lane {
         let mut next = Self {
             clips,
             mode: self.mode,
-            bypass: self.bypass,
             ..Self::default()
         };
         next.validate_clips()?;
@@ -779,7 +791,6 @@ impl Lane {
                 self.clips.sort_by_key(|c| c.tick);
             }
         }
-        self.bypass = false;
         self.resolve_clips();
     }
 }
@@ -822,6 +833,24 @@ mod tests {
         let x = left.value(a).unwrap();
         let y = right.value(b).unwrap();
         assert!((x - y).abs() < 1e-12, "{a}: {x} != {b}: {y}");
+    }
+
+    #[test]
+    fn a_curve_bypassed_in_an_older_song_plays_and_is_saved_without_the_switch() {
+        for shape in [
+            json!({"points":[[0,0.25],[100,1.0]],"bends":{"0":0.5}}),
+            json!({"clips":[{"id":"1","tick":0,"length":100,"source":{"points":[[0,0.5]]}}]}),
+        ] {
+            let current: Lane = serde_json::from_value(shape.clone()).unwrap();
+            for bypass in [true, false] {
+                let mut old = shape.clone();
+                old["bypass"] = json!(bypass);
+                let lane: Lane = serde_json::from_value(old).unwrap();
+                assert!(lane.active());
+                assert_eq!(lane, current);
+                assert!(json!(lane).get("bypass").is_none());
+            }
+        }
     }
 
     #[test]

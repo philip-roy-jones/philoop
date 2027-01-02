@@ -1,5 +1,5 @@
 use super::*;
-use crate::{project, ConcurrentEdit};
+use crate::{apply_edits, project, ConcurrentEdit};
 use serde_json::json;
 
 fn score() -> Value {
@@ -248,5 +248,84 @@ fn a_musician_can_supersede_an_agent_knob_but_not_another_musician() -> Result<(
     assert!(rebase(&local, true).is_err());
     let other = write(&local, "agent", 0.8)?;
     assert!(rebase(&other, true).is_err());
+    Ok(())
+}
+
+#[test]
+fn a_lane_takes_a_name_from_one_writer_and_a_mute_from_another() -> Result<()> {
+    let before = score();
+    let mut current = before.clone();
+    current["playlist"]["rows"] = json!({"3":{"mute":true},"8":{"solo":true}});
+    let name = [json!({"path":["playlist","rows","3"],"value":{"name":"Drums"}})];
+    let command = json!({"op":"lane","row":3,"name":"Drums"});
+    assert_eq!(
+        rebase_score(&before, &current, &name, &command)?,
+        [json!({"path":["playlist","rows","3","name"],"value":"Drums"})]
+    );
+    current["playlist"]["rows"]["3"]["name"] = json!("Bass");
+    let conflict = rebase_score(&before, &current, &name, &command).unwrap_err();
+    assert!(
+        conflict.to_string().contains("rows / 3 / name"),
+        "{conflict}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_musicians_lane_light_wins_over_an_agents() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut song = score();
+    song["playlist"]["rows"] = json!({"3":{"name":"Drums"}});
+    for field in ["mute", "solo"] {
+        let db = dir.path().join(format!("{field}.phlp"));
+        let original = project(&db, json!({"op":"create","score":song}))?;
+        let edit = |on: bool| json!({"path":["playlist","rows","3",field],"value":on});
+        let agent = project(
+            &db,
+            json!({"op":"edit","expected":original["token"],"actor":"agent","edits":[edit(false)]}),
+        )?;
+        let rebase = |musician: bool| {
+            rebase_edits(
+                &db,
+                &original,
+                &agent,
+                &[edit(true)],
+                &json!({"op":"lane","row":3,(field):true}),
+                musician,
+            )
+        };
+        assert!(rebase(false).is_err(), "{field}");
+        assert_eq!(rebase(true)?, [edit(true)]);
+    }
+    Ok(())
+}
+
+#[test]
+fn clips_added_at_once_both_go_on_top_and_the_last_move_of_a_card_wins() -> Result<()> {
+    let before = score();
+    let riff = &before["playlist"]["patterns"]["keys"];
+    let add = |id: &str| [json!({"path":["playlist","patterns",id],"value":riff})];
+    let current = apply_edits(&before, &add("theirs"))?;
+    let command = json!({"op":"add_pattern","id":"mine"});
+    let merged = rebase_score(&before, &current, &add("mine"), &command)?;
+    assert_eq!(merged, add("mine"));
+    let both = apply_edits(&current, &merged)?;
+    assert_eq!(
+        both["playlist"]["picker"],
+        json!({"midi:theirs":1,"midi:mine":2})
+    );
+
+    let place = |number: u64| [json!({"path":["playlist","picker","midi:keys"],"value":number})];
+    let command = json!({"op":"move_card","card":"midi:keys"});
+    for (base, current) in [
+        (&before, &both),
+        (&both, &before),
+        (&both, &apply_edits(&both, &place(5))?),
+    ] {
+        let merged = rebase_score(base, current, &place(9), &command)?;
+        assert_eq!(merged, place(9));
+        let next = apply_edits(current, &merged)?;
+        assert_eq!(next["playlist"]["picker"]["midi:keys"], 9);
+    }
     Ok(())
 }

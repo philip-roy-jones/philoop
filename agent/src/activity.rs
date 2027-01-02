@@ -35,12 +35,14 @@ fn describe(edit: &Value) -> String {
         None => format!("Removed {name}"),
         Some(Value::Object(map)) => {
             let detail = [
-                "name", "pattern", "track", "pitch", "velocity", "tick", "row",
+                "name", "pattern", "track", "pitch", "velocity", "tick", "row", "color", "mute",
+                "solo",
             ]
             .into_iter()
             .filter_map(|k| {
                 let v = map.get(k)?;
-                (v.is_number() || v.is_string()).then(|| format!("{k} {}", brief(&v.to_string())))
+                (!v.is_object() && !v.is_array() && !v.is_null())
+                    .then(|| format!("{k} {}", brief(&v.to_string())))
             })
             .collect::<Vec<_>>()
             .join(", ");
@@ -113,10 +115,17 @@ fn page(path: &Path, since: &str, through: Option<&str>, actor: Option<&str>) ->
 
 fn summary(row: &Value, actor: &str, token: String) -> Result<Value> {
     let edits = row["edits"].as_array().context("Missing change details")?;
+    let (cards, edits): (Vec<_>, Vec<_>) = edits
+        .iter()
+        .partition(|e| e["path"][0] == "playlist" && e["path"][1] == "picker");
+    let mut changed: Vec<_> = edits.iter().take(FIELDS).map(|e| describe(e)).collect();
+    if edits.is_empty() && !cards.is_empty() {
+        changed.push("Reordered the picker".into());
+    }
     let mut summary = json!({
         "token":token, "actor":brief(actor),
         "action":row["action"],
-        "summary":edits.iter().take(FIELDS).map(describe).collect::<Vec<_>>(),
+        "summary":changed,
         "omitted":edits.len().saturating_sub(FIELDS)
     });
     for key in ["operation_id", "reverses"] {

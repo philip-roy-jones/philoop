@@ -69,6 +69,46 @@ fn automation_clip_headers_move_copy_trim_and_delete_without_losing_the_channel(
 }
 
 #[test]
+fn muting_a_placement_or_its_lane_grays_its_curve_and_frees_the_control() {
+    fn filled(d: &mut Desktop) -> bool {
+        let body = spot(d, 5, 2.5 * TICKS) + vec2(0., 12.);
+        d.frame_output(vec![], false).shapes.iter().any(|s| {
+            s.clip_rect.contains(body)
+                && matches!(&s.shape, Shape::Mesh(m) if m.calc_bounds().contains(body))
+        })
+    }
+    let mut d = demo();
+    let old = token(&d);
+    d.app
+        .edit(json!({"op":"link_automation","id":"1","track":"kick","parameter":"gain"}));
+    settle(&mut d, &old);
+    let held = |d: &Desktop| data(d).playing("kick", "gain").is_some();
+    d.frame(vec![Input::PointerGone]);
+    assert!(filled(&mut d) && held(&d));
+    let mut film = pages::motion::Film("muted-automation", 0);
+    film.snap(&mut d, "");
+    for (lane, muted) in [(false, true), (false, false), (true, true), (true, false)] {
+        let old = token(&d);
+        if lane {
+            click(&mut d, "lane-light-5");
+        } else {
+            click(&mut d, "clip-menu-automation-/1-1");
+            click(&mut d, "clip-menu-mute");
+        }
+        settle(&mut d, &old);
+        d.frame(vec![Input::PointerGone]);
+        d.pause();
+        film.snap(&mut d, "");
+        assert_eq!(filled(&mut d), !muted, "{lane}");
+        assert_eq!(held(&d), !muted, "{lane}");
+    }
+    assert_eq!(
+        data(&d).lane("kick", "gain").map(|lane| lane.active()),
+        Some(true)
+    );
+}
+
+#[test]
 fn direct_parameter_linked_duplicates_edit_together_then_unlink() {
     let mut d = open();
     d.app.open_automation("kick".into(), "pan".into());

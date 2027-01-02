@@ -151,6 +151,26 @@ fn outputs_add_creates_and_connects_one_insert_without_a_menu_in_one_undo_step()
 }
 
 #[test]
+fn audio_nodes_have_no_light_while_inserts_and_master_keep_theirs() {
+    let mut d = graph();
+    let old = token(&d);
+    d.app
+        .edit(json!({"op":"add_track","kind":"audio","id":"vox","name":"Vocals"}));
+    settle(&mut d, &old);
+    let insert = add(&mut d);
+    pause(&mut d);
+    pages::motion::Film("routing-lights", 0).snap(&mut d, "");
+    controls::clear_probes(&d.app.ctx);
+    d.app.pages.probes.clear();
+    d.frame(vec![]);
+    let lit = |id: &str| controls::probe(&d.app.ctx, &format!("routing-mute-{id}")).is_some();
+    for (id, light) in [("vox", false), (insert.as_str(), true), ("backing", true)] {
+        assert!(at(&d, &format!("routing-node-{id}")).is_finite());
+        assert_eq!(lit(id), light, "{id}");
+    }
+}
+
+#[test]
 fn changing_a_cable_lists_only_real_destinations_and_routes_by_id() {
     let mut d = graph();
     let first = add(&mut d);

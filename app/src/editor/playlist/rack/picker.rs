@@ -1,6 +1,16 @@
 use super::*;
+use std::cmp::Reverse;
 
 const HEIGHT: f32 = 52.;
+
+/// The first card in view, to keep the cards under the pointer still while
+/// others join or leave above them.
+pub(super) struct Top {
+    card: String,
+    index: usize,
+    count: usize,
+    offset: f32,
+}
 
 #[derive(Clone, Copy)]
 enum Card<'a> {
@@ -15,6 +25,16 @@ impl<'a> Card<'a> {
             Self::Midi(c) => &c.track,
             Self::Audio(t, _) => &t.id,
             Self::Curve(id) => id,
+        }
+    }
+
+    /// The card's ID in the song.
+    fn id(self) -> String {
+        match self {
+            Self::Midi(c) => format!("midi:{}", c.pattern),
+            Self::Audio(t, None) => format!("audio:{}", t.id),
+            Self::Audio(_, Some(a)) => format!("clip:{}", a.id),
+            Self::Curve(row) => format!("automation:{row}"),
         }
     }
 
@@ -62,79 +82,74 @@ impl<'a> Card<'a> {
     }
 }
 
-fn ordinals(entries: &[Card<'_>]) -> Vec<Option<usize>> {
+/// Clips with the same name count up from the oldest, so a new one on top never
+/// renumbers the others.
+fn ordinals(d: &Pages, entries: &[Card<'_>]) -> Vec<Option<usize>> {
     let mut names = HashMap::<_, usize>::new();
     for name in entries.iter().filter_map(|card| card.name()) {
         *names.entry(name).or_default() += 1;
     }
     names.retain(|_, count| *count > 1);
     names.values_mut().for_each(|count| *count = 0);
-    entries
-        .iter()
-        .map(|entry| {
-            let n = names.get_mut(entry.name()?)?;
+    let newer = entries.partition_point(|card| d.playlist.picker.contains_key(&card.id()));
+    let mut numbers = vec![None; entries.len()];
+    for i in (newer..entries.len()).chain((0..newer).rev()) {
+        numbers[i] = entries[i].name().and_then(|name| {
+            let n = names.get_mut(name)?;
             *n += 1;
             Some(*n)
-        })
-        .collect()
+        });
+    }
+    numbers
 }
 
-fn cards<'a>(rack: &mut Rack, d: &'a Pages, order: &'a [String]) -> Vec<Card<'a>> {
+/// Automation from top to bottom, including rows without a point, which aren't
+/// in the song yet.
+fn automation(d: &Pages, drafts: &BTreeMap<String, (u64, u64)>) -> Vec<String> {
+    let saved = &d.view.playlist_order;
+    let waiting = drafts.keys().cloned().collect();
+    let mut rows = d.playlist.playlist_order_with_drafts(saved, &waiting);
+    rows.retain(|row| row.contains('/'));
+    rows.sort_by_cached_key(|row| {
+        let draft = drafts.get(row).filter(|_| !saved.contains(row));
+        let card = || (d.playlist.card_number(&format!("automation:{row}")), 0);
+        Reverse(draft.copied().unwrap_or_else(card))
+    });
+    rows
+}
+
+/// The open tab from top to bottom. MIDI clips that were never numbered stay put
+/// while the window is open, wherever they are placed.
+fn cards<'a>(rack: &mut Rack, d: &'a Pages, rows: &'a [String]) -> Vec<Card<'a>> {
+    let saved = &d.view.picker;
     match rack.tab {
         Tab::Midi => {
-            let mut remaining = HashMap::new();
+            let mut clips = HashMap::new();
             for clip in d.view.midi_clips() {
-                remaining.entry(&clip.pattern).or_insert(clip);
+                clips.entry(clip.pattern.as_str()).or_insert(clip);
             }
-            let mut cards = Vec::with_capacity(remaining.len());
-            rack.midi_order.retain(|id| {
-                let Some(clip) = remaining.remove(id) else {
-                    return false;
-                };
-                cards.push(Card::Midi(clip));
-                true
-            });
-            if !remaining.is_empty() {
-                for clip in d.view.midi_clips() {
-                    if remaining.remove(&clip.pattern).is_some() {
-                        rack.midi_order.push(clip.pattern.clone());
-                        cards.push(Card::Midi(clip));
-                    }
-                }
-            }
-            cards
+            let clip = |id: &String| clips.get(id.strip_prefix("midi:")?).copied();
+            let order = &mut rack.midi_order;
+            order.retain(|id| clip(id).is_some());
+            let seen: BTreeSet<_> = order.iter().cloned().collect();
+            order.extend(saved.midi.iter().filter(|id| !seen.contains(*id)).cloned());
+            d.playlist.sort_cards(order);
+            order.iter().filter_map(clip).map(Card::Midi).collect()
         }
         Tab::Audio => {
-            let mut clips = BTreeMap::<_, Vec<_>>::new();
-            for clip in d.view.audio.iter().filter(|a| !shared_audio(d, a)) {
-                clips.entry(&clip.track).or_default().push(clip);
-            }
-            let mut cards = vec![];
-            let tracks: BTreeMap<_, _> = d
-                .view
-                .tracks
-                .iter()
-                .filter(|t| t.kind == Kind::Audio)
-                .map(|t| (&t.id, t))
-                .collect();
-            for id in order {
-                let Some(&track) = tracks.get(id) else {
-                    continue;
+            let tracks: HashMap<_, _> = d.view.tracks.iter().map(|t| (t.id.as_str(), t)).collect();
+            let clips: HashMap<_, _> = d.view.audio.iter().map(|a| (a.id.as_str(), a)).collect();
+            let card = |id: &'a String| {
+                let Some(clip) = id.strip_prefix("clip:") else {
+                    let track = tracks.get(id.strip_prefix("audio:")?)?;
+                    return Some(Card::Audio(track, None));
                 };
-                if d.playlist.audio_sources.contains_key(id) || !clips.contains_key(id) {
-                    cards.push(Card::Audio(track, None));
-                }
-                if let Some(audio) = clips.get(id) {
-                    cards.extend(audio.iter().map(|a| Card::Audio(track, Some(a))));
-                }
-            }
-            cards
+                let clip = clips.get(clip)?;
+                Some(Card::Audio(tracks.get(clip.track.as_str())?, Some(clip)))
+            };
+            saved.audio.iter().filter_map(card).collect()
         }
-        Tab::Automation => order
-            .iter()
-            .filter(|id| id.contains('/'))
-            .map(|id| Card::Curve(id))
-            .collect(),
+        Tab::Automation => rows.iter().map(|row| Card::Curve(row)).collect(),
     }
 }
 
@@ -200,42 +215,42 @@ impl Studio {
                 if active { ACCENT } else { WHITE },
             );
         }
-        let list = Rect::from_min_max(bar.left_bottom(), bounds.max);
+        let tab = self.editor.playlist.rack.tab;
+        let top = rect(bar.left(), bar.bottom(), bar.width(), HEIGHT);
+        self.picker_plus(ui, d, tab, top.shrink2(vec2(5., 2.)));
+        let list = Rect::from_min_max(top.left_bottom(), bounds.max);
         self.editor.playlist.rack.cards.clear();
         if !list.is_positive() {
             return;
         }
         let state = &mut self.editor.playlist;
-        let tab = state.rack.tab;
-        let order = d
-            .playlist
-            .playlist_order_with_drafts(&d.view.playlist_order, &state.automation.drafts);
-        let entries = cards(&mut state.rack, d, &order);
-        let numbers = ordinals(&entries);
+        let rows = match tab {
+            Tab::Automation => automation(d, &state.automation.drafts),
+            _ => vec![],
+        };
+        let entries = cards(&mut state.rack, d, &rows);
+        let numbers = ordinals(d, &entries);
         let mut body = ui.new_child(UiBuilder::new().max_rect(list));
         body.set_clip_rect(ui.clip_rect().intersect(list));
         body.spacing_mut().item_spacing.y = 0.;
         let mut area = ScrollArea::vertical()
             .id_salt(("picker-list", tab as u8))
             .drag_to_scroll(false);
-        let reveal = entries.iter().position(|card| match card {
-            Card::Midi(c) => state.rack.reveal_midi.as_ref() == Some(&c.pattern),
-            _ => state.rack.reveal_source.as_deref() == Some(card.source()),
-        });
-        if let Some(i) = reveal {
+        let place = |id: &String| entries.iter().position(|card| card.id() == *id);
+        let seen = state.rack.top.take();
+        let seen = seen.filter(|top| top.count != entries.len());
+        if let Some(i) = state.rack.reveal.as_ref().and_then(place) {
             area = area.vertical_scroll_offset(((i + 1) as f32 * HEIGHT - list.height()).max(0.));
-            state.rack.reveal_midi = None;
-            state.rack.reveal_source = None;
+            state.rack.reveal = None;
+        } else if let Some((i, top)) = seen.and_then(|top| Some((place(&top.card)?, top))) {
+            let moved = i as f32 - top.index as f32;
+            area = area.vertical_scroll_offset(top.offset + moved * HEIGHT);
         }
-        let scroll = area.show_rows(&mut body, HEIGHT, entries.len() + 1, |ui, range| {
+        let scroll = area.show_rows(&mut body, HEIGHT, entries.len(), |ui, range| {
             for i in range {
                 let (r, _) =
                     ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::hover());
                 let r = r.shrink2(vec2(5., 2.));
-                if i == entries.len() {
-                    self.picker_create_row(ui, d, tab, r);
-                    continue;
-                }
                 let card = entries[i];
                 let id = card.source();
                 self.editor
@@ -248,48 +263,48 @@ impl Studio {
                 ui.push_id(&key, |ui| self.picker_card(ui, s, d, card, r, numbers[i]));
             }
         });
-        if let Some(id) = self
-            .editor
-            .playlist
-            .rack
-            .drag
-            .clone()
-            .filter(|_| tab != Tab::Midi)
-        {
-            let channels: Vec<_> = entries.iter().map(|entry| entry.source()).collect();
-            self.drag_order(ui, d, &id, &channels, &scroll, HEIGHT);
+        let offset = scroll.state.offset.y;
+        let index = (offset / HEIGHT) as usize;
+        let first = entries.get(index).filter(|_| index > 0);
+        self.editor.playlist.rack.top = first.map(|card| Top {
+            card: card.id(),
+            index,
+            count: entries.len(),
+            offset,
+        });
+        if let Some((id, _)) = self.editor.playlist.rack.drag.clone() {
+            let saved = match tab {
+                Tab::Midi => return,
+                Tab::Audio => &d.view.picker.audio,
+                Tab::Automation => &d.view.picker.automation,
+            };
+            if !saved.contains(&id) {
+                return;
+            }
+            let cards: Vec<_> = entries.iter().map(|card| card.id()).collect();
+            let above = |gap: usize| {
+                let mut higher = cards[..gap].iter().rev();
+                higher.find(|card| **card != id && saved.contains(card))
+            };
+            let from = cards.iter().position(|card| *card == id);
+            self.drag_order(ui, d, &scroll, HEIGHT, cards.len(), |gap| {
+                let below = above(gap);
+                (below != above(from?)).then(|| move_card(&id, below))
+            });
         }
     }
 
-    fn picker_create_row(&mut self, ui: &mut Ui, d: &Pages, tab: Tab, r: Rect) {
-        let (icon, action) = match tab {
-            Tab::Midi => (ph::PIANO_KEYS, "New MIDI clip"),
-            Tab::Audio => (ph::WAVEFORM, "New audio clip"),
-            Tab::Automation => (ph::BEZIER_CURVE, "New automation clip"),
+    /// The + stays above the cards, so a long list never scrolls it away.
+    fn picker_plus(&mut self, ui: &mut Ui, d: &Pages, tab: Tab, r: Rect) {
+        let action = match tab {
+            Tab::Midi => "New MIDI clip",
+            Tab::Audio => "New audio clip",
+            Tab::Automation => "New automation clip",
         };
-        let btn = target(ui, r, ("new", tab as u8)).on_hover_cursor(CursorIcon::PointingHand);
-        btn.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, action));
         if ui.is_rect_visible(r) {
             self.pages.probe("picker-empty", r.center());
         }
-        let p = ui.painter();
-        p.block(r, 3, if btn.hovered() { HEADER } else { BG });
-        let color = if btn.hovered() { WHITE } else { QUIET };
-        p.label(
-            r.center() - vec2(0., 9.),
-            Align2::CENTER_CENTER,
-            icon,
-            17.,
-            color,
-        );
-        p.label(
-            r.center() + vec2(0., 10.),
-            Align2::CENTER_CENTER,
-            action,
-            11.,
-            color,
-        );
-        if btn.clicked() {
+        if self.plus_button(ui, r, ("new", tab as u8), action) {
             match tab {
                 Tab::Midi => self.picker_new_midi(d, false),
                 Tab::Audio => self.picker_new_audio(d),
@@ -315,8 +330,7 @@ impl Studio {
             st.automation.unfocus();
             st.rack.armed = None;
             st.rack.midi = None;
-            st.rack.reveal_midi = None;
-            st.rack.reveal_source = None;
+            st.rack.reveal = None;
             st.rack.pending_audio = None;
             st.rack.tab = tab;
             if tab == Tab::Midi {
@@ -338,7 +352,7 @@ impl Studio {
                 id: format!("midi/{id}"),
                 edit,
             });
-            st.rack.reveal_midi = Some(id);
+            st.rack.reveal = Some(format!("midi:{id}"));
         }
     }
 
@@ -424,7 +438,6 @@ impl Studio {
         }
         let header = rect(r.left() + 5., r.top() + 1., r.width() - 8., 20.);
         let ctrl = rect(header.right() - 23., header.top(), 23., header.height());
-        let light = rect(header.left(), header.top(), 18., header.height());
         let body = Rect::from_min_max(
             pos2(r.left() + 8., header.bottom() + 1.),
             r.max - vec2(6., 4.),
@@ -455,7 +468,7 @@ impl Studio {
             self.hint(format!("{title}   {action}"));
             if let Some(delta) = wheel(ui).filter(|_| !matches!(card, Card::Midi(_))) {
                 self.choose_card(d, card);
-                self.playlist_move_track(d, source, delta < 0.);
+                self.playlist_step(d, card_step(d, &card.id(), delta < 0.));
             }
         }
         let drawn = match card {
@@ -473,10 +486,8 @@ impl Studio {
                 }
                 preview::midi(&p, body, ink, pattern, s.meter.bar())
             }
-            Card::Audio(t, a) => {
-                label.min.x = light.right() + 2.;
+            Card::Audio(_, a) => {
                 label.max.x = ctrl.left();
-                self.track_light(ui, d, Some(t), light, &format!("rack-mute-{source}"));
                 let loaded = a.is_some() || d.playlist.audio_sources.contains_key(source);
                 let properties = target(ui, ctrl, "audio-control").on_hover_text(if a.is_some() {
                     "Audio properties"
@@ -505,9 +516,8 @@ impl Studio {
                 }
             }
             Card::Curve(row) => {
-                label.min.x = light.right() + 2.;
                 label.max.x = ctrl.left();
-                self.picker_curve_controls(ui, s, d, row, light, ctrl);
+                self.picker_curve_controls(ui, d, row, ctrl);
                 self.pages
                     .probe(&format!("rack-preview-{source}"), body.center());
                 control
@@ -567,10 +577,11 @@ impl Studio {
             self.choose_card(d, card);
         }
         if drag {
-            self.editor.playlist.rack.drag = Some(match card {
-                Card::Midi(clip) => clip.name.clone(),
-                _ => source.into(),
-            });
+            let label = match card {
+                Card::Midi(clip) => &clip.name,
+                _ => source,
+            };
+            self.editor.playlist.rack.drag = Some((card.id(), label.into()));
         }
         if edit {
             self.edit_channel(d, source, card.pick().as_ref());
@@ -622,12 +633,14 @@ impl Studio {
                     ui.close_menu();
                 }
                 self.picker_route(ui, source);
-                if ui.button("Show in Mixer").clicked() {
-                    self.select_track(source);
-                    self.show_pane(Pane::Mixer);
+                let mixer = ui.button("Show in Mixer");
+                self.pages.probe("picker-show-mixer", mixer.rect.center());
+                if mixer.clicked() {
+                    self.inspect_mixer(source);
                     ui.close_menu();
                 }
-                self.playlist_track_menu(ui, d, t)
+                self.playlist_track_menu(ui, d, t);
+                self.playlist_row_menu(ui, d, |down| card_step(d, &card.id(), down));
             }
             Card::Curve(id) => {
                 if ui.button("New automation clip").clicked() {
@@ -641,7 +654,7 @@ impl Studio {
                     }
                 }
                 self.rack_automation_menu(ui, s, d, id);
-                self.playlist_row_menu(ui, d, id);
+                self.playlist_row_menu(ui, d, |down| card_step(d, &card.id(), down));
             }
         });
     }
@@ -656,30 +669,8 @@ impl Studio {
         }
     }
 
-    fn picker_curve_controls(
-        &mut self,
-        ui: &mut Ui,
-        s: &Song,
-        d: &Pages,
-        id: &str,
-        light: Rect,
-        ctrl: Rect,
-    ) {
+    fn picker_curve_controls(&mut self, ui: &mut Ui, d: &Pages, id: &str, ctrl: Rect) {
         let p = ui.painter().clone();
-        let lane = ac::row_lane(d, id);
-        let active = lane.is_some_and(|l| l.active());
-        let lit = controls::Light::new(active)
-            .enabled(lane.is_some_and(|l| !l.points.is_empty() || !l.clips.is_empty()))
-            .probe(&format!("rack-bypass-{id}"))
-            .show_padded(ui, ui.id().with("bypass"), light, 2.5);
-        lit.response.on_hover_text(if active {
-            "Bypass automation"
-        } else {
-            "Enable automation"
-        });
-        if lit.toggle {
-            self.rack_automation_bypass(s, d, id);
-        }
         if let Some(key) = id.strip_prefix('/') {
             let links = self.curve_links(ui, d, key, ctrl);
             p.label(

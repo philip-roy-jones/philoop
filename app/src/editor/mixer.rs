@@ -608,23 +608,13 @@ impl Studio {
         );
         let heard = !muted && track.is_none_or(|t| t.heard);
         let lit = Light::new(heard)
+            .soloed(track.is_some_and(|t| t.solo))
             .probe(probe)
             .show_padded(ui, ui.id().with(probe), rect, 2.5);
-        if track.is_some_and(|t| t.solo) {
-            ui.painter()
-                .circle_stroke(rect.center(), 9., Stroke::new(2_f32, ORANGE));
-        }
         if lit.response.hovered() {
             let action = if muted { "Unmute" } else { "Mute" };
             if let Some(t) = track {
-                let modifier = if cfg!(target_os = "macos") {
-                    "Cmd"
-                } else {
-                    "Ctrl"
-                };
-                self.hint(format!(
-                    "{action}   Right-click solo   {modifier}+right-click add/remove"
-                ));
+                self.solo_hint(action);
                 let state = match (t.solo, muted, heard) {
                     (true, true, _) => "Soloed and muted",
                     (true, _, _) => "Soloed",
@@ -1563,34 +1553,8 @@ impl Studio {
         )
         .shrink2(vec2(1., 0.));
         if inner.is_rect_visible(append) {
-            let add = inner
-                .interact(append, inner.id().with("append-insert"), Sense::click())
-                .on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text("Add empty insert");
             self.pages.probe("mixer-append-insert", append.center());
-            let p = inner.painter();
-            let hovered = add.hovered();
-            p.block(
-                append,
-                2,
-                if hovered {
-                    rgb(0x34363e)
-                } else {
-                    rgb(0x212227)
-                },
-            );
-            p.outline(append, 2, if hovered { DEFAULT_CLIP_COLOR } else { LINE });
-            p.label(
-                append.center(),
-                Align2::CENTER_CENTER,
-                ph::PLUS,
-                22.,
-                if hovered { WHITE } else { QUIET },
-            );
-            if hovered {
-                self.hint("Add empty insert");
-            }
-            if add.clicked() {
+            if self.plus_button(&inner, append, "append-insert", "Add empty insert") {
                 self.add_insert(d);
             }
         }

@@ -198,6 +198,125 @@ fn the_picker_creates_a_midi_clip_and_the_rack_loads_wav_as_an_instrument() {
 }
 
 #[test]
+fn every_picker_tab_starts_with_the_same_plus_button_as_the_mixer() {
+    let mut d = super::super::untitled::launch();
+    front(&mut d);
+    let mut film = pages::motion::Film("plus", 0);
+    let mut look = |d: &mut Desktop, key: &str, action: &str| {
+        let center = at(d, key);
+        [HOLD, center].map(|pointer| {
+            d.pause();
+            d.motion(pointer);
+            film.snap(d, "");
+            let shapes = d.frame_output(vec![], false).shapes;
+            let named = shapes
+                .iter()
+                .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == action));
+            assert_eq!(named, pointer == center, "{action}");
+            let button = shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Rect(r) if r.rect.center().distance(center) < 0.5 => Some(r.rect),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("Missing {action}"));
+            shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    Shape::Rect(r) if r.rect == button => {
+                        Some((String::new(), 0., [r.fill, r.stroke.color]))
+                    }
+                    Shape::Text(t) if button.contains(t.pos) => {
+                        let style = &t.galley.job.sections[0].format;
+                        let text = t.galley.text().to_owned();
+                        Some((text, style.font_id.size, [style.color; 2]))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    let mixer = look(&mut d, "mixer-append-insert", "Add empty insert");
+    assert_ne!(mixer[0], mixer[1]);
+    for drawn in &mixer {
+        let text: Vec<_> = drawn.iter().filter(|(t, ..)| !t.is_empty()).collect();
+        assert!(matches!(text[..], [(plus, ..)] if plus == egui_phosphor::regular::PLUS));
+    }
+    for (tab, action) in [
+        ("picker-MIDI", "New MIDI clip"),
+        ("picker-Audio", "New audio clip"),
+        ("picker-Automation", "New automation clip"),
+    ] {
+        click(&mut d, tab);
+        assert_eq!(look(&mut d, "picker-empty", action), mixer, "{action}");
+    }
+}
+
+#[test]
+fn picker_cards_show_every_clip_as_on_with_no_light_to_switch_it_off() {
+    let mut d = super::super::untitled::launch();
+    front(&mut d);
+    let mut film = pages::motion::Film("cards", 0);
+    let mut edges = vec![];
+    for (tab, name) in [
+        ("MIDI", "MIDI clip 1"),
+        ("Audio", "Audio clip 1"),
+        ("Automation", "Automation 1"),
+    ] {
+        click(&mut d, &format!("picker-{tab}"));
+        let old = token(&d);
+        click(&mut d, "picker-empty");
+        settle(&mut d, &old);
+        d.frame(vec![Input::PointerGone]);
+        film.snap(&mut d, "");
+        let picker = d.app.editor.picker_rect;
+        let shapes = d.frame_output(vec![], false).shapes;
+        assert!(
+            !shapes
+                .iter()
+                .any(|s| matches!(&s.shape, Shape::Circle(c) if picker.contains(c.center))),
+            "{tab}"
+        );
+        let title = shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == name && picker.contains(t.pos) => Some(t.pos),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("Missing {name}"));
+        edges.push(title.x);
+        let old = token(&d);
+        d.tap(title + vec2(6., 6.));
+        d.right_click(title + vec2(6., 6.));
+        d.key(Key::Escape, Modifiers::NONE);
+        d.pause();
+        assert_eq!(token(&d), old, "{tab}");
+    }
+    assert!(edges.iter().all(|x| *x == edges[0]), "{edges:?}");
+}
+
+#[test]
+fn an_audio_card_shows_its_channel_strip_in_the_mixer() {
+    let mut d = super::super::untitled::launch();
+    front(&mut d);
+    click(&mut d, "picker-Audio");
+    let old = token(&d);
+    click(&mut d, "picker-empty");
+    settle(&mut d, &old);
+    let id = data(&d).view.tracks[0].id.clone();
+    let old = token(&d);
+    d.right_click(at(&d, &format!("rack-name-{id}")));
+    d.pause();
+    click(&mut d, "picker-show-mixer");
+    d.pause();
+    assert_eq!(d.app.active_pane(), Some(crate::editor::Pane::Mixer));
+    assert_eq!(token(&d), old);
+    click(&mut d, &format!("mixer-mute-{id}"));
+    settle(&mut d, &old);
+    assert!(data(&d).view.tracks[0].strip.mute);
+}
+
+#[test]
 fn edit_a_picker_clip_before_placing_it_and_paint_full_copies_after_trimming() {
     let mut d = super::super::untitled::with_sampler();
     let old = token(&d);

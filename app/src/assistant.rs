@@ -1,9 +1,10 @@
 use super::*;
 use authoring_bridge::{Catalog, Provider};
 use philoop::harness::{permission_modes, Approval, PermissionMode};
+use philoop_music::playlist::lane_name;
 #[cfg(not(test))]
 use rfd::FileDialog;
-use std::{path::Path, time::Instant};
+use std::{collections::BTreeSet, path::Path, time::Instant};
 
 mod archive;
 pub(crate) mod brand;
@@ -478,6 +479,39 @@ impl Agent {
             changes.push(format!("Time signature {} → {}", before.meter, after.meter));
         }
         if let (Some(previous), Some(current)) = (&before.pages, &after.pages) {
+            let (was, now) = (&previous.playlist, &current.playlist);
+            let lanes: BTreeSet<_> = was.rows.keys().chain(now.rows.keys()).collect();
+            for n in lanes {
+                let old = was.rows.get(n).cloned().unwrap_or_default();
+                let new = now.rows.get(n).cloned().unwrap_or_default();
+                let lane = now.lane_label(*n);
+                if old.name != new.name {
+                    changes.push(format!(
+                        "{} → {lane}",
+                        old.name.unwrap_or_else(|| lane_name(*n))
+                    ));
+                }
+                if old.color != new.color {
+                    changes.push(format!("{lane}   Changed color"));
+                }
+                if old.mute != new.mute {
+                    let state = if new.mute { "Muted" } else { "Unmuted" };
+                    changes.push(format!("{lane}   {state}"));
+                }
+                if old.solo != new.solo {
+                    let state = if new.solo { "Solo on" } else { "Solo off" };
+                    changes.push(format!("{lane}   {state}"));
+                }
+            }
+            let cards: BTreeSet<_> = previous.view.picker.cards().collect();
+            if current
+                .view
+                .picker
+                .cards()
+                .any(|card| cards.contains(card) && was.picker.get(card) != now.picker.get(card))
+            {
+                changes.push("Reordered the picker".into());
+            }
             let curves = &current.playlist.curves;
             for (id, curve) in curves {
                 let old = previous.playlist.curves.get(id);
@@ -506,8 +540,9 @@ impl Agent {
                     if was == Some(lane) {
                         continue;
                     }
-                    let state = if lane.bypass {
-                        "bypassed"
+                    let count = lane.all_points().count();
+                    let state = if count > 0 && !lane.active() {
+                        "muted"
                     } else if !lane.bends.is_empty() {
                         "curved"
                     } else {
@@ -516,7 +551,6 @@ impl Agent {
                             philoop_music::automation::Mode::Step => "step",
                         }
                     };
-                    let count = lane.all_points().count();
                     let units = if count == 1 { "point" } else { "points" };
                     changes.push(format!(
                         "{}   {key} automation · {count} {units} · {state}",

@@ -120,6 +120,16 @@ pub fn blend(a: Color32, b: Color32, amount: f32) -> Color32 {
     Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
 }
 
+/// The text color that reads best on `fill`.
+pub fn ink(fill: Color32) -> Color32 {
+    let light = |c: Color32| Rgba::from(c).intensity() + 0.05;
+    if light(fill).powi(2) > light(WHITE) * light(DARK) {
+        DARK
+    } else {
+        WHITE
+    }
+}
+
 pub fn target(ui: &Ui, r: Rect, id: impl std::hash::Hash) -> Response {
     ui.interact(r, ui.make_persistent_id(id), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand)

@@ -1,6 +1,6 @@
 use super::*;
 
-/// A numbered lane changes only where a clip is drawn.
+/// The numbered lane an audio clip was put on. Without one it follows its source.
 pub(super) fn audio_row(d: &Pages, id: &str) -> Option<u16> {
     philoop_music::playlist::clip_row(&d.score["clips"][id])
         .ok()
@@ -168,7 +168,7 @@ impl Studio {
     }
 
     pub(super) fn rack_drag(&mut self, ui: &Ui, s: &Song, d: &Pages, v: &View) {
-        let Some(source) = self.editor.playlist.rack.drag.clone() else {
+        let Some((_, label)) = self.editor.playlist.rack.drag.clone() else {
             return;
         };
         let (pointer, released, down, alt) = ui.input(|i| {
@@ -200,8 +200,9 @@ impl Studio {
         p.outline(r, 2, ACCENT);
         ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
         self.hint(format!(
-            "{}   Lane {row}   {}",
-            source,
+            "{}   {}   {}",
+            label,
+            d.playlist.lane_label(row),
             when(s.meter, start as f64)
         ));
         if released && !self.editing_paused() {

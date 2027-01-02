@@ -60,13 +60,20 @@ pub fn project_edits(score: &Value, edits: &[Value]) -> Result<Value> {
 }
 /// Apply a verified proposal to complete data.
 pub fn apply_edits(score: &Value, edits: &[Value]) -> Result<Value> {
+    let mut next = requested(score, edits)?;
+    crate::playlist::number_cards(score, &mut next);
+    Ok(next)
+}
+/// Only what an edit asks for. The song that saves it numbers its new cards, so
+/// merging an edit never carries numbers from an older version.
+fn requested(score: &Value, edits: &[Value]) -> Result<Value> {
     let mut next = score.clone();
     apply(&mut next, edits)?;
     preserve_numbers(score, &mut next);
     crate::parameter::pact::mark_modified(score, &mut next, edits);
     Ok(next)
 }
-fn apply(score: &mut Value, edits: &[Value]) -> Result<()> {
+pub(crate) fn apply(score: &mut Value, edits: &[Value]) -> Result<()> {
     for e in edits {
         ensure!(
             object(e)?
@@ -93,7 +100,13 @@ fn apply(score: &mut Value, edits: &[Value]) -> Result<()> {
                 let map = path[1].as_str().unwrap();
                 if matches!(
                     map,
-                    "samplers" | "patterns" | "placements" | "markers" | "panels"
+                    "samplers"
+                        | "patterns"
+                        | "placements"
+                        | "rows"
+                        | "markers"
+                        | "panels"
+                        | "picker"
                 ) && score[kind].get(map).is_none()
                 {
                     score[kind][map] = json!({});
@@ -122,6 +135,9 @@ fn apply(score: &mut Value, edits: &[Value]) -> Result<()> {
             parent.insert(key.to_string(), value.clone());
         } else {
             parent.remove(key).context("cannot remove missing key")?;
+            if parent.is_empty() && crate::playlist::is_card(path) {
+                score["playlist"].as_object_mut().unwrap().remove("picker");
+            }
         }
     }
     Ok(())
@@ -216,6 +232,11 @@ pub(crate) fn gesture(score: &Score, edits: &[Value]) -> Result<(Vec<Value>, Vec
             before[kind][id] = row.clone();
         }
     }
+    if score.raw.get("playlist").is_some() && before.get("clips").is_some() {
+        let song = score.authored();
+        let next = apply_edits(&song, edits)?;
+        return Ok((difference(&song, &next), difference(&next, &song)));
+    }
     gesture_receipt(before, edits)
 }
 
@@ -256,6 +277,13 @@ pub fn difference(before: &Value, after: &Value) -> Vec<Value> {
                 3 => processor && key == "params",
                 _ => false,
             };
+            let empty = json!({});
+            let picker = [a.unwrap_or(&empty), b.unwrap_or(&empty)];
+            if *path == ["playlist", "picker"] && picker.iter().all(|map| map.is_object()) {
+                visit(picker[0], picker[1], path, edits);
+                path.pop();
+                continue;
+            }
             let panels = path.len() == 2 && path[0] == "playlist" && key == "panels";
             if panels && b.is_none() && old[key].is_object() {
                 visit(&old[key], &json!({}), path, edits);

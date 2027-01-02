@@ -14,7 +14,7 @@ fn armed() -> Desktop {
 }
 
 #[test]
-fn rack_curve_moves_between_lanes_then_edits_and_bypasses_in_place() {
+fn rack_curve_moves_between_lanes_then_edits_in_place() {
     let mut d = armed();
     let midi = data(&d).playlist.placements.clone();
     curve_editor::ramp(&mut d);
@@ -36,21 +36,14 @@ fn rack_curve_moves_between_lanes_then_edits_and_bypasses_in_place() {
     curve_editor::editor(&mut d);
     curve_editor::tap(&mut d, 0.5, 0.125);
     curve_editor::close(&mut d);
-    let edited = curve(&d).clone();
+    let edited = curve(&d);
     assert_eq!(edited.clips.len(), 1);
     assert_eq!(edited.clips[0].row, Some(6));
     let points = &edited.clips[0].source.points;
     assert_eq!(points.len(), 3);
     assert_eq!(points[1].0, 3840);
     assert!(points[1].1 < 0.25);
-    let old = token(&d);
-    click(&mut d, "rack-bypass-/1");
-    settle(&mut d, &old);
-    assert!(curve(&d).bypass);
-    assert_eq!(curve(&d).clips, edited.clips);
     assert_eq!(data(&d).playlist.placements, midi);
-    undo(&mut d);
-    assert_eq!(curve(&d), &edited);
 }
 
 #[test]
